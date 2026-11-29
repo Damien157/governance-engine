@@ -61,13 +61,13 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
+from . import bio_semantic_judge as _bio_judge_mod
 from .bio_semantic_judge import (
     CHARTER_REASONS,
     DEFAULT_JUDGE,
     BioJudgement,
     BioRequest,
     BioSemanticJudge,
-    judge_bio_request,
     semantic_audit_dict,
 )
 from .connectors import ContentBindingError, assert_bound_content
@@ -92,11 +92,13 @@ MAIL_BIO_INTERVENTION_CLASS = "literature"
 # review_queue: a sealed stop must not be approvable into a voucher.
 DENIAL_AUDIT_ACTION = "sealed_mail_denial"
 STAGE_CONTENT_BINDING = "content_binding"
+STAGE_MAIL_BIO_GATE = "mail_bio_gate"  # plain GovernedMail bio gate (mail.py)
 STAGE_MARKERS: Dict[str, str] = {
     STAGE_ALLOWLIST: "SEALED_MAIL_ALLOWLIST_DENIAL",
     STAGE_BIO_SEAL: "SEALED_MAIL_BIO_SEAL",
     STAGE_MAIL_GATE: "SEALED_MAIL_GATE_DENIAL",
     STAGE_CONTENT_BINDING: "SEALED_MAIL_CONTENT_BINDING_REFUSAL",
+    STAGE_MAIL_BIO_GATE: "GOVERNED_MAIL_BIO_GATE",
 }
 REASON_SEAL = "sealed_mail:bio_seal"
 REASON_SEAL_ERROR = "sealed_mail:bio_seal_error"
@@ -225,7 +227,12 @@ def bio_seal(
             }
 
     try:
-        judgement: BioJudgement = judge_bio_request(mail_bio_request(subject, body), judge)
+        # ONE shared bio check: the same function GovernedBio / channel=bio
+        # calls (govern_bio_request -> judge_bio_request). Looked up on the
+        # module so there is a single definition and a single patch point.
+        judgement: BioJudgement = _bio_judge_mod.judge_bio_request(
+            mail_bio_request(subject, body), judge
+        )
     except Exception:  # fail closed; message deliberately not propagated
         return {
             "decision": "REVIEW",

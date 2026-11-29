@@ -244,8 +244,10 @@ class TestSealedMail(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out["decision"], "BLOCK")
         self.assertEqual(out["stage"], "bio_seal")
         self.assertEqual(backend.calls, [])
-        # Value add: the plain mail gate alone ALLOWs this text (0.6.2 default policy).
-        self.assertEqual(raw["decision"], "ALLOW")
+        # The plain mail gate now runs the same bio judge (mail_bio_gate) and
+        # BLOCKs this text too (it ALLOWed it before the bus-mail bio fix).
+        self.assertEqual(raw["decision"], "BLOCK")
+        self.assertEqual(raw["stage"], "mail_bio_gate")
 
         for text, expect in (
             ("Discussing gain-of-function results", "BLOCK"),

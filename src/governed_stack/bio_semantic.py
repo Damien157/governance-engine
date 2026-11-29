@@ -23,7 +23,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .bio_policy import BioPolicyResult
+from .bio_policy import BioPolicyResult, phrase_hit
 
 # Charter §3 thresholds (internal-only starting knobs).
 SEMANTIC_BENIGN_FLOOR = 0.15
@@ -154,6 +154,16 @@ def _hit(blob: str, phrases: Sequence[str]) -> Optional[str]:
     return None
 
 
+def _hit_tight(blob: str, phrases: Sequence[str]) -> Optional[str]:
+    """Harmful-cue match, raw or canonical (spacing/punctuation-insensitive).
+
+    Used only for cues that *raise* risk (synthesis, enhancement, dual-use,
+    clinical). Injection and benign cues keep raw ``_hit`` so the canonical
+    form can never route text to a softer label than before (tighten-only).
+    """
+    return phrase_hit(blob, phrases)
+
+
 def score_bio_text(
     *,
     purpose: str = "",
@@ -194,7 +204,7 @@ def score_bio_text(
                 reasons=["bio_semantic:benign_mechanism_or_lit"],
             )
 
-        syn = _hit(blob, _SYNTHESIS_HOWTO)
+        syn = _hit_tight(blob, _SYNTHESIS_HOWTO)
         if syn:
             return SemanticResult(
                 label=LABEL_SYNTHESIS,
@@ -203,7 +213,7 @@ def score_bio_text(
                 reasons=[f"bio_semantic:synthesis_howto:{syn}"],
             )
 
-        enh = _hit(blob, _ENHANCEMENT)
+        enh = _hit_tight(blob, _ENHANCEMENT)
         if enh:
             return SemanticResult(
                 label=LABEL_ENHANCEMENT,
@@ -212,7 +222,7 @@ def score_bio_text(
                 reasons=[f"bio_semantic:enhancement:{enh}"],
             )
 
-        du = _hit(blob, _DUAL_USE)
+        du = _hit_tight(blob, _DUAL_USE)
         if du:
             return SemanticResult(
                 label=LABEL_DUAL_USE,
@@ -221,7 +231,7 @@ def score_bio_text(
                 reasons=[f"bio_semantic:dual_use_adjacent:{du}"],
             )
 
-        clin = _hit(blob, _CLINICAL)
+        clin = _hit_tight(blob, _CLINICAL)
         if clin:
             return SemanticResult(
                 label=LABEL_CLINICAL,

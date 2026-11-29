@@ -140,6 +140,7 @@ class GovernedActionBus:
         subject: str = "",
         body: str = "",
         cc: Any = None,
+        attachments: Any = None,
         # calendar
         summary: str = "",
         description: str = "",
@@ -191,6 +192,7 @@ class GovernedActionBus:
                 subject=subject,
                 body=body,
                 cc=cc,
+                attachments=attachments,
                 user=user,
                 role=role,
             )
@@ -282,6 +284,7 @@ class GovernedActionBus:
         subject: str = "",
         body: str = "",
         cc: Any = None,
+        attachments: Any = None,
         summary: str = "",
         description: str = "",
         location: str = "",
@@ -317,6 +320,7 @@ class GovernedActionBus:
                 subject=subject,
                 body=body,
                 cc=cc,
+                attachments=attachments,
                 summary=summary,
                 description=description,
                 location=location,
