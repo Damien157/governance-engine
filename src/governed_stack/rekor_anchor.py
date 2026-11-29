@@ -24,8 +24,14 @@ trusted root and rotate with it.
 
 Rollback reference: Rekor ``logIndex`` / tree size only increase and live off
 the agent's host. ``RekorClient.latest_receipt_for_key`` fetches the newest
-entry for the anchor key; the verifier also accepts such a receipt handed to
-it. Local receipt files are a cache of proofs, never the rollback reference.
+entry for the anchor key at verify time; only that fresh query counts as a
+rollback reference. Local receipt files (and any receipt handed over as a
+file) are a cache of proofs, never the rollback reference.
+
+Index kinds: a Rekor entry's top-level ``logIndex`` is **global** (it keeps
+growing across shards); ``verification.inclusionProof.logIndex`` is the index
+**within one shard's tree** and is used only for the Merkle proof. Rollback
+comparisons use the global index on both sides (``global_log_index``).
 
 The HTTP client is stdlib only (https, no redirects, timeouts). Unit tests use
 a fake Rekor; ``scripts/rekor_anchor_smoke.py`` is the manual live check.
@@ -104,6 +110,35 @@ _RECEIPT_KEYS = ("uuid", "body", "integratedTime", "logID", "logIndex",
                  "inclusionProof", "signedEntryTimestamp")
 
 
+def parse_log_index(value: Any) -> Optional[int]:
+    """Strict, fail-closed parse of a Rekor ``logIndex``: a non-negative int.
+
+    Returns None (never raises) for a missing value, None, bool (``int(True)``
+    is 1), str, float or any other type, and for negative values."""
+    if isinstance(value, bool):
+        return None
+    if not isinstance(value, int):
+        return None
+    if value < 0:
+        return None
+    return int(value)
+
+
+def global_log_index(receipt: Any) -> Optional[int]:
+    """The receipt's **global** Rekor ``logIndex`` (top level), never the
+    shard-local ``inclusionProof.logIndex``. None if missing or unparseable."""
+    if not isinstance(receipt, dict):
+        return None
+    return parse_log_index(receipt.get("logIndex"))
+
+
+def _strict_index(value: Any) -> int:
+    idx = parse_log_index(value)
+    if idx is None:
+        raise ValueError("bad_log_index")
+    return idx
+
+
 def receipt_from_response(doc: Any) -> Dict[str, Any]:
     """Normalise Rekor's ``{uuid: LogEntry}`` response into a receipt."""
     if not isinstance(doc, dict) or len(doc) != 1:
@@ -117,9 +152,9 @@ def receipt_from_response(doc: Any) -> Dict[str, Any]:
             "body": str(e["body"]),
             "integratedTime": int(e["integratedTime"]),
             "logID": str(e["logID"]),
-            "logIndex": int(e["logIndex"]),
+            "logIndex": _strict_index(e["logIndex"]),  # global
             "inclusionProof": {
-                "logIndex": int(p["logIndex"]),
+                "logIndex": _strict_index(p["logIndex"]),  # shard-local
                 "rootHash": str(p["rootHash"]),
                 "treeSize": int(p["treeSize"]),
                 "hashes": [str(h) for h in p["hashes"]],
@@ -358,8 +393,12 @@ class RekorClient:
         return [str(u) for u in doc]
 
     def latest_receipt_for_key(self, public_pem: bytes) -> Optional[Dict[str, Any]]:
-        """Newest entry (highest logIndex) for the anchor key: the off-box
-        rollback reference. None if the key has no entries."""
+        """Newest entry (highest **global** logIndex) for the anchor key: the
+        off-box rollback reference. None if the key has no entries.
+
+        Uses Rekor's search index (``/api/v1/index/retrieve``), then fetches
+        every returned entry; the verifier still checks the chosen entry
+        against the pinned Rekor key."""
         best: Optional[Dict[str, Any]] = None
         for u in self.search_by_public_key(public_pem):
             r = self.get_entry(u)
@@ -373,6 +412,8 @@ __all__ = [
     "RekorError",
     "RekorClient",
     "build_hashedrekord",
+    "global_log_index",
+    "parse_log_index",
     "receipt_from_response",
     "receipt_tree_size",
     "root_from_inclusion_proof",
