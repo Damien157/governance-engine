@@ -42,12 +42,17 @@ Now:
   `__cause__`, `__context__` and tracebacks are never read. An exception whose
   `__str__` raises or returns non-text is digested as a fixed marker. The
   helper never raises.
-- Exception class names are kept only if they are already 1-64 characters of
-  `[A-Za-z0-9_.]`; anything else becomes `<invalid>` as a whole. Replacing bad
-  characters or truncating was rejected on purpose: it would keep the
-  alphanumeric runs of a crafted run-time class name (e.g.
-  `type("SECRET-...", (Exception,), {})` would leave `SECRET_...`).
-  `ProviderError:<kind>` is now `ProviderError.<kind>` for that reason.
+- Exception class names are kept only for **allowlisted** classes, at most
+  40 characters of `[A-Za-z0-9_.]` (checked with `re.fullmatch`, so a
+  trailing `\n` or `\r` can't slip through `$`): Python built-in exceptions
+  and this repo's exception classes (`REPO_EXCEPTIONS`, as `Class` or
+  `module.Class`), plus `ProviderError.<kind>` for the relay's known kinds.
+  From an exception object the decision is by class identity
+  (`builtins.ValueError is cls`, `sys.modules[mod].<name> is cls`), so a
+  run-time `type("ValueError", ...)`, a spoofed `__module__`, or a class named
+  after a token (`sk_live_...`) is stored as `<invalid>`. Third-party classes
+  (e.g. `sqlite3.OperationalError`) are also `<invalid>`; add them to the
+  allowlist explicitly if an operator needs them.
 - If the helper itself ever fails, the result says so (`digest_failed: true`,
   `<unknown>` class and bucket) instead of looking like a real small error.
 - `key_id` is the first 8 hex of `HMAC-SHA256(key, b"governance-error-digest-key-id")`,

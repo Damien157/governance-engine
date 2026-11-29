@@ -168,6 +168,8 @@ class TestHelper(unittest.TestCase):
 # Hardening (fix/error-digest-hardening, Damien's review of #51)
 # --------------------------------------------------------------------------- #
 CLASS_NAME_SECRET = ("SECRET-" + CRAFTED) * 10  # run-time class name carrying a secret
+SK_LIVE = "sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc"  # 8 + 24 alnum: a clean-looking token as a class name
+assert len(SK_LIVE) == 32
 
 
 class TestHardening(unittest.TestCase):
@@ -255,7 +257,7 @@ class TestHardening(unittest.TestCase):
     def test_safe_class_caps_length_and_characters(self):
         self.assertEqual(ed.safe_class("RuntimeError"), "RuntimeError")
         self.assertEqual(ed.safe_class("ProviderError.rejected"), "ProviderError.rejected")
-        self.assertEqual(ed.safe_class("A" * 64), "A" * 64)
+        self.assertEqual(ed.safe_class("A" * 64), "<invalid>")  # not an allowlisted class (since allowlist)
         for bad in ("A" * 65, "", "Foo:Bar", "Foo Bar", "x\ny", "<unnamed>", "Ünïcode", None, 7,
                     CLASS_NAME_SECRET):
             self.assertEqual(ed.safe_class(bad), "<invalid>", repr(bad)[:40])
@@ -281,6 +283,88 @@ class TestHardening(unittest.TestCase):
         self.assertNotEqual(a["key_id"], hashlib.sha256(KEY).hexdigest()[:8])  # not a raw hash of the key
         self.assertEqual(len(a["key_id"]), 8)
         self.assertNotIn("key_id", ed.error_digest(RuntimeError("boom"), environ={}))
+
+
+class TestClassAllowlist(unittest.TestCase):
+    """fix/error-digest-class-allowlist (Damien's review of #52)."""
+
+    def test_fullmatch_rejects_trailing_newline_and_cr(self):
+        for bad in ("Foo\n", "ValueError\n", "ValueError\r", "ValueError\r\n", "\nValueError"):
+            self.assertEqual(ed.safe_class(bad), "<invalid>", repr(bad))
+        weird = type("ValueError\n", (ValueError,), {})
+        self.assertEqual(ed.class_label(weird), "<invalid>")
+        self.assertEqual(ed.error_digest(weird("x"), key=KEY)["error_class"], "<invalid>")
+
+    def test_secret_shaped_runtime_class_is_invalid(self):
+        weird = type(SK_LIVE, (Exception,), {})
+        self.assertEqual(ed.safe_class(SK_LIVE), "<invalid>")
+        self.assertEqual(ed.class_label(weird), "<invalid>")
+        cap = RootLogCapture().start()
+        self.addCleanup(cap.stop)
+        d = ed.error_digest(weird("boom"), key=KEY)
+        cap.stop()
+        self.assertEqual(d["error_class"], "<invalid>")
+        self.assertNotIn(SK_LIVE[:12], json.dumps(d) + cap.text())
+
+    def test_length_cap_40(self):
+        self.assertEqual(ed.CLASS_MAX, 40)
+        name41 = "E" * 41
+        self.assertEqual(ed.safe_class(name41), "<invalid>")
+        self.assertEqual(ed.class_label(type(name41, (Exception,), {})), "<invalid>")
+        # a known dotted form over 40 chars is also dropped
+        self.assertEqual(ed.safe_class("governed_stack.contracts.IntentValidationError"), "<invalid>")
+        self.assertEqual(ed.safe_class("governed_stack.mail.SendBlocked"), "governed_stack.mail.SendBlocked")
+
+    def test_runtime_valueerror_never_passes_as_the_real_one(self):
+        for base in (Exception, ValueError, BaseException):
+            fake = type("ValueError", (base,), {})
+            self.assertEqual(ed.class_label(fake), "<invalid>", base.__name__)
+            d = ed.error_digest(fake("x"), key=KEY)
+            self.assertEqual(d["error_class"], "<invalid>")
+        self.assertEqual(ed.error_digest(ValueError("x"), key=KEY)["error_class"], "ValueError")
+        spoofed = type("GovernanceAuthError", (ValueError,), {"__module__": "certified_governance_unified"})
+        self.assertEqual(ed.class_label(spoofed), "<invalid>")
+
+    def test_real_types_keep_their_labels(self):
+        import certified_governance_unified as cgu
+
+        from governed_stack.contracts import IntentValidationError
+        from governed_stack.mail_relay_providers import KIND_REJECTED, ProviderError
+
+        for exc, label in ((ValueError("x"), "ValueError"), (KeyError("x"), "KeyError"),
+                           (PermissionError("x"), "PermissionError"), (KeyboardInterrupt(), "KeyboardInterrupt"),
+                           (cgu.GovernanceAuthError("x"), "GovernanceAuthError"),
+                           (IntentValidationError("x", errors=[]), "IntentValidationError"),
+                           (ProviderError(KIND_REJECTED, status=400), "ProviderError")):
+            self.assertEqual(ed.error_digest(exc, key=KEY)["error_class"], label)
+        self.assertEqual(ProviderError(KIND_REJECTED, status=400, detail="x").digest["error_class"],
+                         "ProviderError.rejected")
+        self.assertEqual(ed.safe_class("ProviderError.not_a_kind"), "<invalid>")
+        self.assertEqual(ed.safe_class("ProviderError.rejected"), "ProviderError.rejected")
+
+    def test_allowlists_match_the_code(self):
+        import importlib
+
+        from governed_stack import mail_relay_providers as mrp
+
+        kinds = {v for k, v in vars(mrp).items() if k.startswith("KIND_") and isinstance(v, str)}
+        self.assertEqual(kinds, set(ed.PROVIDER_KINDS))
+        for mod, name in ed.REPO_EXCEPTIONS:
+            cls = getattr(importlib.import_module(mod), name)
+            self.assertTrue(issubclass(cls, BaseException), (mod, name))
+            self.assertEqual(ed.class_label(cls), name)
+            self.assertLessEqual(len(name), ed.CLASS_MAX)
+
+    def test_min_key_bytes_pinned(self):
+        self.assertGreaterEqual(ed.MIN_KEY_BYTES, 32)
+        k31 = os.urandom(31)
+        self.assertIsNone(ed.coerce_key(k31))
+        self.assertIsNone(ed.coerce_key(k31.hex()))
+        for env in ({ed.ENV_KEY: k31.hex()}, {ed.ENV_KEY: k31}):
+            self.assertEqual(ed.key_status(env), (None, "bad_key"))
+        d = ed.error_digest(RuntimeError("x"), key=k31)
+        self.assertEqual((d["error_hmac"], d["error_hmac_reason"]), (None, "bad_key"))
+        self.assertIsNotNone(ed.coerce_key(os.urandom(32)))
 
 
 # --------------------------------------------------------------------------- #
@@ -446,9 +530,12 @@ class TestPaths(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(env["solver"]["error"]), ed.DIGEST_KEYS)
 
     async def test_runtime_class_name_never_stored_or_logged(self):
-        weird = type(CLASS_NAME_SECRET, (Exception,), {})
+        for secret_name, needle in ((CLASS_NAME_SECRET, "SECRET"), (SK_LIVE, SK_LIVE)):
+            await self._runtime_class_case(type(secret_name, (Exception,), {}), needle)
+
+    async def _runtime_class_case(self, weird, needle):
         for where in ("qp", "final_write"):
-            with self.subTest(path=where):
+            with self.subTest(path=where, cls=needle[:8]):
                 s = self.make_stack()
                 if where == "qp":
                     def boom(intent):
@@ -477,7 +564,8 @@ class TestPaths(unittest.IsolatedAsyncioTestCase):
                 env, logs, _ = await self.run_govern(s, CONTROL)
                 self.assertEqual(env["decision"], "BLOCK")
                 stored = json.dumps(env, default=str) + db_text(s.engine.storage.conn) + self.files_text()
-                self.assertNotIn("SECRET", stored + logs)
+                self.assertNotIn(needle, stored + logs)
+                self.assertNotIn(needle[:12], stored + logs)
                 self.assertIn("<invalid>", json.dumps(env, default=str))
 
     async def test_govern_error_log(self):

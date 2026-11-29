@@ -892,7 +892,8 @@ class TestCraftedErrorText(RelayCase):
 
         out = self.relay(Evil()).run()
         self.assertEqual(out["results"][0]["status"], OUTCOME_UNKNOWN)
-        self.assertEqual(out["results"][0]["error"]["error_class"], "Nasty")
+        # test-local class: not on the exception allowlist -> "<invalid>"
+        self.assertEqual(out["results"][0]["error"]["error_class"], "<invalid>")
         self.assertNotIn("LEAK", self.all_audit_text() + json.dumps(out))
 
 
