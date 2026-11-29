@@ -279,7 +279,7 @@ def test_digest_key_file_var_target_trips_path_only(tmp_path, caplog, empty_fs):
     _assert_no_leak(ei.value, caplog, DIGEST_KEY)
 
 
-@pytest.mark.parametrize("var", list(cg.AGENT_FORBIDDEN_FILE_VARS))
+@pytest.mark.parametrize("var", ["GOVERNANCE_ERROR_DIGEST_KEY_FILE", "GOVERNANCE_ANCHOR_SIGNING_KEY_FILE"])
 def test_every_key_file_var_target_trips_path_only(var, tmp_path, caplog, empty_fs):
     key_file = tmp_path / "elsewhere" / "k.bin"
     key_file.parent.mkdir()

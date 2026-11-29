@@ -17,6 +17,8 @@ RELAY = "src/governed_stack/mail_relay_providers.py"
 T = "tests/test_error_digest.py::"
 FINAL = "tests/test_audit_final_decision.py::TestAuditFinalDecision::"
 MAIL = "tests/test_mail_relay.py::TestCraftedErrorText::"
+CG = "src/governed_stack/credential_guard.py"
+TCG = "tests/test_credential_guard.py::"
 
 CASES: List[Dict[str, Any]] = [
     # ---- #51: no raw exception text on any converted path ----------------
@@ -162,4 +164,26 @@ def error_digest"""),),
     dict(id="sqlite-safe-class", title="sqlite3 names dropped from safe_class", file=ED,
          patches=((" or name in STDLIB_EXCEPTION_NAMES:\n", ":  # MUTATION\n"),),
          tests=(T + "TestSqliteAllowlist::test_real_sqlite_classes_are_labelled",)),
+    # ---- #45: no raw agent credentials (role cache, forbidden names) -------
+    dict(id="45-role-live-mapping", title="explicit environ reads the live role (cache skipped)", file=CG,
+         patches=(("    if environ is None:\n        return _STARTUP_ROLE\n    explicit = _read_role(environ)\n",
+                   "    if environ is None:\n        return _STARTUP_ROLE\n    return _read_role(environ)  # MUTATION\n"
+                   "    explicit = _read_role(environ)\n"),),
+         tests=(TCG + "test_explicit_environ_can_only_make_role_stricter",
+                TCG + "test_explicit_environ_does_not_change_cache")),
+    dict(id="45-role-loosen", title="sidecar in a mapping beats an agent startup role", file=CG,
+         patches=(("    if ROLE_AGENT in (_STARTUP_ROLE, explicit):\n",
+                   "    if ROLE_AGENT == explicit:  # MUTATION\n"),),
+         tests=(TCG + "test_explicit_environ_can_only_make_role_stricter",)),
+    dict(id="45-anchor-names", title="anchor key env names dropped from the forbidden list", file=CG,
+         patches=(("    {ERROR_DIGEST_KEY_ENV, ERROR_DIGEST_KEY_FILE_ENV, ANCHOR_SIGNING_KEY_ENV, ANCHOR_SIGNING_KEY_FILE_ENV}\n",
+                   "    {ERROR_DIGEST_KEY_ENV, ERROR_DIGEST_KEY_FILE_ENV}  # MUTATION\n"),),
+         tests=(TCG + "test_forbidden_names_are_the_digest_and_anchor_key_vars",)),
+    dict(id="45-anchor-secret-file", title="anchor key secret-dir entry not flagged", file=CG,
+         patches=(('    "governance_anchor_signing_key",\n)', ")  # MUTATION"),),
+         tests=(TCG + "test_digest_key_secret_file_trips_path_only",)),
+    dict(id="45-anchor-file-var", title="file named by the anchor *_FILE var not flagged", file=CG,
+         patches=(("AGENT_FORBIDDEN_FILE_VARS: tuple[str, ...] = (ERROR_DIGEST_KEY_FILE_ENV, ANCHOR_SIGNING_KEY_FILE_ENV)",
+                   "AGENT_FORBIDDEN_FILE_VARS: tuple[str, ...] = (ERROR_DIGEST_KEY_FILE_ENV,)  # MUTATION"),),
+         tests=(TCG + "test_every_key_file_var_target_trips_path_only",)),
 ]
