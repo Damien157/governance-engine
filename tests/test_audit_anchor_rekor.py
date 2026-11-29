@@ -327,14 +327,26 @@ def test_submitted_payload_is_exactly_the_chain_head_digest(tmp_path, rekor, anc
     assert set(doc) == {"apiVersion", "kind", "spec"} and set(doc["spec"]) == {"data", "signature"}
     assert set(doc["spec"]["signature"]) == {"content", "publicKey"}
     assert base64.b64decode(doc["spec"]["signature"]["publicKey"]["content"]) == anchor_key.public_pem
+    # Deterministic: the whole entry, minus key and signature, is exactly this.
+    # (A substring check like "c1" not in text was flaky: the random sha256
+    # hex digest contains "c1" in roughly 1 run in 5.)
     stripped = copy.deepcopy(doc)
     stripped["spec"]["signature"] = {"content": "", "publicKey": {"content": ""}}
+    assert stripped == {
+        "apiVersion": "0.0.1",
+        "kind": "hashedrekord",
+        "spec": {
+            "data": {"hash": {"algorithm": "sha256", "value": rec["chain_head_hash"]}},
+            "signature": {"content": "", "publicKey": {"content": ""}},
+        },
+    }
+    # Row content / anchor metadata never appear as JSON keys or string values.
+    # Markers are JSON-quoted (or contain non-hex characters), so they cannot
+    # match inside the lowercase hex digest by chance.
     text = json.dumps(stripped)
-    for leaked in ("c1", "audit.db", "row_count", "ping", "metadata", "policy", "chain_id",
-                   "timestamp", str(rec["row_count"]) + ","):
+    for leaked in ('"c1"', '"audit.db"', "row_count", "ping", "metadata", "policy", "chain_id",
+                   "timestamp", "prev_anchor", "key_id"):
         assert leaked not in text
-    # the only non-key, non-signature value is the head digest itself
-    assert json.loads(text)["spec"]["data"]["hash"]["value"] == rec["chain_head_hash"]
 
 
 def test_build_entry_rejects_non_digest(anchor_key):
