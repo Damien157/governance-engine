@@ -89,9 +89,11 @@ gate decision; it can only refuse.
 | token missing, Graph token scope refused, connection refused / DNS failure | `retry_later` | yes (nothing reached the provider) |
 | 5xx, timeout, reset, 2xx without id, unknown client exception | `outcome_unknown` | **no**: the draft may exist; an operator checks Drafts |
 
-Errors are stored only as `{error_class, error_sha256, error_len}`: the
-exception type (or `ProviderError:<kind>`) and a digest of the message, never
-the message. A crafted message (token, address, body text, control
+Errors are stored only as `{error_class, error_size_bucket, error_hmac}`: the
+exception type (or `ProviderError:<kind>`), a coarse size bucket and an
+HMAC-SHA256 of the message under the relay/sidecar-held
+`GOVERNANCE_ERROR_DIGEST_KEY` (class + bucket only when no key is set), never
+the message and never an unkeyed hash; see `docs/ERROR_DIGEST.md`. A crafted message (token, address, body text, control
 characters) or an exception whose `__str__` raises is tested not to reach a
 stored row, the state file or the run summary.
 

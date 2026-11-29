@@ -20,7 +20,9 @@ for p in reversed((ROOT / "src", ROOT, ROOT / "hais", ROOT / "imprint" / "src", 
         sys.path.insert(0, str(p))
 
 from certified_governance_unified import CryptoEngine  # noqa: E402
+
 from governed_stack import GovernedStack  # noqa: E402
+from tests._leak_probe import CRAFTED, RootLogCapture, assert_no_fragments, db_text  # noqa: E402
 
 CONTROL = {"action": "control", "payload": {"text": "step"}, "u_nom": 5.0}
 
@@ -142,78 +144,157 @@ class TestAuditFinalDecision(unittest.IsolatedAsyncioTestCase):
         self.assertIn("final_write_error", env["audit"])
         self.assertEqual(env["audit"]["final_write_error"]["error_class"], "RuntimeError")
 
-    async def test_crafted_exception_message_never_stored_or_returned(self):
-        # A storage exception whose message carries a secret, a newline and
-        # a JSON/log-injection attempt must never reach a stored row, notes,
-        # metadata, the returned envelope or the decisions log; only its
-        # type and a digest are kept.
-        import hashlib
-        import io
-        import logging
-        crafted = 'SECRET-MARKER-36\n{"decision": "ALLOW", "injected": true}\r\n"},{"x":"'
-        logger = logging.getLogger("governed_stack.decisions")
-        buf = io.StringIO()
-        handler = logging.StreamHandler(buf)
-        old_level, old_disabled = logger.level, logger.disabled
-        logger.addHandler(handler)
-        logger.setLevel(logging.DEBUG)
-        logger.disabled = False
-        self.addCleanup(logger.removeHandler, handler)
-        self.addCleanup(logger.setLevel, old_level)
-        self.addCleanup(setattr, logger, "disabled", old_disabled)
+    # ------------------------------------------------------------------
+    # Crafted / hostile exception text (#36 path, keyed digest since
+    # fix/keyed-error-digest). Shared probe: tests/_leak_probe.py.
+    # ------------------------------------------------------------------
 
+    def _break_final_write(self, s, exc_factory, mode):
+        storage = s.engine.storage
+        if mode == "write_fails":
+            real = storage.log_decision
+            calls = {"n": 0}
+
+            def flaky(*a, _real=real, _calls=calls, **kw):
+                _calls["n"] += 1
+                if _calls["n"] >= 2:
+                    raise exc_factory()
+                return _real(*a, **kw)
+
+            storage.log_decision = flaky
+        else:
+            def bad_lookup(_eid):
+                raise exc_factory()
+
+            storage.entry_hash_of = bad_lookup
+
+    def _everything_stored(self, s, env):
+        """Envelope + notes + every DB row (decoded) + fallback/state files."""
+        storage = s.engine.storage
+        parts = [json.dumps(env, default=str), " ".join(env.get("notes") or []), db_text(storage.conn)]
+        db = str(getattr(storage, "db_path", "") or "")
+        d = os.path.dirname(db)
+        for name in os.listdir(d):
+            fp = os.path.join(d, name)
+            if fp != db and os.path.isfile(fp) and not name.endswith((".pem", ".db", ".db-wal", ".db-shm")):
+                with open(fp, "rb") as fh:
+                    parts.append(fh.read().decode("utf-8", "replace"))
+        return "\n".join(parts)
+
+    async def _run_crafted(self, exc_factory, *, mode, key_hex):
+        from unittest import mock
+
+        env_patch = {"GOVERNANCE_ERROR_DIGEST_KEY": key_hex} if key_hex else {}
+        with mock.patch.dict(os.environ, env_patch, clear=False):
+            if not key_hex:
+                os.environ.pop("GOVERNANCE_ERROR_DIGEST_KEY", None)
+                os.environ.pop("GOVERNANCE_ERROR_DIGEST_KEY_FILE", None)
+            s = self.make_stack()
+            self.degrade(s)
+            self._break_final_write(s, exc_factory, mode)
+            cap = RootLogCapture().start()
+            self.addCleanup(cap.stop)
+            cap.reopen()  # the stack's own log_level config runs in make_stack
+            env = await s.govern(dict(CONTROL), s.issue_token("alice", "user"))
+            cap.stop()
+        return s, env, cap.text()
+
+    async def test_crafted_exception_message_never_stored_or_returned(self):
+        # A storage exception whose message carries a secret, a newline and a
+        # JSON/log-injection attempt must never reach a stored row, notes,
+        # metadata, the envelope, a state/fallback file or ANY log (root
+        # logger at DEBUG, all loggers). Only type + bucket + keyed HMAC.
+        import hashlib
+
+        key_hex = "5a" * 32
         for mode in ("write_fails", "lookup_fails"):
             with self.subTest(mode=mode):
-                s = self.make_stack()
-                self.degrade(s)
-                storage = s.engine.storage
-                if mode == "write_fails":
-                    real = storage.log_decision
-                    calls = {"n": 0}
-
-                    def flaky(*a, _real=real, _calls=calls, **kw):
-                        _calls["n"] += 1
-                        if _calls["n"] >= 2:
-                            raise RuntimeError(crafted)
-                        return _real(*a, **kw)
-
-                    storage.log_decision = flaky
-                else:
-                    def bad_lookup(_eid):
-                        raise ValueError(crafted)
-
-                    storage.entry_hash_of = bad_lookup
-                env = await s.govern(dict(CONTROL), s.issue_token("alice", "user"))
+                exc_cls = RuntimeError if mode == "write_fails" else ValueError
+                s, env, logs = await self._run_crafted(lambda c=exc_cls: c(CRAFTED), mode=mode, key_hex=key_hex)
                 self.assertEqual(env["decision"], "BLOCK")
                 self.assertIn("audit_final_write_failed", env["reasons"])
                 err = env["audit"]["final_write_error"]
-                self.assertEqual(set(err), {"error_class", "error_sha256", "error_len"})
-                self.assertEqual(err["error_sha256"], hashlib.sha256(crafted.encode()).hexdigest())
-                self.assertEqual(err["error_len"], len(crafted))
-                expected_cls = "RuntimeError" if mode == "write_fails" else "ValueError"
-                self.assertEqual(err["error_class"], expected_cls)
-                self.assertIn(f"audit_final_write_failed:{expected_cls}", env["notes"])
-                for needle in ("SECRET-MARKER-36", '"injected"', crafted):
-                    self.assertNotIn(needle, json.dumps(env, default=str))
-                    self.assertNotIn(needle, " ".join(env.get("notes") or []))
-                cur = storage.conn.cursor()
-                for table in ("audit_log", "review_queue"):
-                    try:
-                        cur.execute(f"SELECT * FROM {table}")
-                    except Exception:
-                        continue
-                    for row in cur.fetchall():
-                        for col in row:
-                            blob = str(col)
-                            self.assertNotIn("SECRET-MARKER-36", blob)
-                            if isinstance(col, str) and '"data"' in col:
-                                import base64
-                                inner = base64.b64decode(json.loads(col)["data"]).decode()
-                                self.assertNotIn("SECRET-MARKER-36", inner)
-                for row in self.rows(s):  # metadata column explicitly
-                    self.assertNotIn("SECRET-MARKER-36", str(row[3]))
-        handler.flush()
-        self.assertNotIn("SECRET-MARKER-36", buf.getvalue())
+                self.assertEqual(set(err), {"error_class", "error_size_bucket", "error_hmac"})
+                self.assertEqual(err["error_class"], exc_cls.__name__)
+                self.assertEqual(err["error_size_bucket"], "<256")
+                self.assertNotEqual(err["error_hmac"], hashlib.sha256(CRAFTED.encode()).hexdigest())
+                self.assertNotIn(key_hex, json.dumps(env, default=str))
+                self.assertIn(f"audit_final_write_failed:{exc_cls.__name__}", env["notes"])
+                stored = self._everything_stored(s, env)
+                assert_no_fragments(self, stored, f"{mode}: rows/notes/envelope/files")
+                for name in ("error_sha256", "error_len"):
+                    self.assertNotIn(name, stored)
+                self.assertNotIn(key_hex, stored)
+                self.assertIn("audit_final_write_failed", logs)  # capture is live
+                assert_no_fragments(self, logs, f"{mode}: logs (root, DEBUG)")
+                self.assertNotIn("Traceback (most recent call last)", logs)
+                self.assertNotIn(key_hex, logs)
+
+    async def test_crafted_message_no_key_stores_no_hash(self):
+        import hashlib
+
+        s, env, logs = await self._run_crafted(lambda: RuntimeError(CRAFTED), mode="write_fails", key_hex=None)
+        self.assertEqual(env["decision"], "BLOCK")
+        err = env["audit"]["final_write_error"]
+        self.assertEqual(set(err), {"error_class", "error_size_bucket"})  # no hash of any kind
+        stored = self._everything_stored(s, env)
+        assert_no_fragments(self, stored + logs, "no-key mode")
+        self.assertNotIn(hashlib.sha256(CRAFTED.encode()).hexdigest(), stored + logs)
+
+    async def test_hostile_exceptions_still_block(self):
+        class RaisingStr(Exception):
+            def __str__(self):
+                raise RuntimeError(CRAFTED)
+
+        class BytesStr(Exception):
+            def __str__(self):  # returns non-text: str() raises TypeError
+                return CRAFTED.encode()  # type: ignore[return-value]
+
+        class Opaque:
+            def __str__(self):
+                return CRAFTED
+
+            __repr__ = __str__
+
+        factories = {
+            "str_raises": lambda: RaisingStr(),
+            "str_returns_bytes": lambda: BytesStr(),
+            "bytes_arg": lambda: RuntimeError(CRAFTED.encode()),
+            "object_arg": lambda: RuntimeError(Opaque()),
+        }
+        for name, factory in factories.items():
+            for mode in ("write_fails", "lookup_fails"):
+                with self.subTest(exc=name, mode=mode):
+                    s, env, logs = await self._run_crafted(factory, mode=mode, key_hex="5a" * 32)
+                    self.assertEqual(env["decision"], "BLOCK")
+                    self.assertIn("audit_final_write_failed", env["reasons"])
+                    err = env["audit"]["final_write_error"]
+                    self.assertTrue(set(err) <= {"error_class", "error_size_bucket", "error_hmac"})
+                    assert_no_fragments(self, self._everything_stored(s, env) + logs, f"{name}/{mode}")
+
+    async def test_chained_cause_never_stored(self):
+        def chained():
+            try:
+                raise ValueError(CRAFTED)
+            except ValueError as cause:
+                try:
+                    raise RuntimeError("generic") from cause
+                except RuntimeError as e:
+                    return e
+
+        from governed_stack.error_digest import error_digest
+
+        for mode in ("write_fails", "lookup_fails"):
+            with self.subTest(mode=mode):
+                s, env, logs = await self._run_crafted(chained, mode=mode, key_hex="5a" * 32)
+                self.assertEqual(env["decision"], "BLOCK")
+                err = env["audit"]["final_write_error"]
+                # only str(exc) is digested: identical to an unchained "generic"
+                self.assertEqual(err, error_digest(RuntimeError("generic"), key=bytes.fromhex("5a" * 32)))
+                blob = self._everything_stored(s, env) + logs
+                assert_no_fragments(self, blob, f"chained/{mode}")
+                for needle in ("__cause__", "__context__", "Traceback", "direct cause", "ValueError("):
+                    self.assertNotIn(needle, blob)
 
     async def test_anchor_advances_with_final_entry(self):
         s = self.make_stack()

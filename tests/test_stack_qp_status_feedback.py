@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
 import sys
 import tempfile
@@ -109,7 +110,9 @@ class TestStackQpStatusFeedback(unittest.IsolatedAsyncioTestCase):
         stack._run_qp_step = boom
         env = await self.govern(stack)
         self.assert_qp_block(env, "qp_solver_error")
-        self.assertTrue(any("qp_solver_error:kaboom" in n for n in env["notes"]))
+        # Exception TYPE (+ keyed digest) only, never the message.
+        self.assertTrue(any(n.startswith("qp_solver_error:RuntimeError") for n in env["notes"]))
+        self.assertNotIn("kaboom", json.dumps(env, default=str))
 
     async def test_voucher_allow_cannot_reopen_qp_block(self):
         stack = self.make_stack()

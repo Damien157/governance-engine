@@ -95,12 +95,20 @@ def _jwt(claims):
 GRAPH_TOKEN = _jwt({"scp": "Mail.ReadWrite User.Read", "marker": "SECRET-TOKEN-MARKER-7f3a"})
 
 
+TEST_DIGEST_KEY_HEX = "5a" * 32  # test-only error-digest key (never a real secret)
+
+
 class RelayCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.crypto = CryptoEngine(private_key_path=None)
 
     def setUp(self):
+        from unittest import mock
+
+        patcher = mock.patch.dict(os.environ, {"GOVERNANCE_ERROR_DIGEST_KEY": TEST_DIGEST_KEY_HEX})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         db = tmp_db()
         self.addCleanup(lambda: os.path.exists(db) and os.remove(db))
         self.stack = GovernedStack(
@@ -401,8 +409,8 @@ class TestProviderFailures(RelayCase):
         self.assertEqual([x["status"] for x in out["results"]], [REJECTED, NOT_ATTEMPTED])
         self.assertEqual(len(t.calls), 1)
         err = out["results"][0]["error"]
-        self.assertEqual(set(err), {"error_class", "error_sha256", "error_len"})
-        self.assertEqual(err["error_len"], len(ERR_MARKER))
+        self.assertEqual(set(err), {"error_class", "error_size_bucket", "error_hmac"})
+        self.assertEqual(err["error_size_bucket"], "<32" if len(ERR_MARKER) < 32 else "<256")
         out2 = r.run()  # rejected draft not retried; second one goes through
         self.assertEqual([x["status"] for x in out2["results"]], [SKIPPED, UPLOADED])
         self.assertEqual(len(t.calls), 2)
@@ -549,7 +557,9 @@ class TestSecrets(RelayCase):
         e = ProviderError("rejected", status=400, detail=ERR_MARKER)
         self.assertNotIn(ERR_MARKER, str(e))
         self.assertNotIn(ERR_MARKER, repr(e))
-        self.assertEqual(e.digest["error_len"], len(ERR_MARKER))
+        self.assertNotIn("error_len", e.digest)
+        self.assertNotIn("error_sha256", e.digest)
+        self.assertEqual(set(e.digest), {"error_class", "error_size_bucket", "error_hmac"})
 
 
 class TestConcurrency(RelayCase):
@@ -819,11 +829,43 @@ class TestCraftedErrorText(RelayCase):
             def upload_draft(self, draft):
                 raise ValueError(crafted)
 
+        from tests._leak_probe import CRAFTED as PROBE, RootLogCapture, assert_no_fragments
+
+        cap = RootLogCapture().start()
+        self.addCleanup(cap.stop)
         out = self.relay(Evil()).run()
+        cap.stop()
         err = out["results"][0]["error"]
-        self.assertEqual(set(err), {"error_class", "error_sha256", "error_len"})
+        self.assertEqual(set(err), {"error_class", "error_size_bucket", "error_hmac"})
+        logs = cap.text()
+        self.assertNotIn("ya29.LEAK", logs)
+        self.assertNotIn("Traceback (most recent call last)", logs)
+        self.assertNotIn(TEST_DIGEST_KEY_HEX, logs + json.dumps(out) + json.dumps(self.state()))
+
+        # Second pass with the shared #36 probe text (marker, newline, injection).
+        self.spool_draft(body="probe draft")
+
+        called = []
+
+        class Evil2:
+            name = "gmail"
+
+            def upload_draft(self, draft):
+                called.append(1)
+                raise ValueError(PROBE)
+
+        cap2 = RootLogCapture().start()
+        self.addCleanup(cap2.stop)
+        out2 = self.relay(Evil2()).run()
+        cap2.stop()
+        blob = self.all_audit_text() + json.dumps(self.state()) + json.dumps(out2) + cap2.text()
+        self.assertTrue(called, "probe provider never reached")
+        assert_no_fragments(self, blob, "relay rows/state/summary/logs")
         self.assertEqual(err["error_class"], "ValueError")
-        self.assertEqual(err["error_len"], len(crafted))
+        self.assertEqual(err["error_size_bucket"], "<256")
+        import hashlib
+
+        self.assertNotEqual(err["error_hmac"], hashlib.sha256(crafted.encode("utf-8", "surrogatepass")).hexdigest())
         stored = self.all_audit_text() + json.dumps(self.state()) + json.dumps(out)
         for frag in ("ya29.LEAK", "LEAK", "BODY-MARKER-55e1", "\u202e"):
             self.assertNotIn(frag, stored)
