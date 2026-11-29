@@ -9,8 +9,10 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 
@@ -284,18 +286,46 @@ class TestControlLawAdaptiveRe(unittest.TestCase):
 
 
 class TestCDCL(unittest.TestCase):
+    """Smoke tests against a binary built from ``solvers/cdcl.c`` with gcc.
+
+    There is deliberately no tracked prebuilt binary (it could not be vouched
+    for); set ``CDCL_BIN`` to test a specific build instead.
+    """
+
+    _tmp: Optional[tempfile.TemporaryDirectory] = None
+
     @classmethod
     def setUpClass(cls) -> None:
-        cls.cdcl = ROOT / "solvers" / "cdcl"
+        env_bin = os.environ.get("CDCL_BIN")
+        cls.build_error = ""
+        if env_bin:
+            cls.cdcl = Path(env_bin)
+        else:
+            cls._tmp = tempfile.TemporaryDirectory(prefix="cdcl_smoke_")
+            cls.cdcl = Path(cls._tmp.name) / "cdcl"
+            try:
+                r = subprocess.run(
+                    ["gcc", "-O2", "-Wall", "-o", str(cls.cdcl), str(ROOT / "solvers" / "cdcl.c")],
+                    capture_output=True, text=True, timeout=180, check=False,
+                )
+                if r.returncode != 0:
+                    cls.build_error = (r.stderr or "")[-500:]
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                cls.build_error = f"{type(exc).__name__}"
         cls.sat_cnf = ROOT / "solvers" / "cnf" / "smoke_sat.cnf"
         cls.unsat_cnf = ROOT / "solvers" / "cnf" / "smoke_unsat.cnf"
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._tmp is not None:
+            cls._tmp.cleanup()
 
     def _have_binary(self) -> bool:
         return self.cdcl.is_file() and os.access(self.cdcl, os.X_OK)
 
     def _run(self, cnf: Path) -> str:
         if not self._have_binary():
-            self.skipTest("CDCL binary missing or not executable")
+            self.skipTest(f"cannot build solvers/cdcl.c (no gcc?) {self.build_error}")
         proc = subprocess.run(
             [str(self.cdcl), str(cnf)],
             cwd=str(ROOT),

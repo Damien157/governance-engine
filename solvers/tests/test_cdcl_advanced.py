@@ -835,6 +835,101 @@ class TestParserDefects(CdclCase):
         self.assertEqual(res.verdict, "SAT")
 
 
+class TestParserStrictness(CdclCase):
+    """Second parser audit (after #43): every input below used to be accepted and
+    answered with a verdict for a *different* formula than the file describes, or
+    to crash. Each must now be a loud parse error (exit 1, no verdict)."""
+
+    def assertRejected(self, text: str, needle: str, binary: Optional[str] = None) -> Result:
+        res = run_text(text, binary=binary)
+        if res.rc != 1 or res.verdict in ("SAT", "UNSAT") or needle not in res.stderr:
+            self._fail(res, f"expected a parse error containing {needle!r}")
+        return res
+
+    def test_truncated_file_at_clause_boundary_is_rejected(self):
+        """F2: header declares 3 clauses, file stops after 2 (tail lost). The old
+        parser never checked the count, so a truncated UNSAT file could answer SAT."""
+        self.assertRejected("p cnf 2 3\n1 0\n-1 2 0\n", "clause count mismatch")
+        # the full file is UNSAT
+        self.check(2, [], run_text("p cnf 2 3\n1 0\n-1 2 0\n-2 0\n"), "UNSAT")
+
+    def test_extra_clauses_beyond_declared_count_are_rejected(self):
+        self.assertRejected("p cnf 1 1\n1 0\n-1 0\n", "clause count mismatch")
+
+    def test_percent_line_mid_file_cannot_hide_clauses(self):
+        """F3: a '%' line used to end input unconditionally, silently dropping every
+        clause after it (UNSAT formula answered SAT)."""
+        self.assertRejected("p cnf 1 2\n1 0\n%\n-1 0\n", "after '%' end marker")
+        # the SATLIB trailer itself is still accepted
+        self.check(3, [(1, 2), (-1, 3)],
+                   run_text("p cnf 3 2\n1 2 0\n-1 3 0\n%\n0\n\n"), "SAT")
+
+    def test_cr_only_line_endings_do_not_turn_file_into_one_comment(self):
+        """F4: comment/header lines ended only at '\\n'. With bare '\\r' line endings
+        a leading comment swallowed the whole file => empty formula => SAT."""
+        res = run_text("c x\rp cnf 1 2\r1 0\r-1 0\r")
+        self.check(1, [(1,), (-1,)], res, "UNSAT")
+
+    def test_problem_line_overflow_and_junk_are_rejected(self):
+        """F1: header parsed with sscanf("%d") (UB on overflow), extra fields and a
+        missing clause count accepted; clauses on the header line silently dropped."""
+        self.assertRejected("p cnf 99999999999 1\n1 0\n", "bad problem line")
+        self.assertRejected("p cnf 1 99999999999999999999\n1 0\n", "bad problem line")
+        self.assertRejected("p cnf 1 2 1 0\n-1 0\n", "bad problem line")
+        self.assertRejected("p cnf 1\n1 0\n", "bad problem line")
+        self.assertRejected("p cnf -1 0\n", "bad problem line")
+        self.assertRejected("p cnf 1 -1\n", "bad problem line")
+        self.assertRejected("p dnf 1 1\n1 0\n", "bad problem line")
+
+    def test_problem_line_longer_than_buffer_is_rejected_not_truncated(self):
+        """F5: header copied into char[512] and silently cut; "p cnf <pad> 1 2" was
+        read as "p cnf 1" (count dropped)."""
+        pad = " " * (509 - len("p cnf"))
+        # straddles the old 512-byte cut: now read in full (1 var, 2 clauses)
+        self.check(1, [(1,), (-1,)], run_text("p cnf" + pad + "1 2\n1 0\n-1 0\n"), "UNSAT")
+        # beyond the header limit: rejected, never parsed from a truncated copy
+        self.assertRejected("p cnf" + " " * 5000 + "1 2\n1 0\n-1 0\n", "problem line too long")
+
+    def test_duplicate_or_late_problem_line_is_rejected(self):
+        """F6: a second header (or one after clauses) was silently accepted."""
+        self.assertRejected("p cnf 1 1\np cnf 1 1\n1 0\n", "duplicate problem line")
+        self.assertRejected("1 0\np cnf 1 1\n", "problem line after clauses")
+        self.assertRejected("1\np cnf 1 1\n0\n", "problem line after clauses")
+
+    def test_allocation_failure_is_a_clean_error_not_a_crash(self):
+        """F7: malloc/realloc results were never checked (NULL dereference, SIGSEGV).
+        Under a 300 MB address-space cap a 1e8-variable header must exit 1 cleanly."""
+        try:
+            import resource
+        except ImportError:  # pragma: no cover - non-POSIX
+            self.skipTest("resource module unavailable")
+        path = os.path.join(_ensure_tmp(), f"case_{next(_B.counter)}.cnf")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("p cnf 99999999 1\n1 0\n")
+
+        def cap() -> None:
+            resource.setrlimit(resource.RLIMIT_AS, (300 * 1024 * 1024,) * 2)
+
+        p = subprocess.run([release_bin(), path], capture_output=True, text=True,
+                           timeout=TIMEOUT, env=_ENV, preexec_fn=cap)
+        self.assertEqual(p.returncode, 1, f"rc={p.returncode} stderr={p.stderr[-300:]!r}")
+        self.assertIn("out of memory", p.stderr)
+        self.assertNotIn("SAT", p.stdout)
+
+    def test_strict_inputs_under_asan_ubsan(self):
+        b = sanitized_bin()
+        if not b:
+            self.skipTest(f"sanitizer build unavailable: {_B.sanitized_reason[:120]}")
+        for text, needle in [
+            ("p cnf 99999999999 1\n1 0\n", "bad problem line"),
+            ("p cnf 2 3\n1 0\n-1 2 0\n", "clause count mismatch"),
+            ("p cnf 1 2\n1 0\n%\n-1 0\n", "after '%' end marker"),
+            ("p cnf" + " " * 5000 + "1 2\n1 0\n-1 0\n", "problem line too long"),
+        ]:
+            self.assertRejected(text, needle, binary=b)
+        self.check(1, [(1,), (-1,)], run_text("c x\rp cnf 1 2\r1 0\r-1 0\r", binary=b), "UNSAT")
+
+
 # --------------------------------------------------------------------------- #
 # 8. Performance envelope + stability near the phase transition
 # --------------------------------------------------------------------------- #

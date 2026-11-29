@@ -14,16 +14,19 @@ Not part of the governance product or its pitch; kept under `solvers/` as separa
   The runner runs it as its own area (`scripts/run_all_works_tests.py`, `EXTRA_PYTEST_DIRS`),
   so CI runs it; the suite compiles `cdcl.c` itself with gcc (and an ASan+UBSan build).
   Without gcc it skips.
-- **Stale binary:** the tracked `solvers/cdcl` binary (used by the smoke tests in
-  `tests/test_math_cores.py`) is still the old build. Rebuild it with the command below, or
-  add a gcc build step to CI.
+- **No prebuilt binary:** the stale tracked `solvers/cdcl` (old parser) was deleted and is
+  in `.gitignore`. The smoke tests in `tests/test_math_cores.py` and the advanced suite
+  compile `cdcl.c` with gcc (or use `CDCL_BIN`); without gcc they skip.
+- **Strict parsing (second audit):** strict `p cnf` line, declared clause count enforced,
+  nothing allowed after a `%` marker but `0`s, bare-CR line endings, no truncated header,
+  clean exit on allocation failure. See `TestParserStrictness`.
 - **Known limits (Damien's review):** no clause deletion and no heap for VSIDS, so it will be
   slow on hard formulas.
 
 **Not** a P vs NP proof — exponential worst case; decides individual CNF instances.
 
 ```bash
-gcc -O2 -o cdcl cdcl.c
+gcc -O2 -o cdcl cdcl.c          # build locally; never commit the binary
 ./cdcl cnf/smoke_sat.cnf    # -> SAT
 ./cdcl cnf/smoke_unsat.cnf  # -> UNSAT
 ```
