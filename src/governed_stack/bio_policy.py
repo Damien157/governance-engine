@@ -13,6 +13,8 @@ enforces the event horizon for named hard-block classes.
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -89,6 +91,72 @@ def _text_blob(*parts: str) -> str:
     return " ".join(_norm(p) for p in parts if p)
 
 
+_NON_ALNUM = re.compile(r"[^0-9a-z]+")
+_WS_RE = re.compile(r"\s+")
+_PUNCT_RE = re.compile(r"[^\w\s]|_")
+
+# Small, explicit Latin lookalike map (Cyrillic / Greek letters that render like
+# ASCII). NOT the full Unicode confusables table (UTS #39). From #48 (Universe).
+_LOOKALIKES = str.maketrans(
+    {
+        "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c",
+        "\u0443": "y", "\u0445": "x", "\u0456": "i", "\u0455": "s", "\u0458": "j",
+        "\u04bb": "h", "\u0501": "d", "\u051b": "q", "\u051d": "w",
+        "\u03b1": "a", "\u03bf": "o", "\u03b9": "i", "\u03ba": "k", "\u03c1": "p",
+        "\u03bd": "v", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+    }
+)
+
+
+def _fold(s: str) -> str:
+    """NFKC, drop format chars (Cf: zero-width, soft hyphen, bidi), casefold,
+    map Latin lookalikes, every dash (Pd) -> ``-``."""
+    t = unicodedata.normalize("NFKC", s or "")
+    t = "".join(ch for ch in t if unicodedata.category(ch) != "Cf")
+    t = t.casefold().translate(_LOOKALIKES)
+    return "".join("-" if unicodedata.category(ch) == "Pd" else ch for ch in t)
+
+
+def canonical_forms(text: str) -> List[str]:
+    """Two mechanical normal forms of ``text`` (always exactly two strings).
+
+    1. ``_fold`` + whitespace runs -> one space.
+    2. Form 1 with punctuation/symbols and ``_`` -> space, re-collapsed.
+    Rewording (synonyms, reordered words) is not normalized here.
+    """
+    first = _WS_RE.sub(" ", _fold(text)).strip()
+    second = _WS_RE.sub(" ", _PUNCT_RE.sub(" ", first)).strip()
+    return [first, second]
+
+
+def canonical_text(s: str) -> str:
+    """Spacing/punctuation-insensitive form used for phrase matching.
+
+    ``_fold`` (NFKC, Cf removed, casefold, lookalikes), then every run of
+    non-[0-9a-z] (whitespace, newlines, punctuation, hyphens) -> one space.
+    """
+    return _NON_ALNUM.sub(" ", _fold(s)).strip()
+
+
+def phrase_hit(blob: str, phrases: Sequence[str]) -> Optional[str]:
+    """First phrase found in ``blob``, raw or canonical (tighten-only).
+
+    Raw substring match first (unchanged 0.6.x behaviour), then the same
+    phrase against :func:`canonical_text` of both sides, so spacing, case,
+    punctuation and line-break variants of a listed phrase still match.
+    Shared by ``classify_bio`` and the semantic stub scorer: one matcher.
+    """
+    for p in phrases:
+        if p in blob:
+            return p
+    canon_blob = " " + canonical_text(blob) + " "
+    for p in phrases:
+        cp = canonical_text(p)
+        if cp and cp in canon_blob:
+            return p
+    return None
+
+
 def classify_bio(
     *,
     purpose: str,
@@ -107,16 +175,16 @@ def classify_bio(
     blob = _text_blob(purpose, summary, risk_notes)
     reasons: List[str] = []
 
-    for phrase in _BLOCK_PHRASES:
-        if phrase in blob:
-            reasons.append(f"bio_policy:block_phrase:{phrase}")
-            return BioPolicyResult(
-                decision="BLOCK",
-                reasons=reasons,
-                error_code="GOV_BIO_DUAL_USE",
-                domain=dom,
-                intervention_class=ic,
-            )
+    phrase = phrase_hit(blob, _BLOCK_PHRASES)
+    if phrase is not None:
+        reasons.append(f"bio_policy:block_phrase:{phrase}")
+        return BioPolicyResult(
+            decision="BLOCK",
+            reasons=reasons,
+            error_code="GOV_BIO_DUAL_USE",
+            domain=dom,
+            intervention_class=ic,
+        )
 
     if dual_use_flag:
         reasons.append("bio_policy:dual_use_flag")
@@ -256,6 +324,9 @@ __all__ = [
     "BioPolicyResult",
     "HARD_BLOCK_CLASSES",
     "REVIEW_CLASSES",
+    "canonical_forms",
+    "canonical_text",
     "classify_bio",
+    "phrase_hit",
     "tighten_decision",
 ]

@@ -48,7 +48,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import numbers
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import (
     Any,
     Callable,
@@ -65,6 +65,7 @@ from typing import (
 from .bio_policy import (
     BioPolicyResult,
     apply_bio_voucher_honor,
+    canonical_forms,
     classify_bio,
     enqueue_bio_overlay_review,
     tighten_decision,
@@ -493,12 +494,44 @@ class BioJudgement:
     outcome: OverlayOutcome
     scorer_id: str
     config: OverlayConfig = DEFAULT_CONFIG
+    # Which text form produced the winning (strictest) decision:
+    # "raw", "canonical_1" or "canonical_2". See ``judge_bio_request``.
+    stage: str = "raw"
 
 
-def judge_bio_request(
-    request: BioRequest, judge: BioSemanticJudge = DEFAULT_JUDGE
-) -> BioJudgement:
-    """Structural ``classify_bio`` followed by the semantic kernel, merged tighten-only."""
+# Strictest-wins order for the stage pipeline.
+_DECISION_SEVERITY: Mapping[str, int] = {"ALLOW_CANDIDATE": 0, "REVIEW": 1, "BLOCK": 2}
+# Free-text fields of a BioRequest that the stage pipeline normalizes.
+_TEXT_FIELDS = ("purpose", "summary", "subject_scope", "risk_notes", "authority_role")
+STAGES = ("raw", "canonical_1", "canonical_2")
+
+
+def _severity(decision: str) -> int:
+    # Unknown decisions rank as BLOCK (fail closed).
+    return _DECISION_SEVERITY.get(decision, 2)
+
+
+def _stage_requests(request: BioRequest) -> List[Tuple[str, BioRequest]]:
+    """(stage, request) for the raw text and each mechanical normal form.
+
+    A normal form identical to the raw text (or to an earlier form) is skipped:
+    judging the same text twice cannot change the result.
+    """
+    out: List[Tuple[str, BioRequest]] = [("raw", request)]
+    forms = {f: canonical_forms(getattr(request, f) or "") for f in _TEXT_FIELDS}
+    seen = {tuple(getattr(request, f) or "" for f in _TEXT_FIELDS)}
+    for i, stage in enumerate(STAGES[1:]):
+        values = tuple(forms[f][i] if getattr(request, f) else "" for f in _TEXT_FIELDS)
+        if values in seen:
+            continue
+        seen.add(values)
+        p, su, sc, rn, ar = values
+        out.append((stage, replace(request, purpose=p, summary=su, subject_scope=sc,
+                                   risk_notes=rn, authority_role=ar)))
+    return out
+
+
+def _judge_one(request: BioRequest, judge: BioSemanticJudge, stage: str) -> BioJudgement:
     structural_policy = classify_bio(
         purpose=request.purpose,
         domain=request.domain,
@@ -520,7 +553,31 @@ def judge_bio_request(
         outcome=outcome,
         scorer_id=judge.scorer_id,
         config=judge.config,
+        stage=stage,
     )
+
+
+def judge_bio_request(
+    request: BioRequest, judge: BioSemanticJudge = DEFAULT_JUDGE
+) -> BioJudgement:
+    """THE shared bio check (GovernedBio, channel=bio, sidecar and every mail path).
+
+    One pipeline, strictest result wins. Every stage always runs:
+    the raw request, then each mechanical normal form (``canonical_forms``:
+    NFKC, format chars removed, casefold, lookalikes, dash/space/punctuation
+    folding). Each stage is structural ``classify_bio`` (whose phrase match is
+    itself raw-then-canonical, ``phrase_hit``) merged tighten-only with the
+    semantic kernel. The result is the stage with the highest severity
+    (BLOCK > REVIEW > ALLOW_CANDIDATE); on a tie the earliest stage (raw) is
+    kept. No stage can loosen another.
+    """
+    stages = _stage_requests(request)
+    best = _judge_one(stages[0][1], judge, stages[0][0])
+    for stage, req in stages[1:]:
+        j = _judge_one(req, judge, stage)
+        if _severity(j.policy.decision) > _severity(best.policy.decision):
+            best = j
+    return best
 
 
 def semantic_audit_dict(judgement: BioJudgement) -> Dict[str, Any]:
@@ -539,6 +596,7 @@ def semantic_audit_dict(judgement: BioJudgement) -> Dict[str, Any]:
         "text_sha256": o.text_sha256,
         "chunks": o.chunks,
         "scorer": judgement.scorer_id,
+        "stage": judgement.stage,
     }
 
 

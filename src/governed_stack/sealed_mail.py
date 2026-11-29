@@ -11,7 +11,8 @@ Flow for every call:
 
   1. Recipient allowlist (optional, operator-configured) — BLOCK outside it
      (audited: recipient count + SHA-256 of normalized recipients only).
-  2. Bio seal (pre-probe, *before* the mail gate):
+  2. Bio seal (pre-probe, *before* the mail gate) — the shared
+     ``mail_bio.mail_bio_check`` (same function plain ``GovernedMail`` runs):
        * JSON-object subject/body → ``SidecarService._bio_shaped_probe``
          (same structural probe that seals ``channel=raw``).
        * Free text → the bio channel's semantic judge
@@ -62,16 +63,20 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 from .bio_semantic_judge import (
-    CHARTER_REASONS,
     DEFAULT_JUDGE,
-    BioJudgement,
     BioRequest,
     BioSemanticJudge,
-    judge_bio_request,
-    semantic_audit_dict,
 )
 from .connectors import ContentBindingError, assert_bound_content
 from .mail import GovernedMail
+from .mail_bio import (
+    MAIL_BIO_DOMAIN,  # noqa: F401  (re-exported; tests use sealed_mail.MAIL_BIO_DOMAIN)
+    MAIL_BIO_INTERVENTION_CLASS,  # noqa: F401  (re-exported)
+    mail_bio_check,
+    mail_bio_check_async,
+)
+from .mail_bio import mail_bio_request as _shared_mail_bio_request
+from .mail_bio import reason_codes as _reason_codes  # noqa: F401  (kept for importers)
 
 Recipients = Union[str, Iterable[str]]
 
@@ -80,11 +85,9 @@ STAGE_BIO_SEAL = "bio_seal"
 STAGE_MAIL_GATE = "mail_gate"
 STAGE_WRITTEN = "draft_written"
 
-# Mail text -> bio request mapping. Mail has no structural bio fields, so it is
-# judged as a low-risk literature request: only the free text can tighten it.
-# The bio channel with the same fields scores identically.
-MAIL_BIO_DOMAIN = "other"
-MAIL_BIO_INTERVENTION_CLASS = "literature"
+# Mail text -> bio request mapping (MAIL_BIO_DOMAIN / MAIL_BIO_INTERVENTION_CLASS)
+# lives in mail_bio, shared with plain GovernedMail and the sidecar mail path.
+SEAL_REASON_PREFIX = "sealed_mail"
 
 # Audit rows for adapter denials. decision = the real decision (BLOCK/REVIEW);
 # the stage marker below is the first policy reason. Adapter-written REVIEW
@@ -149,49 +152,16 @@ def _norm_recipients(value: Optional[Recipients]) -> Tuple[str, ...]:
     return tuple(out)
 
 
-def _maybe_json_dict(text: str) -> Optional[Dict[str, Any]]:
-    s = (text or "").strip()
-    if not (s.startswith("{") and s.endswith("}")):
-        return None
-    try:
-        data = json.loads(s)
-    except Exception:
-        return None
-    return data if isinstance(data, dict) else None
-
-
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def mail_bio_request(subject: str, body: str) -> BioRequest:
-    """The bio request mail text is judged as (same as ``channel=bio`` with these fields)."""
-    return BioRequest(
-        purpose=subject or "",
-        domain=MAIL_BIO_DOMAIN,
-        intervention_class=MAIL_BIO_INTERVENTION_CLASS,
-        summary=body or "",
-    )
+    """The bio request mail text is judged as (same as ``channel=bio`` with these fields).
 
-
-def _reason_codes(reasons: Iterable[str]) -> List[str]:
-    """Charter reasons pass through. ``bio_policy:`` reasons are cut to their
-    category (``bio_policy:block_phrase:<phrase>`` -> ``bio_policy:block_phrase``)
-    so no request text reaches mail reasons or the audit row. Anything else is
-    dropped."""
-    out: List[str] = []
-    for r in reasons:
-        if not isinstance(r, str):
-            continue
-        if r in CHARTER_REASONS:
-            code = r
-        elif r.startswith("bio_policy:"):
-            code = ":".join(r.split(":")[:2])
-        else:
-            continue
-        if code not in out:
-            out.append(code)
-    return out
+    Delegates to the shared ``mail_bio.mail_bio_request``.
+    """
+    return _shared_mail_bio_request(subject, body)
 
 
 def bio_seal(
@@ -199,54 +169,15 @@ def bio_seal(
 ) -> Optional[Dict[str, Any]]:
     """Tighten-only bio pre-probe for mail content.
 
-    Returns ``None`` when mail may proceed to the mail gate. Otherwise returns
-    a dict with ``decision`` (BLOCK|REVIEW), ``reasons`` (codes only),
-    ``error_code``, ``seal`` (``raw_json_probe`` | ``semantic_judge``),
-    ``scorer`` and, for the judge, ``bio_semantic`` (audit view: hashes and
-    scores only). Free text is scored by the same judge path as the bio
-    channel. Any unexpected error gives REVIEW.
+    Thin wrapper over the shared ``mail_bio.mail_bio_check`` (the same check
+    plain ``GovernedMail`` and the sidecar mail path run), with
+    ``sealed_mail:`` reason codes. Returns ``None`` when mail may proceed to
+    the mail gate. Otherwise returns a dict with ``decision`` (BLOCK|REVIEW),
+    ``reasons`` (codes only), ``error_code``, ``seal`` (``raw_json_probe`` |
+    ``semantic_judge``), ``scorer`` and, for the judge, ``bio_semantic``
+    (audit view: hashes and scores only). Any unexpected error gives REVIEW.
     """
-    # Lazy import: sidecar pulls the HTTP server module; keep import cheap.
-    from .sidecar import SidecarService
-
-    judge = judge if judge is not None else DEFAULT_JUDGE
-    for where, text in (("subject", subject), ("body", body)):
-        probe = _maybe_json_dict(text)
-        if probe is not None and SidecarService._bio_shaped_probe(probe):
-            return {
-                "decision": "BLOCK",
-                "reasons": [
-                    f"sealed_mail:bio_backdoor_blocked:{where}:use_channel_bio",
-                ],
-                "error_code": "GOV_INTENT_INVALID",
-                "seal": "raw_json_probe",
-                "scorer": judge.scorer_id,
-                "bio_semantic": None,
-            }
-
-    try:
-        judgement: BioJudgement = judge_bio_request(mail_bio_request(subject, body), judge)
-    except Exception:  # fail closed; message deliberately not propagated
-        return {
-            "decision": "REVIEW",
-            "reasons": [REASON_SEAL, REASON_SEAL_ERROR],
-            "error_code": "GOV_BIO_SEMANTIC_REVIEW",
-            "seal": "semantic_judge",
-            "scorer": judge.scorer_id,
-            "bio_semantic": None,
-        }
-    policy = judgement.policy
-    if policy.decision == "ALLOW_CANDIDATE":
-        return None
-    decision = policy.decision if policy.decision in ("BLOCK", "REVIEW") else "BLOCK"
-    return {
-        "decision": decision,
-        "reasons": [REASON_SEAL] + _reason_codes(policy.reasons),
-        "error_code": policy.error_code,
-        "seal": "semantic_judge",
-        "scorer": judgement.scorer_id,
-        "bio_semantic": semantic_audit_dict(judgement),
-    }
+    return mail_bio_check(subject, body, judge=judge, reason_prefix=SEAL_REASON_PREFIX)
 
 
 def recipients_digest(recipients: Iterable[str]) -> str:
@@ -418,17 +349,15 @@ class SealedMailAdapter:
         # 2. Bio seal before the mail gate (judge off the event loop, like
         #    govern_bio_request). Any exception here is a REVIEW seal, never a
         #    pass-through to the gate.
-        try:
-            sealed = await asyncio.to_thread(bio_seal, subject, body, judge=self.__judge)
-        except Exception:
-            sealed = {
-                "decision": "REVIEW",
-                "reasons": [REASON_SEAL, REASON_SEAL_ERROR],
-                "error_code": "GOV_BIO_SEMANTIC_REVIEW",
-                "seal": "semantic_judge",
-                "scorer": self.__judge.scorer_id,
-                "bio_semantic": None,
-            }
+        #    Shared fail-closed wrapper (mail_bio): exception or timeout -> REVIEW.
+        #    ``bio_seal`` is looked up at call time (tests patch it).
+        sealed = await mail_bio_check_async(
+            subject,
+            body,
+            judge=self.__judge,
+            reason_prefix=SEAL_REASON_PREFIX,
+            check=lambda s, b, **kw: bio_seal(s, b, judge=kw.get("judge")),
+        )
         if sealed is not None:
             decision = sealed["decision"] if sealed["decision"] in ("BLOCK", "REVIEW") else "BLOCK"
             sealed["decision"] = decision
