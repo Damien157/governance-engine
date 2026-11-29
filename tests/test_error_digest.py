@@ -367,6 +367,39 @@ class TestClassAllowlist(unittest.TestCase):
         self.assertIsNotNone(ed.coerce_key(os.urandom(32)))
 
 
+class TestSqliteAllowlist(unittest.TestCase):
+    """sqlite3.OperationalError / IntegrityError by identity only (Damien, after #53)."""
+
+    def test_real_sqlite_classes_are_labelled(self):
+        import sqlite3
+
+        self.assertEqual(ed.class_label(sqlite3.OperationalError), "sqlite3.OperationalError")
+        self.assertEqual(ed.class_label(sqlite3.IntegrityError), "sqlite3.IntegrityError")
+        for label in ("sqlite3.OperationalError", "sqlite3.IntegrityError"):
+            self.assertLessEqual(len(label), ed.CLASS_MAX)
+            self.assertEqual(ed.safe_class(label), label)
+        c = sqlite3.connect(":memory:")
+        try:
+            c.execute("SELECT * FROM no_such_table")
+        except sqlite3.OperationalError as e:
+            self.assertEqual(ed.error_digest(e, key=KEY)["error_class"], "sqlite3.OperationalError")
+
+    def test_fakes_and_other_sqlite_classes_stay_invalid(self):
+        import sqlite3
+
+        fakes = [
+            type("OperationalError", (sqlite3.OperationalError,), {}),  # run-time subclass
+            type("OperationalError", (Exception,), {"__module__": "sqlite3"}),  # spoofed module
+            type("IntegrityError", (sqlite3.IntegrityError,), {"__module__": "sqlite3"}),
+            sqlite3.DatabaseError, sqlite3.Error, sqlite3.ProgrammingError,  # nothing else from sqlite3
+        ]
+        for cls in fakes:
+            self.assertEqual(ed.class_label(cls), "<invalid>", cls)
+        self.assertEqual(ed.error_digest(fakes[0]("x"), key=KEY)["error_class"], "<invalid>")
+        for name in ("OperationalError", "sqlite3.DatabaseError", "sqlite3.Error", "sqlite3.OperationalError\n"):
+            self.assertEqual(ed.safe_class(name), "<invalid>", repr(name))
+
+
 # --------------------------------------------------------------------------- #
 # Every converted path end to end
 # --------------------------------------------------------------------------- #
@@ -567,6 +600,68 @@ class TestPaths(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(needle, stored + logs)
                 self.assertNotIn(needle[:12], stored + logs)
                 self.assertIn("<invalid>", json.dumps(env, default=str))
+
+    def _degrade(self, s):
+        real_qp = s._run_qp_step
+
+        def degraded(intent):
+            out = real_qp(intent)
+            out.update(status="cbf_only_after:unknown", feasible=True, fail_closed=False)
+            return out
+
+        s._run_qp_step = degraded
+
+    async def test_real_sqlite_integrity_error_on_final_write_is_labelled(self):
+        # A real SQLite trigger aborts the linked stack_tightened row: the real
+        # log_decision raises sqlite3.IntegrityError (message = CRAFTED).
+        s = self.make_stack()
+        self._degrade(s)
+        msg = CRAFTED.replace("'", "''")
+        s.engine.storage.conn.execute(
+            "CREATE TRIGGER fail_final BEFORE INSERT ON audit_log WHEN NEW.result = 'stack_tightened' "
+            f"BEGIN SELECT RAISE(ABORT, '{msg}'); END"
+        )
+        s.engine.storage.conn.commit()
+        env, logs, _ = await self.run_govern(s, CONTROL)
+        self.assertEqual(env["decision"], "BLOCK")
+        self.assertEqual(env["audit"]["final_write_error"]["error_class"], "sqlite3.IntegrityError")
+        self.assertIn("audit_final_write_failed:sqlite3.IntegrityError", env["notes"])
+        trace = env["audit"]["final_write_trace"]
+        self.assertEqual(trace["kind"], "audit_row")
+        self.assertIn('"error_class":"sqlite3.IntegrityError"', db_text(s.engine.storage.conn).replace(" ", ""))
+
+    async def test_real_sqlite_operational_error_on_final_write_is_logged(self):
+        # Real read-only database for the final write and the trace row:
+        # sqlite3.OperationalError ("attempt to write a readonly database"),
+        # then the fallback file + the audit_final_write_failed log line.
+        s = self.make_stack()
+        self._degrade(s)
+        storage = s.engine.storage
+        real = storage.log_decision
+        calls = {"n": 0}
+
+        def readonly_after_first(*a, **kw):
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                storage.conn.execute("PRAGMA query_only = ON")
+                try:
+                    return real(*a, **kw)
+                finally:
+                    storage.conn.execute("PRAGMA query_only = OFF")
+            return real(*a, **kw)
+
+        storage.log_decision = readonly_after_first
+        env, logs, _ = await self.run_govern(s, CONTROL)
+        self.assertEqual(env["decision"], "BLOCK")
+        self.assertEqual(env["audit"]["final_write_error"]["error_class"], "sqlite3.OperationalError")
+        trace = env["audit"]["final_write_trace"]
+        self.assertEqual(trace["kind"], "fallback_file")
+        self.assertEqual(trace.get("trace_row_error", {}).get("error_class", "sqlite3.OperationalError"),
+                         "sqlite3.OperationalError")
+        self.assertIn("sqlite3.OperationalError", self.files_text())
+        self.assertIn("audit_final_write_failed", logs)
+        self.assertIn("sqlite3.OperationalError", logs)
+        self.assertNotIn("<invalid>", json.dumps(env["audit"]["final_write_error"]))
 
     async def test_govern_error_log(self):
         s = self.make_stack()
