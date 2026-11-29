@@ -73,6 +73,28 @@ Limits:
 - Anyone holding the signing key can forge rows and the cutover record, as before.
 - The cutover boundary is a guard against old-format writers, not against key theft. Tail deletion is not detected by v2 hashing or the cutover; that is the #35 head anchor's job, within its own limits (above).
 
+## Plain-mail bio gap (one shared mail bio check)
+
+| Bug | Solution |
+|-----|----------|
+| **Plain mail had no bio check** — only `SealedMailAdapter` ran the bio seal. Plain `GovernedMail.check` / `require_allow`, the `ActionBus` `mail` channel and sidecar `channel=mail` sent subject + body straight to `govern()`, whose default mail policy ALLOWed bio-risky text (pinned in `test_sealed_mail.py` as `raw["decision"] == "ALLOW"`). Attachments were not accepted or scanned on any mail path. The sealed seal also only caught exact substrings, so case-preserving spacing / punctuation / full-width / zero-width / lookalike variants of an existing trigger phrase passed. | New `governed_stack/mail_bio.py` holds the **one** mail bio check (`mail_bio_check` + `mail_bio_check_async`). Plain `GovernedMail`, the sidecar mail path and `SealedMailAdapter.bio_seal` all call it; the judge is the bio channel's (`judge_bio_request`). It scans subject + body + attachment text (attachments are `str` or `{"text", "name"/"filename"}`; anything else → REVIEW `attachment_not_scannable`); To/Cc/From are never passed in. Tighten-only: a BLOCK/REVIEW is returned before `govern()` runs (so no approval voucher reaches it) and is audited with `enqueue_review=False` (digests and counts only, no text or addresses). Scanner exception → REVIEW `<prefix>:bio_seal_error`; timeout (`bio_timeout_s`, default judge timeout + 2 s) → REVIEW `<prefix>:bio_seal_timeout`; a malformed scanner result is never ALLOW. If the raw text is clean, the same judge also scores two mechanical normal forms (`canonical_forms`: NFKC, format-char removal, casefold, small Cyrillic/Greek lookalike map, dash/whitespace/punctuation folding); a denial there adds `<prefix>:bio_seal_normalized`. Tests: `tests/test_mail_bio_gap.py`. |
+
+**Residuals (not fixed here):**
+- Semantic paraphrase (reworded or word-reordered text) is only as good as the configured classifier; the default is the offline stub heuristic. Fully reversing word order of a block phrase is not caught.
+- The lookalike map is a short explicit list, not the Unicode confusables table (UTS #39).
+- The timeout stops waiting but cannot kill the worker thread; a hung classifier thread keeps running in the background.
+- Binary attachments (PDF, images) are not text-extracted; they are REVIEW, not scanned. `SealedMailAdapter.propose_draft` has no attachment input.
+- Sealed mail runs the shared check twice (its own seal, then plain `GovernedMail.check`): extra latency, no loosening.
+- Recipient policy (who mail goes to) is out of scope; routing is deliberately not scanned.
+
+## Mail + bio channel: one normalising pipeline, strictest stage wins (combines #48 and #49)
+
+| Bug | Solution |
+|-----|----------|
+| In #48 the normalised second look in `mail_bio.mail_bio_check` ran only when the raw judgement was ALLOW_CANDIDATE: a raw REVIEW skipped it, so a normalised BLOCK was lost (raw REVIEW + normalised BLOCK returned REVIEW). The normalisation lived only in mail, so `GovernedBio` / `channel=bio` judged the same variant differently. The structural phrase match was raw-substring only (#49 found spacing/punctuation variants slipping on every path). A bio REVIEW on plain mail skipped `govern()`, so it could soften a `govern()` BLOCK to REVIEW. Bytes attachments were REVIEW without being decoded; recipient display names were not scanned. | `bio_semantic_judge.judge_bio_request` is now THE pipeline for every caller (GovernedBio via `govern_bio_request`, sidecar bio, plain/bus/sidecar/sealed mail via `mail_bio_check`). It always runs every stage (raw, `canonical_1`, `canonical_2` from `bio_policy.canonical_forms`) and keeps the most severe (BLOCK > REVIEW > ALLOW_CANDIDATE; tie keeps raw); `BioJudgement.stage` / audit `stage` records which. `classify_bio` and the stub scorer's risk-raising cue lists use `bio_policy.phrase_hit` (raw, then `canonical_text`: NFKC, Cf removed, casefold, lookalikes, punctuation/space folded) — from #49. Plain mail: a bio REVIEW (clinical-only, scanner error, timeout) still calls `govern()` without a voucher, only as a floor: a `govern()` BLOCK makes it BLOCK (`mail:govern_floor_block`), an ALLOW never releases it. Bytes attachments are decoded strictly (UTF-16 with BOM, else UTF-8); undecodable, binary (control bytes) or >10 MiB content is REVIEW `attachment_not_scannable`, never a TypeError. Recipient addresses are never scanned; only `Name <addr>` display names (free text) are. Tests: `tests/test_mail_bio_combined.py`. |
+
+Limits: the stage pipeline runs the semantic judge up to three times (the mail timeout default is scaled by the stage count). Clinical-only mail is REVIEW and, as before, not queued (no reviewer can approve mail into a send). Lookalike map is still a short explicit list (not UTS #39).
+
 ## Residual known issues
 
 - `adaptive_re_update_unclamped` remains available and can overshoot by design (opt-in regression).
