@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -114,7 +115,8 @@ def test_empty_value_ignored(empty_fs):
     assert assert_agent_environment({"GMAIL_TOKEN": "  "}, **empty_fs) == "agent"
 
 
-def test_sidecar_role_allowed(empty_fs):
+def test_sidecar_role_allowed(monkeypatch, empty_fs):
+    monkeypatch.setattr(cg, "_STARTUP_ROLE", "sidecar")  # a process STARTED as sidecar
     (empty_fs["home"] / ".twurlrc").write_text("t", encoding="utf-8")
     env = {ROLE_ENV: "sidecar", "GMAIL_TOKEN": SECRET, "SLACK_BOT_TOKEN": "xoxb-1"}
     assert assert_agent_environment(env, **empty_fs) == "sidecar"
@@ -207,10 +209,13 @@ def test_stack_builds_in_sidecar_role(monkeypatch, tmp_path):
 DIGEST_KEY = "d1" * 32  # 64 hex chars = 32 bytes; must never be echoed
 
 
-def test_forbidden_names_are_the_digest_key_vars():
+def test_forbidden_names_are_the_digest_and_anchor_key_vars():
     assert AGENT_FORBIDDEN_NAMES == {
-        "GOVERNANCE_ERROR_DIGEST_KEY", "GOVERNANCE_ERROR_DIGEST_KEY_FILE"
+        "GOVERNANCE_ERROR_DIGEST_KEY", "GOVERNANCE_ERROR_DIGEST_KEY_FILE",
+        "GOVERNANCE_ANCHOR_SIGNING_KEY", "GOVERNANCE_ANCHOR_SIGNING_KEY_FILE",
     }
+    assert cg.AGENT_FORBIDDEN_SECRET_PREFIXES == (
+        "governance_error_digest_key", "governance_anchor_signing_key")
 
 
 @pytest.mark.parametrize("name", sorted(AGENT_FORBIDDEN_NAMES))
@@ -236,7 +241,8 @@ def test_other_governance_vars_not_flagged(empty_fs):
 
 @pytest.mark.parametrize(
     "entry", ["governance_error_digest_key", "GOVERNANCE-ERROR-DIGEST-KEY.hex",
-              "governance_error_digest_key_v2"],
+              "governance_error_digest_key_v2", "governance_anchor_signing_key",
+              "GOVERNANCE-ANCHOR-SIGNING-KEY.pem"],
 )
 def test_digest_key_secret_file_trips_path_only(entry, caplog, empty_fs):
     secret_file = empty_fs["secret_dirs"][0] / entry
@@ -270,7 +276,20 @@ def test_digest_key_file_var_target_trips_path_only(tmp_path, caplog, empty_fs):
     _assert_no_leak(ei.value, caplog, DIGEST_KEY)
 
 
-def test_digest_key_allowed_in_sidecar_role(empty_fs):
+@pytest.mark.parametrize("var", list(cg.AGENT_FORBIDDEN_FILE_VARS))
+def test_every_key_file_var_target_trips_path_only(var, tmp_path, caplog, empty_fs):
+    key_file = tmp_path / "elsewhere" / "k.bin"
+    key_file.parent.mkdir()
+    key_file.write_text(DIGEST_KEY, encoding="utf-8")
+    assert find_credential_files(**empty_fs, environ={var: str(key_file)}) == [str(key_file)]
+    with caplog.at_level(logging.ERROR), pytest.raises(RawCredentialError) as ei:
+        assert_agent_environment({var: str(key_file)}, **empty_fs)
+    assert ei.value.names == [var, str(key_file)]
+    _assert_no_leak(ei.value, caplog, DIGEST_KEY)
+
+
+def test_digest_key_allowed_in_sidecar_role(monkeypatch, empty_fs):
+    monkeypatch.setattr(cg, "_STARTUP_ROLE", "sidecar")
     (empty_fs["secret_dirs"][0] / "governance_error_digest_key").write_text(DIGEST_KEY)
     env = {ROLE_ENV: "sidecar", "GOVERNANCE_ERROR_DIGEST_KEY": DIGEST_KEY}
     assert assert_agent_environment(env, **empty_fs) == "sidecar"
@@ -312,8 +331,33 @@ def test_env_role_flip_alone_is_refused(monkeypatch, empty_fs):
 
 
 def test_explicit_environ_does_not_change_cache(empty_fs):
-    assert assert_agent_environment({ROLE_ENV: "sidecar"}, **empty_fs) == "sidecar"
+    assert assert_agent_environment({ROLE_ENV: "sidecar"}, **empty_fs) == "agent"
     assert cg._STARTUP_ROLE == "agent"
+
+
+def test_explicit_environ_can_only_make_role_stricter(monkeypatch, caplog, empty_fs):
+    # The gap: environ=os.environ used to read the LIVE role and skip the cache.
+    monkeypatch.setenv(ROLE_ENV, "sidecar")
+    monkeypatch.setenv("GMAIL_TOKEN", SECRET)
+    assert cg.process_role(os.environ) == "agent"
+    assert cg.process_role({ROLE_ENV: "sidecar"}) == "agent"
+    with caplog.at_level(logging.ERROR), pytest.raises(RawCredentialError) as ei:
+        assert_agent_environment(os.environ, **empty_fs)
+    assert "GMAIL_TOKEN" in ei.value.names
+    _assert_no_leak(ei.value, caplog, SECRET)
+    # Started as sidecar: an explicit agent (or unknown) role tightens it.
+    monkeypatch.setattr(cg, "_STARTUP_ROLE", "sidecar")
+    assert cg.process_role({ROLE_ENV: "sidecar"}) == "sidecar"
+    assert cg.process_role({}) == "agent"  # unset in the mapping means agent
+    assert cg.process_role({ROLE_ENV: "agent"}) == "agent"
+    assert cg.process_role({ROLE_ENV: "bogus"}) == "bogus"
+    with pytest.raises(RawCredentialError):
+        assert_agent_environment({ROLE_ENV: "agent", "GMAIL_TOKEN": SECRET}, **empty_fs)
+    with pytest.raises(RawCredentialError):
+        assert_agent_environment({ROLE_ENV: "bogus"}, **empty_fs)
+    # Unknown startup role is never loosened by a mapping.
+    monkeypatch.setattr(cg, "_STARTUP_ROLE", "bogus")
+    assert cg.process_role({ROLE_ENV: "sidecar"}) == "bogus"
 
 
 def test_lint_rejects_role_writes_in_src(tmp_path):

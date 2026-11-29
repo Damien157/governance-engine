@@ -20,16 +20,17 @@ variable NAMES / file PATHS only (never values, never file contents). It checks:
   /var/run/secrets). Existence + readability only; contents are never opened.
 
 Governance secrets: ``AGENT_FORBIDDEN_NAMES`` (the error-digest HMAC key,
-see docs/ERROR_DIGEST.md) are not provider tokens, but the agent must not hold
+see docs/ERROR_DIGEST.md, and the audit anchor signing key) are not provider tokens, but the agent must not hold
 them either. They trip the same check by name (env var) or path (the file the
-``*_KEY_FILE`` var names, or a ``governance_error_digest_key*`` entry in a
-mounted secret dir).
+``*_KEY_FILE`` var names, or a ``governance_error_digest_key*`` /
+``governance_anchor_signing_key*`` entry in a mounted secret dir).
 
 Sidecar allowlist: a process that is meant to hold tokens declares
 ``HAVEN_PROCESS_ROLE=sidecar`` in its own launch environment. Any other role
 value is refused (fail closed); unset means ``agent``. The role is read ONCE,
 when this module is first imported, and cached: a later ``os.environ`` change
-cannot switch the tripwire off. If the live value no longer matches an
+cannot switch the tripwire off, and an explicit mapping passed to
+``process_role`` / ``assert_agent_environment`` can only make it stricter. If the live value no longer matches an
 ``agent`` startup role, the check refuses (tamper signal).
 
 Honest scope: this inspects the agent's own process environment and a fixed
@@ -109,9 +110,19 @@ SECRET_DIRS: tuple[str, ...] = ("/run/secrets", "/var/run/secrets")
 # provider name rules miss them). Reported by name / path only.
 ERROR_DIGEST_KEY_ENV = "GOVERNANCE_ERROR_DIGEST_KEY"
 ERROR_DIGEST_KEY_FILE_ENV = "GOVERNANCE_ERROR_DIGEST_KEY_FILE"
-AGENT_FORBIDDEN_NAMES = frozenset({ERROR_DIGEST_KEY_ENV, ERROR_DIGEST_KEY_FILE_ENV})
+# Audit-head anchor signing key (deploy/no-creds: anchor-publisher only).
+ANCHOR_SIGNING_KEY_ENV = "GOVERNANCE_ANCHOR_SIGNING_KEY"
+ANCHOR_SIGNING_KEY_FILE_ENV = "GOVERNANCE_ANCHOR_SIGNING_KEY_FILE"
+AGENT_FORBIDDEN_NAMES = frozenset(
+    {ERROR_DIGEST_KEY_ENV, ERROR_DIGEST_KEY_FILE_ENV, ANCHOR_SIGNING_KEY_ENV, ANCHOR_SIGNING_KEY_FILE_ENV}
+)
+# Env vars that name a key FILE: the file itself is flagged if readable.
+AGENT_FORBIDDEN_FILE_VARS: tuple[str, ...] = (ERROR_DIGEST_KEY_FILE_ENV, ANCHOR_SIGNING_KEY_FILE_ENV)
 # Mounted-secret entry names (normalised: lower case, "-"/"." -> "_").
-AGENT_FORBIDDEN_SECRET_PREFIXES: tuple[str, ...] = ("governance_error_digest_key",)
+AGENT_FORBIDDEN_SECRET_PREFIXES: tuple[str, ...] = (
+    "governance_error_digest_key",
+    "governance_anchor_signing_key",
+)
 
 
 class RawCredentialError(RuntimeError):
@@ -173,9 +184,11 @@ def find_credential_files(
 ) -> List[str]:
     """Sorted PATHS of readable provider credential files (contents never read).
 
-    Also flags governance secrets the agent must not see: the file named by
-    ``GOVERNANCE_ERROR_DIGEST_KEY_FILE`` (in ``environ``, default the process
-    env) and ``governance_error_digest_key*`` entries in the secret dirs.
+    Also flags governance secrets the agent must not see: the files named by
+    ``GOVERNANCE_ERROR_DIGEST_KEY_FILE`` / ``GOVERNANCE_ANCHOR_SIGNING_KEY_FILE``
+    (in ``environ``, default the process env) and
+    ``governance_error_digest_key*`` / ``governance_anchor_signing_key*``
+    entries in the secret dirs.
     """
     env = os.environ if environ is None else environ
     home = Path.home() if home is None else Path(home)
@@ -183,9 +196,10 @@ def find_credential_files(
     dirs = [Path(d) for d in (SECRET_DIRS if secret_dirs is None else secret_dirs)]
     candidates = [home / rel for rel in HOME_CREDENTIAL_FILES]
     candidates += [cwd / rel for rel in CWD_CREDENTIAL_FILES]
-    key_file = env.get(ERROR_DIGEST_KEY_FILE_ENV)
-    if isinstance(key_file, str) and key_file.strip():
-        candidates.append(Path(key_file))
+    for var in AGENT_FORBIDDEN_FILE_VARS:
+        key_file = env.get(var)
+        if isinstance(key_file, str) and key_file.strip():
+            candidates.append(Path(key_file))
     hits = [str(p) for p in candidates if _readable(p)]
     for d in dirs:
         try:
@@ -210,9 +224,22 @@ _STARTUP_ROLE: str = _read_role(os.environ)
 
 
 def process_role(environ: Optional[Mapping[str, str]] = None) -> str:
-    """The cached startup role; an explicit ``environ`` mapping is read instead
-    (test / launcher seam: it never changes the cached value)."""
-    return _STARTUP_ROLE if environ is None else _read_role(environ)
+    """The role comes from the cached startup value (``_STARTUP_ROLE``) only.
+
+    An explicit ``environ`` mapping (``os.environ`` included) can only make it
+    STRICTER, never looser: an unknown role in either wins (refused later),
+    then ``agent`` in either wins. So ``environ=os.environ`` after a live
+    ``HAVEN_PROCESS_ROLE=sidecar`` edit still yields ``agent``.
+    """
+    if environ is None:
+        return _STARTUP_ROLE
+    explicit = _read_role(environ)
+    for role in (_STARTUP_ROLE, explicit):
+        if role not in KNOWN_ROLES:
+            return role
+    if ROLE_AGENT in (_STARTUP_ROLE, explicit):
+        return ROLE_AGENT
+    return ROLE_SIDECAR
 
 
 def assert_agent_environment(
@@ -262,6 +289,7 @@ def assert_agent_environment(
 
 
 __all__ = [
+    "AGENT_FORBIDDEN_FILE_VARS",
     "AGENT_FORBIDDEN_NAMES",
     "AGENT_FORBIDDEN_SECRET_PREFIXES",
     "ROLE_ENV",
