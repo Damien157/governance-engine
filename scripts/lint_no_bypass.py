@@ -123,6 +123,12 @@ SEALED_CONNECTOR_PREFIXES: Tuple[str, ...] = (
     "src/governed_stack/mail_relay",
     "src/governed_stack/credential_guard.py",
 )
+# Modules whose provider host names are a DENY/probe list (the agent's
+# boundary self-test checks those hosts are UNreachable). Exempt from the
+# host-name rule ONLY; every other raw-credential rule still applies.
+PROVIDER_HOST_PROBE_LISTS: Tuple[str, ...] = (
+    "src/governed_stack/credential_boundary.py",
+)
 # Reviewed dynamic env readers: (path, Class.func) -> non-provider names only.
 DYNAMIC_ENV_REVIEWED: frozenset[Tuple[str, str]] = frozenset(
     {
@@ -360,6 +366,8 @@ class _CredentialVisitor(ast.NodeVisitor):
         self._imports(node, [node.module or ""])
 
     def visit_Constant(self, node: ast.Constant) -> None:
+        if self.rel in PROVIDER_HOST_PROBE_LISTS:
+            return
         if isinstance(node.value, str) and id(node) not in self.docstrings:
             for host in PROVIDER_HOSTS:
                 if host in node.value:

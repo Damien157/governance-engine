@@ -216,6 +216,9 @@ def test_forbidden_names_are_the_digest_and_anchor_key_vars():
     }
     assert cg.AGENT_FORBIDDEN_SECRET_PREFIXES == (
         "governance_error_digest_key", "governance_anchor_signing_key")
+    # Same names #56's anchor_key reads (credential_guard stays stdlib-only).
+    from governed_stack.anchor_key import ANCHOR_SECRET_ENV_VARS
+    assert set(ANCHOR_SECRET_ENV_VARS) <= AGENT_FORBIDDEN_NAMES
 
 
 @pytest.mark.parametrize("name", sorted(AGENT_FORBIDDEN_NAMES))
@@ -443,3 +446,15 @@ def test_lint_sealed_connectors_exempt_and_repo_clean():
     assert not lint.is_sealed_connector("src/governed_stack/mail.py")
     assert not lint.is_sealed_connector("scripts/governed_mail.py")
     assert lint.lint_paths(lint.iter_scan_files(ROOT)) == []
+
+
+def test_lint_probe_list_exempt_from_host_rule_only():
+    lint = _lint()
+    probe = "src/governed_stack/credential_boundary.py"
+    assert probe in lint.PROVIDER_HOST_PROBE_LISTS
+    assert not lint.is_sealed_connector(probe)  # may name hosts, may not read tokens
+    hosts = 'H = ("gmail.googleapis.com", 443)\n'
+    assert lint.scan_credentials(probe, hosts) == []
+    assert lint.scan_credentials("src/governed_stack/other.py", hosts)
+    token_read = "import os\nt = os.environ['GMAIL_TOKEN']\n"
+    assert lint.scan_credentials(probe, token_read), "token reads still banned in the probe module"
