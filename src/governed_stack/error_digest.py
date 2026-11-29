@@ -46,6 +46,7 @@ import hmac
 import logging
 import os
 import re
+import sqlite3
 import sys
 import threading
 from typing import Any, Dict, Optional, Tuple
@@ -96,6 +97,14 @@ REPO_EXCEPTIONS = frozenset({
     ("governed_stack.mail_relay_providers", "ProviderError"),
 })
 REPO_EXCEPTION_NAMES = frozenset(n for _, n in REPO_EXCEPTIONS)
+# The only third-party (stdlib, non-builtin) classes: the audit write path
+# raises these, and "audit write failed: <invalid>" is where the type matters
+# most. Matched by identity only; labelled with their dotted name.
+STDLIB_EXCEPTIONS: Dict[type, str] = {
+    sqlite3.OperationalError: "sqlite3.OperationalError",
+    sqlite3.IntegrityError: "sqlite3.IntegrityError",
+}
+STDLIB_EXCEPTION_NAMES = frozenset(STDLIB_EXCEPTIONS.values())
 # ProviderError digests are labelled "ProviderError.<kind>" (mail_relay_providers.KIND_*).
 PROVIDER_KINDS = frozenset({
     "credential_missing", "credential_scope_refused", "unreachable", "rate_limited",
@@ -235,7 +244,7 @@ def size_bucket(n: int) -> str:
 
 
 def _allowed_name(name: str) -> bool:
-    if name in BUILTIN_EXCEPTION_NAMES or name in REPO_EXCEPTION_NAMES:
+    if name in BUILTIN_EXCEPTION_NAMES or name in REPO_EXCEPTION_NAMES or name in STDLIB_EXCEPTION_NAMES:
         return True
     mod, _, leaf = name.rpartition(".")
     if mod == "ProviderError":
@@ -264,6 +273,9 @@ def class_label(cls: Any) -> str:
     ``__module__``) gets "<invalid>", never the real class's label.
     """
     try:
+        for known, label in STDLIB_EXCEPTIONS.items():
+            if cls is known:
+                return label
         name = cls.__name__
         if not isinstance(name, str) or not _CLASS_RE.fullmatch(name):
             return "<invalid>"
@@ -369,6 +381,7 @@ __all__ = [
     "BUILTIN_EXCEPTIONS",
     "REPO_EXCEPTIONS",
     "PROVIDER_KINDS",
+    "STDLIB_EXCEPTIONS",
     "short_tag",
     "size_bucket",
 ]
