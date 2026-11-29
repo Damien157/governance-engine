@@ -216,7 +216,7 @@ def _has(res, prefix):
 
 def _live():
     receipt = json.loads((FIX / "receipt.json").read_text())
-    akey = AnchorPublicKey((FIX / "anchor_pub.pem").read_bytes())
+    akey = AnchorPublicKey((FIX / "anchor_pub.pub").read_bytes())
     head = (FIX / "head.txt").read_text().strip()
     return receipt, akey, head
 
