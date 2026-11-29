@@ -47,7 +47,8 @@ through it. An agent that still holds a raw Gmail tool can bypass it. Real
 enforcement requires the agent's *only* mail tool to be the gated one (e.g.
 ``sealed_mail_mcp`` registered instead of the raw Gmail connector) AND an
 agent with no provider credentials or route; see ``docs/NO_RAW_CREDENTIALS.md``
-and ``deploy/no-creds/`` (``provider_relay`` consumes the spool).
+and ``deploy/no-creds/`` (the sidecar writes the spool; ``mail_relay``
+consumes it).
 """
 
 from __future__ import annotations
@@ -318,6 +319,45 @@ def record_denial(
     return str(new_id)
 
 
+DRAFT_SEAL_RESULT = "sealed_draft:allow"
+DRAFT_SEAL_ACTION = "sealed_mail_draft"
+STAGE_DRAFT_SEAL = "draft_seal"
+REASON_DRAFT_SEAL_FAILED = "sealed_mail:draft_seal_write_failed"
+
+
+def record_draft_seal(engine: object, *, entry_id: str, content_sha256: str, recipient_count: int) -> str:
+    """Signed ALLOW row binding a govern() entry to the exact draft content.
+
+    Written BEFORE the draft is spooled. ``content_sha256`` covers
+    to/cc/subject/body (``content_digest``), so the relay can refuse a spool
+    entry whose content (recipients included) is not what was approved.
+    Intent carries digests only (no text, no addresses). Raises on failure.
+    """
+    storage = getattr(engine, "storage", None)
+    log = getattr(storage, "log_decision", None)
+    if not callable(log):
+        raise RuntimeError("sealed_mail audit unavailable: engine lacks storage.log_decision")
+    signed = {
+        "action": DRAFT_SEAL_ACTION,
+        "channel": "mail",
+        "governed_entry_id": entry_id,
+        "content_sha256": content_sha256,
+        "recipient_count": int(recipient_count),
+    }
+    new_id = log(
+        intent=signed,
+        decision="ALLOW",
+        result=DRAFT_SEAL_RESULT,
+        verification_score=1.0,
+        risk_signal=0.0,
+        anomaly_signal=0.0,
+        policy_reasons=["SEALED_MAIL_DRAFT_SEAL"],
+        metadata=dict(signed, stage=STAGE_DRAFT_SEAL),
+        enqueue_review=False,
+    )
+    return str(new_id)
+
+
 async def _maybe_await(value: Any) -> Any:
     if inspect.isawaitable(value):
         return await value
@@ -552,6 +592,21 @@ class SealedMailAdapter:
             entry_id=result.get("entry_id"),
             content_sha256=content_digest(env_to, env_subject, env_body, env_cc),
         )
+        # 6. Signed seal row (entry_id -> approved content hash) BEFORE the
+        #    spool write: no seal row, no draft. The relay requires it.
+        if not payload.entry_id:
+            return self._denied(STAGE_DRAFT_SEAL, "BLOCK", [REASON_DRAFT_SEAL_FAILED],
+                                error_code="GOV_AUDIT_UNAVAILABLE", entry_id=None)
+        try:
+            seal_id = record_draft_seal(
+                getattr(self.__mail.stack, "engine", None),
+                entry_id=payload.entry_id,
+                content_sha256=payload.content_sha256,
+                recipient_count=len(env_to) + len(env_cc),
+            )
+        except Exception:
+            return self._denied(STAGE_DRAFT_SEAL, "BLOCK", [REASON_DRAFT_SEAL_FAILED],
+                                error_code="GOV_AUDIT_UNAVAILABLE", entry_id=payload.entry_id)
         backend_out = await _maybe_await(self.__backend(payload))
         return {
             "ok": True,
@@ -561,6 +616,7 @@ class SealedMailAdapter:
             "written": True,
             "entry_id": result.get("entry_id"),
             "draft": payload.as_dict(),
+            "seal_entry_id": seal_id,
             "backend_result": backend_out,
         }
 

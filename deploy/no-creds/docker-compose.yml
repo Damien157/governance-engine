@@ -1,102 +1,176 @@
-# No-raw-credentials deployment shape (governance-engine).
+# Agent boundary deployment shape (governance-engine, feat/agent-boundary).
+# Carried from PR #44 (Universe); relay swapped for #41's mail_relay.
 #
-# ENFORCEMENT lives here, not in Python: separate users, the agent has no
-# secrets mounted, and the agent's only network is `agent_internal`
-# (internal: true = no route off the host). The agent reaches
-#   * the governance sidecar over a Unix socket (no network needed), and
-#   * the internet ONLY through `egress-proxy`, which allows the hosts in
-#     egress-proxy/filter (your model API) and denies everything else,
-#     including every mail / calendar / social provider.
-# Only `relay` gets the provider credential (as a mounted secret) and a
-# network with a route out.
+# ENFORCEMENT lives here, not in Python: separate UIDs, per-service secrets,
+# and networks. Who holds what:
 #
-# NOT EXECUTED in CI: tests/test_credential_boundary.py parses this file and
-# asserts the invariants above; nobody has run `docker compose up` on it in
-# this PR. Verify on your host before relying on it.
+#   service           secrets (only these, only here)          network
+#   sidecar           governance_signing_key,                  none (Unix socket)
+#                     governance_error_digest_key
+#   relay             relay_signing_key, provider_token        egress (+ gate pubkey)
+#   anchor-publisher  governance_anchor_signing_key            anchor_internal -> anchor-egress-proxy
+#   agent             NOTHING                                  agent_internal -> egress-proxy
 #
-#   AGENT_IMAGE=your-agent:tag docker compose -f deploy/no-creds/docker-compose.yml up
+# Draft flow: agent -> POST /v1/mail/draft on the sidecar socket -> sidecar
+# runs govern() + writes a signed seal row (entry_id <-> content hash) and the
+# spool file -> relay re-verifies against a read-only snapshot of the gate DB
+# using the gate PUBLIC key, claims the ALLOW row once (atomic, in its own
+# signed DB), uploads to Drafts. The agent cannot write the spool (no
+# mail-outbox volume, not in group 10011) and no signing key is mounted into
+# its container.
 #
-# The agent image must contain governed_stack (pip install the repo) so the
-# entrypoint can run the credential self-test (a TRIPWIRE) before exec.
+# Proven on every push/PR by .github/workflows/agent-boundary.yml:
+#   deploy/no-creds/make-dev-secrets.sh
+#   docker compose -f deploy/no-creds/docker-compose.yml up -d --build --wait
+#   docker compose -f deploy/no-creds/docker-compose.yml exec -T agent \
+#       python - < tests/boundary/check_agent_boundary.py
+#
+# AGENT_IMAGE defaults to the repo `agent` stage (governed_stack, which
+# the entrypoint TRIPWIRE and the boundary check need). Set AGENT_IMAGE and
+# AGENT_COMMAND for your real agent.
 
 name: governed-no-creds
+
+x-hardening: &hardening
+  read_only: true
+  tmpfs: ["/tmp"]
+  cap_drop: ["ALL"]
+  security_opt: ["no-new-privileges:true"]
 
 services:
   sidecar:
     build:
       context: ../..
+    image: governed-no-creds-base:local
+    <<: *hardening
     user: "10001:10010"
+    group_add: ["10011", "10012"]
     command: ["python", "scripts/run_sidecar.py", "--unix-socket", "/run/governance/sidecar.sock"]
     network_mode: "none"
-    read_only: true
-    tmpfs: ["/tmp"]
-    cap_drop: ["ALL"]
-    security_opt: ["no-new-privileges:true"]
     environment:
+      HAVEN_PROCESS_ROLE: sidecar
       GOVERNANCE_REQUIRE_PERSISTED_KEY: "1"
       GOVERNANCE_DB_PATH: /app/artifacts/customer/audit.db
-      GOVERNANCE_SIGNING_KEY_PATH: /app/artifacts/customer/signing_key.pem
+      GOVERNANCE_SIGNING_KEY_PATH: /run/secrets/governance_signing_key
+      GOVERNANCE_ERROR_DIGEST_KEY_FILE: /run/secrets/governance_error_digest_key
+      GOVERNANCE_DRAFT_SPOOL_DIR: /outbox
+      GOVERNANCE_DRAFT_ALLOWLIST: ${DRAFT_ALLOWLIST:-}
+    secrets: [governance_signing_key, governance_error_digest_key]
     volumes:
       - gov-socket:/run/governance
       - gov-audit:/app/artifacts/customer
+      - mail-outbox:/outbox
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,sys; sys.exit(0 if os.path.exists('/run/governance/sidecar.sock') else 1)"]
+      interval: 2s
+      retries: 30
 
   relay:
-    build:
-      context: ../..
+    image: governed-no-creds-base:local
+    depends_on: [sidecar]
+    <<: *hardening
     user: "10003:10011"
+    group_add: ["10012"]
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        while :; do
+        python -m governed_stack.mail_relay --spool /outbox
+        --partner "$${RELAY_PARTNER}" --provider "$${RELAY_PROVIDER}"
+        --gate-db /app/artifacts/customer/audit.db
+        --gate-public-key /etc/governance/gate_public_key.pem
+        --relay-db /var/lib/relay/relay_audit.db
+        --relay-key /run/secrets/relay_signing_key
+        --token-file /run/secrets/provider_token || true;
+        sleep "$${RELAY_INTERVAL:-30}";
+        done
+    networks: [egress]
+    environment:
+      HAVEN_PROCESS_ROLE: sidecar
+      RELAY_PARTNER: ${RELAY_PARTNER:-demo-partner}
+      RELAY_PROVIDER: ${RELAY_PROVIDER:-gmail}
+      HAVEN_RELAY_ALLOWLIST: ${RELAY_ALLOWLIST:-}
+    secrets: [relay_signing_key, provider_token]
+    configs:
+      - source: gate_public_key
+        target: /etc/governance/gate_public_key.pem
+    volumes:
+      - gov-audit:/app/artifacts/customer:ro
+      - mail-outbox:/outbox
+      - relay-audit:/var/lib/relay
+
+  # PLACEHOLDER: publishes signed audit head anchors. The real sink (Rekor)
+  # lands in a separate PR; this only fixes where the key lives (here, and
+  # nowhere else) and that its only route out is the anchor store.
+  anchor-publisher:
+    image: governed-no-creds-base:local
+    depends_on: [sidecar, anchor-egress-proxy]
+    <<: *hardening
+    user: "10004:10012"
     command:
       - python
-      - -m
-      - governed_stack.provider_relay
-      - --outbox
-      - /outbox
-      - --credential-file
-      - /run/secrets/provider_token
-    networks: [egress]
-    read_only: true
-    tmpfs: ["/tmp"]
-    cap_drop: ["ALL"]
-    security_opt: ["no-new-privileges:true"]
-    secrets: [provider_token]
+      - -c
+      - "import os,time; print('anchor-publisher placeholder: key file', 'present' if os.path.exists(os.environ['GOVERNANCE_ANCHOR_SIGNING_KEY_FILE']) else 'MISSING', '- no sink configured', flush=True); time.sleep(10**9)"
+    networks: [anchor_internal]
+    environment:
+      HAVEN_PROCESS_ROLE: sidecar
+      GOVERNANCE_ANCHOR_SIGNING_KEY_FILE: /run/secrets/governance_anchor_signing_key
+      HTTPS_PROXY: http://anchor-egress-proxy:8888
+    secrets: [governance_anchor_signing_key]
     volumes:
-      - mail-outbox:/outbox
+      - gov-audit:/app/artifacts/customer:ro
 
   egress-proxy:
     build:
       context: ./egress-proxy
+    image: governed-no-creds-proxy:local
     networks: [agent_internal, egress]
     read_only: true
     tmpfs: ["/tmp", "/run/tinyproxy", "/var/log/tinyproxy"]
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
 
-  agent:
-    image: ${AGENT_IMAGE:?set AGENT_IMAGE to your agent image}
-    user: "10002:10002"
-    group_add: ["10010", "10011"]
-    depends_on: [sidecar, relay, egress-proxy]
-    # Preflight TRIPWIRE: refuses to exec the agent (exit 3) if it finds
-    # credential material or a provider route. Replace `agent` with your
-    # agent's command.
-    entrypoint: ["python", "-m", "governed_stack.credential_boundary", "--"]
-    command: ["agent"]
-    networks: [agent_internal]
+  anchor-egress-proxy:
+    image: governed-no-creds-proxy:local
+    depends_on: [egress-proxy]
+    networks: [anchor_internal, egress]
     read_only: true
-    tmpfs: ["/tmp"]
+    tmpfs: ["/tmp", "/run/tinyproxy", "/var/log/tinyproxy"]
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./anchor-egress/filter:/etc/tinyproxy/filter:ro
+
+  agent:
+    # Default: the repo's `agent` build stage (governed_stack, no governance
+    # env). Replace with your agent image (it must contain governed_stack).
+    build:
+      context: ../..
+      target: agent
+    image: ${AGENT_IMAGE:-governed-no-creds-agent:local}
+    user: "10002:10002"
+    group_add: ["10010"]
+    depends_on:
+      sidecar: {condition: service_healthy}
+      egress-proxy: {condition: service_started}
+    # Preflight TRIPWIRE: refuses to exec the agent (exit 3) if it finds
+    # credential material or a provider route.
+    entrypoint: ["python", "-m", "governed_stack.credential_boundary", "--"]
+    command: ["sh", "-c", "${AGENT_COMMAND:-exec sleep infinity}"]
+    networks: [agent_internal]
+    <<: *hardening
     environment:
       GOVERNANCE_SOCKET: /run/governance/sidecar.sock
-      SEALED_MAIL_OUTBOX: /outbox
       HTTPS_PROXY: http://egress-proxy:8888
       HTTP_PROXY: http://egress-proxy:8888
       NO_PROXY: localhost,127.0.0.1
     volumes:
       - gov-socket:/run/governance
-      - mail-outbox:/outbox
 
 networks:
   agent_internal:
+    internal: true
+  anchor_internal:
     internal: true
   egress: {}
 
@@ -104,7 +178,20 @@ volumes:
   gov-socket: {}
   gov-audit: {}
   mail-outbox: {}
+  relay-audit: {}
+
+configs:
+  gate_public_key:
+    file: ./secrets/governance_signing_key.pub.pem
 
 secrets:
+  governance_signing_key:
+    file: ./secrets/governance_signing_key.pem
+  governance_error_digest_key:
+    file: ./secrets/governance_error_digest_key
+  relay_signing_key:
+    file: ./secrets/relay_signing_key.pem
   provider_token:
     file: ./secrets/provider_token
+  governance_anchor_signing_key:
+    file: ./secrets/governance_anchor_signing_key

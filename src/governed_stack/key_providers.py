@@ -241,6 +241,39 @@ class LocalPEMKeyProvider(SigningKeyProvider):
         return self._key_id
 
 
+class PublicKeyOnlyProvider(SigningKeyProvider):
+    """Verify-only provider from a public key PEM (e.g. the mail relay
+    checking the gate's audit chain without holding the gate's private key).
+    ``sign`` / ``sign_pkcs1`` always raise."""
+
+    def __init__(self, public_pem: bytes) -> None:
+        key = serialization.load_pem_public_key(bytes(public_pem))
+        if not isinstance(key, rsa.RSAPublicKey):
+            raise ValueError("PublicKeyOnlyProvider needs an RSA public key")
+        self._public_key = key
+        self._pem = key.public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+        self._key_id = _fingerprint(self._pem)
+
+    def sign(self, data: bytes) -> bytes:
+        raise PermissionError("PublicKeyOnlyProvider cannot sign")
+
+    def sign_pkcs1(self, data: bytes) -> bytes:
+        raise PermissionError("PublicKeyOnlyProvider cannot sign")
+
+    def verify(self, data: bytes, signature: bytes) -> bool:
+        return _verify_pss(self._public_key, data, signature)
+
+    @property
+    def public_pem(self) -> bytes:
+        return self._pem
+
+    @property
+    def key_id(self) -> str:
+        return self._key_id
+
+
 # ---------------------------------------------------------------------------
 # EnvKMSKeyProvider — local KMS-shaped stand-in
 # ---------------------------------------------------------------------------

@@ -1,49 +1,41 @@
 # No raw credentials in the agent process
 
-Goal: the agent process holds **no** provider credentials and has **no**
-network route to providers (mail, calendar, social, …). Only the provider
-relay can reach them, and only with what the governance gate approved.
+Goal: the agent process holds **no** provider credentials or signing keys
+and has **no** network route to providers (mail, calendar, social, …). Only
+the relay can reach them, and only with what the governance gate approved and
+sealed, once.
 
 This page separates what **enforces** that from what only **detects** drift.
 Do not read a tripwire as a seal.
 
 ## Enforcement (the boundary) — deployment, not Python
 
-`deploy/no-creds/docker-compose.yml` is the enforcing artifact. Its shape:
+`deploy/no-creds/docker-compose.yml` is the enforcing artifact (carried from
+PR #44 by Universe; relay swapped for #41's `mail_relay`). Its shape:
 
-| Service | User | Network | Secrets | Reaches |
+| Service | User | Network | Secrets (mounted only here) | Reaches |
 |---|---|---|---|---|
-| `sidecar` (governance check, audit key) | 10001 | `network_mode: none` | audit signing key on its own volume | nothing; serves a Unix socket |
-| `agent` (your image) | 10002 | `agent_internal` (`internal: true`, no route off host) | **none** | sidecar socket; the internet **only** via `egress-proxy` |
+| `sidecar` (gate, audit signing key, draft spool writer) | 10001 | `network_mode: none` | `governance_signing_key`, `governance_error_digest_key`; `HAVEN_PROCESS_ROLE=sidecar` | nothing; serves a Unix socket |
+| `agent` (your image; default: repo `agent` stage) | 10002 | `agent_internal` (`internal: true`) | **none**; mounts only the socket volume | sidecar socket; the internet **only** via `egress-proxy` |
 | `egress-proxy` (tinyproxy) | nobody | `agent_internal` + `egress` | none | only hosts in `egress-proxy/filter` (your model API); default deny |
-| `relay` (`governed_stack.provider_relay`) | 10003 | `egress` | `provider_token` (only service with a secret) | providers |
+| `relay` (`governed_stack.mail_relay`, split mode) | 10003 | `egress` | `relay_signing_key`, `provider_token`; gate **public** key as a config | providers (Drafts endpoints only) |
+| `anchor-publisher` (PLACEHOLDER) | 10004 | `anchor_internal` (`internal: true`) | `governance_anchor_signing_key` | only `rekor.sigstore.dev`, via `anchor-egress-proxy` |
 
-What enforces: the OS/container runtime — separate UIDs, no secret mounted
-into the agent, an internal-only network, and an allowlisting proxy with
-`FilterDefaultDeny Yes`. If those hold, agent code cannot reach a provider or
-read a provider credential whatever it does with `os.environ`, `getattr`,
-or `importlib`.
+Draft flow: agent `POST /v1/mail/draft` on the socket -> the sidecar runs
+`SealedMailAdapter` (govern() + a signed **seal row** binding the govern
+`entry_id` to the full content hash incl. recipients) and writes the spool ->
+the relay opens a read-only snapshot of the gate DB verified with the gate's
+public key, re-verifies the draft against the govern row AND the seal, then
+**claims** the ALLOW row (atomic UPSERT in its own signed DB; at most once;
+reopened only for the same content after `retry_later`) before any upload.
+The agent cannot write the spool (no volume, not in group 10011), and no
+signing key is mounted into its container. The relay never holds the gate key.
 
-**Status: not executed.** CI parses the compose file and asserts the
-invariants (agent: no secrets, internal-only networks, tripwire entrypoint,
-distinct UID; relay is the only service with secrets; sidecar has no network;
-proxy allowlist admits no provider host). Nobody has run `docker compose up`
-on it in the PR that added it. Verify on your host (e.g. from the agent
-container: `python -m governed_stack.credential_boundary` must print clean,
-and `curl -x http://egress-proxy:8888 https://gmail.googleapis.com` must fail).
-
-## Transport (supports the boundary, does not create it)
-
-- `governed_stack.sidecar.create_unix_server` / `run_sidecar.py --unix-socket`
-  (env `GOVERNANCE_UNIX_SOCKET`): the sidecar on an `AF_UNIX` socket, mode
-  `0660`, so the agent needs no network to reach the gate.
-  `UnixHTTPConnection` is the agent-side client.
-- `governed_stack.provider_relay`: loads the provider credential **from a
-  file** (mounted secret) only; verifies every spooled draft
-  (`decision == ALLOW`, `kind == draft`, recomputed `content_sha256`) and
-  moves anything else to `rejected/` without calling the backend. Ships a
-  log-only backend; a real Gmail/Graph backend is a plug-in
-  (`--backend module:factory`).
+**Status: executed.** `.github/workflows/agent-boundary.yml` runs
+`docker compose up` and `tests/boundary/check_agent_boundary.py` inside the
+agent container on every push and PR (credential scan + TCP/TLS to provider
+hosts, direct and via the proxy, plus raw IPs, must fail; the gate socket must
+answer), and requires the same check to FAIL in the relay container.
 
 ## Tripwires (detect only)
 
@@ -65,17 +57,20 @@ processes' memory are not inspected; anything between two checks is missed.
 
 ## Residuals
 
-See the PR description / `docs/BUGFIXES.md` entry; summary:
-
-- **Accepted:** spool forgery — the agent container can write the outbox, so
-  it can write a self-consistent draft that never went through the gate. The
-  relay's digest check proves integrity, not authorization. Bounded to a
-  draft (no send path). Follow-up: bind each spooled draft to its signed
-  ALLOW audit row (`entry_id`).
-- **Accepted:** `sealed_mail_mcp` runs in-process with `GovernedStack` inside
-  the agent container (stdio MCP), so the sealed-mail audit signing key is
-  reachable from the agent container. Moving draft proposals behind the
-  Unix-socket sidecar removes that; out of scope here.
-- **Out of scope:** a real provider backend for the relay; cloud-metadata
-  (169.254.169.254) blocking (use the runtime's metadata-off settings);
-  Kubernetes manifests / NetworkPolicy; systemd units.
+- **Socket = full gate API.** Any process with the socket can call every
+  `/v1/*` endpoint, including `/v1/review/resolve`. Put an API key on the
+  sidecar (`GOVERNANCE_API_KEY`) and keep resolve off the agent's path.
+- **One ALLOW, one draft.** govern() reuses an `entry_id` for identical
+  subject/body, so the same text to two different recipient sets: the second
+  is refused (`allow_row_consumed_by_other_content`). Intended by "each ALLOW
+  row at most once"; re-propose with changed text if needed.
+- **Error-digest key is sidecar-only**, so relay error digests report
+  `error_hmac_reason: no_key` (class + size bucket only). Mount a separate
+  relay digest key if relay digests must be keyed.
+- **Anchor publisher is a placeholder** (no sink; Rekor sink is a separate
+  PR). The local truncation anchor (#35) is not checked on the relay's gate
+  snapshot.
+- `sealed_mail_mcp` in-process in an agent container now has no persisted key
+  and no spool access; use the sidecar endpoint instead.
+- **Out of scope:** cloud-metadata (169.254.169.254) blocking (use the
+  runtime's metadata-off settings); Kubernetes manifests / NetworkPolicy.

@@ -388,73 +388,18 @@ def test_unix_server_refuses_to_replace_non_socket(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Provider relay: creds from a file only; tampered spool never reaches backend
-# ---------------------------------------------------------------------------
-
-
-def _spool_one(outbox: Path, **override):
-    from governed_stack.sealed_mail import content_digest
-
-    d = {"to": ["a@example.com"], "subject": "s", "body": "b", "cc": [], "entry_id": "e1",
-         "decision": "ALLOW", "kind": "draft"}
-    d["content_sha256"] = content_digest(d["to"], d["subject"], d["body"], d["cc"])
-    d.update(override)
-    outbox.mkdir(parents=True, exist_ok=True)
-    path = outbox / f"draft_{len(list(outbox.glob('*.json')))}.json"
-    path.write_text(json.dumps(d))
-    return path
-
-
-def test_relay_rejects_tampered_and_non_allow_drafts(tmp_path):
-    from governed_stack.provider_relay import relay_once
-
-    out = tmp_path / "outbox"
-    good = _spool_one(out)
-    tampered = _spool_one(out)
-    t = json.loads(tampered.read_text())
-    t["body"] = "swapped after the gate"
-    tampered.write_text(json.dumps(t))
-    _spool_one(out, decision="REVIEW")
-    (out / "junk.json").write_text("{not json")
-    seen = []
-    res = relay_once(str(out), seen.append)
-    assert res.relayed == [good.name] and len(seen) == 1 and seen[0]["body"] == "b"
-    assert res.rejected[tampered.name] == "content_digest_mismatch"
-    assert set(res.rejected.values()) == {"content_digest_mismatch", "decision_not_allow", "unreadable_json"}
-    assert not list(out.glob("*.json"))
-
-
-def test_relay_backend_failure_keeps_file_for_retry(tmp_path):
-    from governed_stack.provider_relay import relay_once
-
-    out = tmp_path / "outbox"
-    p = _spool_one(out)
-
-    def boom(_):
-        raise RuntimeError("provider down")
-
-    res = relay_once(str(out), boom)
-    assert p.exists() and p.name in res.failed and not res.relayed
-
-
-def test_relay_refuses_to_start_without_credential_file(tmp_path, capsys):
-    from governed_stack.provider_relay import main
-
-    assert main(["--outbox", str(tmp_path), "--credential-file", str(tmp_path / "missing"), "--once"]) == 2
-    empty = tmp_path / "empty"
-    empty.write_text("  \n")
-    assert main(["--outbox", str(tmp_path), "--credential-file", str(empty), "--once"]) == 2
-    tok = tmp_path / "tok"
-    tok.write_text("opaque-provider-token")
-    assert main(["--outbox", str(tmp_path), "--credential-file", str(tok), "--once"]) == 0
-    assert "opaque-provider-token" not in capsys.readouterr().out
-
-
-# ---------------------------------------------------------------------------
-# Deployment invariants (the enforcing part). Parsed, not executed.
+# Deployment invariants (the enforcing part). Parsed here; EXECUTED by
+# .github/workflows/agent-boundary.yml (compose up + in-container check).
 # ---------------------------------------------------------------------------
 
 DEPLOY = ROOT / "deploy" / "no-creds"
+
+#: Which service may hold which secret. Nothing else, nowhere else.
+SECRET_OWNERS = {
+    "sidecar": {"governance_signing_key", "governance_error_digest_key"},
+    "relay": {"relay_signing_key", "provider_token"},
+    "anchor-publisher": {"governance_anchor_signing_key"},
+}
 
 
 @pytest.fixture(scope="module")
@@ -463,25 +408,58 @@ def compose():
     return yaml.safe_load((DEPLOY / "docker-compose.yml").read_text())
 
 
+def _vol_names(svc):
+    return {str(v).split(":", 1)[0] for v in svc.get("volumes", [])}
+
+
 def test_compose_agent_has_no_secrets_and_no_provider_route(compose):
     svcs, nets = compose["services"], compose["networks"]
     agent = svcs["agent"]
-    assert "secrets" not in agent and "env_file" not in agent
+    assert "secrets" not in agent and "env_file" not in agent and "configs" not in agent
     assert agent.get("network_mode") != "host"
     for n in agent["networks"]:
         assert nets[n].get("internal") is True, f"agent network {n} must be internal (no route out)"
     assert scan_environment({str(k): str(v) for k, v in agent["environment"].items()}) == []
     assert agent["entrypoint"][:3] == ["python", "-m", "governed_stack.credential_boundary"]
     assert agent["user"] not in ("0", "root") and agent["user"].split(":")[0] != svcs["relay"]["user"].split(":")[0]
+    # No signing key reachable: the agent mounts only the socket volume (not
+    # the gate audit dir, not the spool), and is not in the spool group.
+    assert _vol_names(agent) == {"gov-socket"}
+    assert "10011" not in [str(g) for g in agent.get("group_add", [])]
+    assert agent["build"]["target"] == "agent"
 
 
-def test_compose_only_relay_holds_secrets_and_sidecar_has_no_network(compose):
+def test_compose_each_secret_mounted_only_into_its_owner(compose):
     svcs = compose["services"]
-    assert [n for n, s in svcs.items() if s.get("secrets")] == ["relay"]
+    held = {n: set(s.get("secrets") or []) for n, s in svcs.items() if s.get("secrets")}
+    assert held == SECRET_OWNERS
+    assert set(compose["secrets"]) == set().union(*SECRET_OWNERS.values())
+    assert svcs["sidecar"]["environment"]["HAVEN_PROCESS_ROLE"] == "sidecar"
+    assert svcs["sidecar"]["environment"]["GOVERNANCE_SIGNING_KEY_PATH"].startswith("/run/secrets/")
     assert svcs["sidecar"]["network_mode"] == "none"
     assert "/run/governance/sidecar.sock" in svcs["sidecar"]["command"]
-    users = {n: s.get("user", "").split(":")[0] for n, s in svcs.items() if n != "egress-proxy"}
+    users = {n: s.get("user", "").split(":")[0] for n, s in svcs.items() if "proxy" not in n}
     assert len(set(users.values())) == len(users), users
+
+
+def test_compose_relay_is_mail_relay_split_mode_with_readonly_gate(compose):
+    relay = compose["services"]["relay"]
+    cmd = " ".join(relay["command"])
+    assert "governed_stack.mail_relay" in cmd and "provider_relay" not in cmd
+    for flag in ("--gate-db", "--gate-public-key", "--relay-db", "--relay-key", "--token-file"):
+        assert flag in cmd
+    assert "gov-audit:/app/artifacts/customer:ro" in relay["volumes"]
+    assert not (ROOT / "src" / "governed_stack" / "provider_relay.py").exists()
+
+
+def test_compose_anchor_publisher_egress_only_via_anchor_proxy(compose):
+    svcs, nets = compose["services"], compose["networks"]
+    pub = svcs["anchor-publisher"]
+    assert all(nets[n].get("internal") is True for n in pub["networks"])
+    assert pub["environment"]["HTTPS_PROXY"].startswith("http://anchor-egress-proxy:")
+    rules = [ln.strip() for ln in (DEPLOY / "anchor-egress" / "filter").read_text().splitlines()
+             if ln.strip() and not ln.startswith("#")]
+    assert rules == [r"^rekor\.sigstore\.dev$"]
 
 
 def test_egress_proxy_allowlist_admits_no_provider_host():
@@ -489,8 +467,8 @@ def test_egress_proxy_allowlist_admits_no_provider_host():
 
     conf = (DEPLOY / "egress-proxy" / "tinyproxy.conf").read_text()
     assert "FilterDefaultDeny Yes" in conf
-    rules = [ln.strip() for ln in (DEPLOY / "egress-proxy" / "filter").read_text().splitlines()
-             if ln.strip() and not ln.startswith("#")]
-    assert rules
-    for host, _ in cb.DEFAULT_PROVIDER_ENDPOINTS:
-        assert not any(re.search(r, host) for r in rules), f"proxy allowlist admits provider {host}"
+    for flt in (DEPLOY / "egress-proxy" / "filter", DEPLOY / "anchor-egress" / "filter"):
+        rules = [ln.strip() for ln in flt.read_text().splitlines() if ln.strip() and not ln.startswith("#")]
+        assert rules
+        for host, _ in cb.DEFAULT_PROVIDER_ENDPOINTS:
+            assert not any(re.search(r, host) for r in rules), f"{flt} admits provider {host}"

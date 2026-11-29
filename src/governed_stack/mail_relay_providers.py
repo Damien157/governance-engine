@@ -136,6 +136,24 @@ def env_token(var_name: str) -> TokenProvider:
     return _get
 
 
+def file_token(path: str) -> TokenProvider:
+    """Read a bearer token from a mounted secret file at call time (the
+    deploy/no-creds relay: never from the environment). Missing, unreadable
+    or empty -> ``credential_missing``; the path is not echoed."""
+
+    def _get() -> str:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                tok = fh.read().strip()
+        except OSError:
+            tok = ""
+        if not tok:
+            raise ProviderError(KIND_CREDENTIAL_MISSING, detail="token_file")
+        return tok
+
+    return _get
+
+
 class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
         return None  # never follow: a redirect would carry the bearer token

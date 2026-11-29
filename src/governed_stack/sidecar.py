@@ -120,6 +120,11 @@ def load_sidecar_config(
         "require_persisted_key": require_persisted,
         "rate_limit_per_min": rl,
         "master_api_key": _env("GOVERNANCE_MASTER_API_KEY"),
+        # deploy/no-creds: the sidecar (not the agent) runs the sealed draft
+        # adapter and writes the spool, so the audit signing key never needs
+        # to be in the agent's container. Unset = POST /v1/mail/draft disabled.
+        "draft_spool_dir": _env("GOVERNANCE_DRAFT_SPOOL_DIR"),
+        "draft_allowlist": _env("GOVERNANCE_DRAFT_ALLOWLIST"),
     }
 
 
@@ -580,6 +585,50 @@ class SidecarService:
     # ------------------------------------------------------------------
     # Check (never send)
     # ------------------------------------------------------------------
+
+    # ------------------------------------------------------------------
+    # Sealed drafts (spool only; never sends)
+    # ------------------------------------------------------------------
+
+    def propose_draft(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        """Gate + seal + spool one draft via ``SealedMailAdapter`` in THIS
+        process (it holds the audit key). Returns ``(http_status, payload)``.
+        The payload never echoes subject/body/recipients."""
+        spool_dir = self.config.get("draft_spool_dir")
+        if not spool_dir:
+            return 404, {"error": "drafts_disabled"}
+        if not isinstance(body, dict):
+            return 400, {"error": "bad_request"}
+        to, subject, text, cc = body.get("to"), body.get("subject"), body.get("body"), body.get("cc")
+        if not isinstance(subject, str) or not isinstance(text, str) or not to:
+            return 400, {"error": "bad_request", "reason": "to, subject, body required"}
+        from .mail import GovernedMail
+        from .sealed_mail import SealedMailAdapter, spool_backend
+
+        raw_allow = self.config.get("draft_allowlist")
+        allow = [a.strip() for a in str(raw_allow).split(",") if a.strip()] if raw_allow else None
+        adapter = SealedMailAdapter(
+            spool_backend(str(spool_dir)),
+            mail=GovernedMail(stack=self.stack),
+            recipient_allowlist=allow,
+            bio_judge=self.bio_semantic_judge,
+        )
+        try:
+            out = adapter.propose_draft_sync(to=to, subject=subject, body=text, cc=cc)
+        except Exception as exc:  # content-binding refusal or bad input: fail closed
+            return 200, {"ok": False, "decision": "BLOCK", "written": False,
+                         "reasons": [f"sidecar_draft:{type(exc).__name__}"]}
+        draft = out.get("draft") or {}
+        return 200, {
+            "ok": bool(out.get("ok")),
+            "decision": out.get("decision"),
+            "written": bool(out.get("written")),
+            "stage": out.get("stage"),
+            "reasons": list(out.get("reasons") or []),
+            "entry_id": out.get("entry_id"),
+            "seal_entry_id": out.get("seal_entry_id"),
+            "content_sha256": draft.get("content_sha256"),
+        }
 
     async def check_async(self, body: Dict[str, Any]) -> Dict[str, Any]:
         channel = str(body.get("channel") or "").strip().lower()
@@ -1091,6 +1140,15 @@ def make_handler(service: SidecarService) -> type:
                     result = dict(result)
                     result["tenant_id"] = tenant_id
                 self._send(200, result)
+                return
+            if path == "/v1/mail/draft":
+                body, err = self._read_json()
+                if err:
+                    self._send(400, {"error": "bad_request", "reason": err})
+                    return
+                assert body is not None
+                status, draft_out = tenant_svc.propose_draft(body)
+                self._send(status, draft_out)
                 return
             if path == "/v1/review/list":
                 length = int(self.headers.get("Content-Length") or "0")
