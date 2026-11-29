@@ -811,6 +811,17 @@ class TestParserDefects(CdclCase):
         text = "c " + "x" * 70000 + "\np cnf 2 1\n1 2 0\n"
         self.check(2, [(1, 2)], run_text(text), "SAT")
 
+    def test_over_long_token_is_rejected_not_truncated(self):
+        """A 64-char token '000...01' (literal 1) used to be cut to 63 zeros,
+        read as 0 (empty clause) and answered UNSAT for a satisfiable formula."""
+        tok = "0" * 63 + "1"
+        res = run_text("p cnf 1 1\n" + tok + " 0\n")
+        self.assertNotEqual(res.rc, 0, f"over-long token accepted (verdict={res.verdict!r})")
+        self.assertNotEqual(res.verdict, "UNSAT")
+        self.assertIn("token too long", res.stderr)
+        # 63 chars is still fine and means literal 1 => SAT.
+        self.check(1, [(1,)], run_text("p cnf 1 1\n" + "0" * 62 + "1 0\n"), "SAT")
+
     def test_clause_with_more_than_10000_literals(self):
         """parse_dimacs keeps clauses in ``Lit buf[10000]`` without a bounds check."""
         n = 20000

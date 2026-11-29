@@ -534,7 +534,8 @@ static void init_watches(void) {
  *  - any whitespace (incl. '\r') separates tokens; blank CRLF lines are ignored
  *  - clause buffer grows dynamically (no fixed 10000-literal limit)
  *  - 'c' lines are comments; a '%' line ends input (SATLIB trailer "%\n0")
- *  - a non-numeric token is an error (exit 1), never an empty clause
+ *  - a non-numeric or over-long (>63 chars) token is an error (exit 1),
+ *    never truncated and never an empty clause
  *  - a clause not terminated by 0 at end of file is an error (exit 1)
  *  - a lone "0" with no literals is a genuine empty clause => UNSAT        */
 static bool parse_fail(const char *msg, const char *tok) {
@@ -574,11 +575,15 @@ static bool parse_dimacs(const char *path) {
         line_start = false;
         char tok[64];
         size_t k = 0;
+        bool too_long = false;
         tok[k++] = (char)ch;
-        while ((ch = getc(f)) != EOF && !isspace(ch))
+        while ((ch = getc(f)) != EOF && !isspace(ch)) {
             if (k < sizeof(tok) - 1) tok[k++] = (char)ch;
+            else too_long = true;   /* never parse a truncated token */
+        }
         tok[k] = 0;
         if (ch == '\n') line_start = true;
+        if (too_long) { ok = parse_fail("token too long", tok); break; }
 
         char *end = NULL;
         long val = strtol(tok, &end, 10);
@@ -597,9 +602,11 @@ static bool parse_dimacs(const char *path) {
             }
         } else {
             if (n == cap) {
-                cap = cap ? cap * 2 : 64;
-                buf = realloc(buf, sizeof(Lit) * cap);
-                if (!buf) { ok = parse_fail("out of memory", NULL); break; }
+                size_t ncap = cap ? cap * 2 : 64;
+                Lit *nbuf = realloc(buf, sizeof(Lit) * ncap);
+                if (!nbuf) { ok = parse_fail("out of memory", NULL); break; }
+                buf = nbuf;
+                cap = ncap;
             }
             buf[n++] = (Lit)val;
         }
