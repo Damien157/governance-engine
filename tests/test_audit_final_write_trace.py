@@ -50,10 +50,20 @@ def _mp_append(path, n, tag):
         GovernedStack._append_fallback_record(path, {"event": "stack_final_write_failed", "w": tag, "i": i})
 
 
+TEST_DIGEST_KEY_HEX = "5a" * 32  # test-only error-digest key (never a real secret)
+
+
 class TestAuditFinalWriteTrace(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         cls.crypto = CryptoEngine(private_key_path=None)
+
+    def setUp(self):
+        from unittest import mock
+
+        patcher = mock.patch.dict(os.environ, {"GOVERNANCE_ERROR_DIGEST_KEY": TEST_DIGEST_KEY_HEX})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def make_stack(self, extra_config=None) -> GovernedStack:
         d = tempfile.mkdtemp()
@@ -452,7 +462,9 @@ class TestAuditFinalWriteTrace(unittest.IsolatedAsyncioTestCase):
                             self.assertNotIn(SENTINEL, inner)
                 if kind == "audit_row":
                     facts = self.signed_intent([r for r in self.rows(s) if r[0] == trace["entry_id"]][0])
-                    self.assertEqual(facts["error_sha256"], expected["error_sha256"])
+                    self.assertEqual(facts["error_hmac"], expected["error_hmac"])
+                    self.assertNotIn("error_sha256", facts)
+                    self.assertNotIn("error_len", facts)
         handler.flush()
         logs = buf.getvalue()
         self.assertIn("audit_final_write_failed", logs)

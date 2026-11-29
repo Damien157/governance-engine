@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -70,6 +71,10 @@ from hais_unified_kernel import SovereignKernel  # noqa: E402
 from haven2 import Haven2Engine  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
+from .error_digest import error_digest as _keyed_error_digest  # noqa: E402
+from .error_digest import short_tag as _digest_tag  # noqa: E402
+
+_OPS_ERR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:\-]{0,79}$")
 from .contracts import (  # noqa: E402
     IntentValidationError,
     intent_invalid_envelope,
@@ -245,7 +250,7 @@ class GovernedStack:
                 "govern_error",
                 decision="ERROR",
                 latency_ms=round(latency_ms, 3),
-                error=str(exc),
+                error=_keyed_error_digest(exc),
                 action=(intent or {}).get("action") if isinstance(intent, dict) else action_hint,
             )
             raise
@@ -288,7 +293,13 @@ class GovernedStack:
         ops = await self.engine.execute_governed_action(intent, token, **ops_kwargs)
 
         if ops.get("status") == "error":
-            reasons = [f"ops_error:{ops.get('error', 'unknown')}"]
+            # The engine reports only an exception class name here; anything
+            # that does not look like one is replaced, never echoed.
+            raw_err = ops.get("error", "unknown")
+            ops_err = raw_err if isinstance(raw_err, str) and _OPS_ERR_RE.match(raw_err) else "unrecognised"
+            reasons = [f"ops_error:{ops_err}"]
+            ops = {k: v for k, v in ops.items() if k != "error"}
+            ops["error"] = ops_err
             code = map_error_code(decision="BLOCK", reasons=reasons)
             return self._envelope(
                 decision="BLOCK",
@@ -386,8 +397,10 @@ class GovernedStack:
             try:
                 solver = {"kind": "3dm", **self._run_3dm_demo(intent)}
             except Exception as exc:
-                notes.append(f"3dm_solver_error:{exc}")
-                solver = {"kind": "3dm", "error": str(exc)}
+                # Exception TYPE + keyed digest only, never the message.
+                dm_err = _keyed_error_digest(exc)
+                notes.append(f"3dm_solver_error:{_digest_tag(dm_err)}")
+                solver = {"kind": "3dm", "error": dm_err}
             # Same tighten-only feedback as the control step (#31): a crashed
             # or malformed 3DM run turns the decision into BLOCK, never
             # REVIEW, after the ops layer so a voucher cannot reopen it.
@@ -410,8 +423,10 @@ class GovernedStack:
             try:
                 solver = {"kind": "control", **self._run_qp_step(intent)}
             except Exception as exc:
-                notes.append(f"qp_solver_error:{exc}")
-                solver = {"kind": "control", "error": str(exc)}
+                # Exception TYPE + keyed digest only, never the message.
+                qp_err = _keyed_error_digest(exc)
+                notes.append(f"qp_solver_error:{_digest_tag(qp_err)}")
+                solver = {"kind": "control", "error": qp_err}
             # Feed the controller's safety signal back into governance
             # (tighten-only: ALLOW/REVIEW -> BLOCK; never loosened, and it runs after
             # the ops layer so an approval voucher cannot reopen it). The ops
@@ -478,8 +493,8 @@ class GovernedStack:
                     enqueue_review=False,
                 )
             except Exception as exc:
-                # Exception TYPE (+ digest of the message) only, never the
-                # message: storage-layer text can carry query values/content.
+                # Exception TYPE (+ keyed digest of the message) only, never
+                # the message: storage-layer text can carry query values/content.
                 final_write_error = self._error_digest(exc)
                 notes.append(f"audit_final_write_failed:{final_write_error['error_class']}")
                 if "audit_final_write_failed" not in reasons:
@@ -499,9 +514,7 @@ class GovernedStack:
                 )
                 if final_write_trace.get("fallback_error"):
                     fe = final_write_trace["fallback_error"]
-                    notes.append(
-                        f"audit_final_trace_lost:{fe['error_class']}:{fe['error_sha256'][:16]}"
-                    )
+                    notes.append(f"audit_final_trace_lost:{_digest_tag(fe)}")
 
         code = map_error_code(decision=decision, reasons=reasons, notes=notes)
         return self._envelope(
@@ -542,22 +555,13 @@ class GovernedStack:
 
     @staticmethod
     def _error_digest(exc: BaseException) -> Dict[str, Any]:
-        """Exception class + sha256 (and length) of its message, never the text.
+        """Exception class + size bucket + keyed HMAC of its message, never the text.
 
-        Storage-layer exception text can carry query values or content, so
-        the trace, fallback file, envelope and log only ever see this digest.
-        The hash is a correlation aid (match against the process's own logs),
-        not secrecy: a short, guessable message can be brute-forced.
+        One shared helper (``governed_stack.error_digest``) for every path.
+        No unkeyed hash and no exact length: those are brute-forceable for
+        short or predictable text. Without a configured key: class + bucket.
         """
-        try:
-            msg = str(exc)
-        except Exception:  # pragma: no cover - pathological __str__
-            msg = "<unprintable>"
-        return {
-            "error_class": type(exc).__name__,
-            "error_sha256": hashlib.sha256(msg.encode("utf-8", "replace")).hexdigest(),
-            "error_len": len(msg),
-        }
+        return _keyed_error_digest(exc)
 
     def _fallback_path(self) -> Optional[str]:
         """Path of the append-only fallback file (None if none can be derived).
@@ -608,8 +612,7 @@ class GovernedStack:
             **({"overrides_entry_hash": overridden_hash} if overridden_hash else {}),
             "from": ops_decision,
             "to": decision,
-            "error_class": type(exc).__name__,
-            "error_sha256": self._error_digest(exc)["error_sha256"],
+            **self._error_digest(exc),
         }
         trace: Dict[str, Any] = {"kind": None}
         try:

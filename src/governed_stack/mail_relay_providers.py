@@ -25,8 +25,10 @@ powerful than this code; see docs/MAIL_RELAY.md.
 Credentials: a ``TokenProvider`` callable supplied by the partner side (e.g.
 ``env_token("HAVEN_RELAY_GMAIL_TOKEN")``). The repo ships none, never mints,
 refreshes, stores or logs tokens. Errors carry only
-``{error_class, error_sha256, error_len}`` (``ProviderError.digest``); the
-response body or exception text is never kept in clear.
+``{error_class, error_size_bucket, error_hmac}`` (``ProviderError.digest``,
+HMAC keyed by the sidecar-held ``GOVERNANCE_ERROR_DIGEST_KEY``; class + bucket
+only when no key is configured); the response body or exception text is never
+kept in clear and never hashed without a key.
 
 Stdlib only (urllib, email, json): no new required dependency.
 """
@@ -35,7 +37,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import hashlib
 import json
 import os
 import socket
@@ -45,6 +46,9 @@ from dataclasses import dataclass
 from email.message import EmailMessage
 from email.policy import SMTP
 from typing import Any, Callable, Dict, FrozenSet, Mapping, Optional, Protocol, Tuple
+
+from .error_digest import digest_text
+from .error_digest import error_digest as _shared_error_digest
 
 GMAIL_COMPOSE_SCOPE = "https://www.googleapis.com/auth/gmail.compose"
 GMAIL_DRAFTS_CREATE_URL = "https://gmail.googleapis.com/gmail/v1/users/me/drafts"
@@ -78,23 +82,10 @@ KIND_BAD_RESPONSE = "bad_response"  # 2xx without a usable id: draft may exist
 KIND_REFUSED_ENDPOINT = "refused_endpoint"  # programming error: nothing sent
 
 
-def error_digest(exc: BaseException, detail: Optional[str] = None) -> Dict[str, Any]:
-    """``{error_class, error_sha256, error_len}`` for an exception (never raw text)."""
-    if detail is None:
-        try:
-            text = str(exc)
-        except Exception:  # crafted __str__ that raises: digest a fixed marker
-            text = "<unprintable>"
-    else:
-        text = detail
-    if not isinstance(text, str):
-        text = "<non-str>"
-    raw = text.encode("utf-8", "surrogatepass")
-    return {
-        "error_class": type(exc).__name__,
-        "error_sha256": hashlib.sha256(raw).hexdigest(),
-        "error_len": len(text),
-    }
+# One shared keyed helper (``governed_stack.error_digest``): exception TYPE +
+# size bucket + HMAC under the sidecar-held key; never raw text, never an
+# unkeyed hash or exact length. Re-exported here for existing importers.
+error_digest = _shared_error_digest
 
 
 class ProviderError(Exception):
@@ -104,12 +95,7 @@ class ProviderError(Exception):
     def __init__(self, kind: str, *, status: Optional[int] = None, detail: str = "") -> None:
         self.kind = kind
         self.status = status
-        raw = (detail or "").encode("utf-8", "surrogatepass")
-        self.digest: Dict[str, Any] = {
-            "error_class": f"ProviderError:{kind}",
-            "error_sha256": hashlib.sha256(raw).hexdigest(),
-            "error_len": len(detail or ""),
-        }
+        self.digest: Dict[str, Any] = digest_text(f"ProviderError:{kind}", detail or "")
         super().__init__(f"{kind}" + (f":{status}" if status is not None else ""))
 
 

@@ -49,6 +49,28 @@ def _load_key_providers_module():
     return mod
 
 _kp = _load_key_providers_module()
+
+
+def _load_error_digest_module():
+    # Same file-load pattern as key_providers (no circular import with
+    # governed_stack.stack). One shared keyed-digest helper for every path.
+    import sys
+    name = "governed_stack.error_digest"
+    if name in sys.modules:
+        return sys.modules[name]
+    ed_path = _Path(__file__).resolve().parent / "src" / "governed_stack" / "error_digest.py"
+    spec = importlib.util.spec_from_file_location(name, ed_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load error_digest from {ed_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_ed = _load_error_digest_module()
+error_digest = _ed.error_digest
+_digest_tag = _ed.short_tag
 SigningKeyProvider = _kp.SigningKeyProvider
 LocalPEMKeyProvider = _kp.LocalPEMKeyProvider
 EnvKMSKeyProvider = _kp.EnvKMSKeyProvider
@@ -83,6 +105,19 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 logger = logging.getLogger("certified_governance")
+
+
+class GovernanceAuthError(ValueError):
+    """Token / voucher authentication failure.
+
+    The class name is what reaches the ops-error reason (``ops_error:<class>``)
+    and maps to GOV_AUTH_FAILED; the message (which may quote library text)
+    is never stored, logged or returned.
+    """
+
+
+class VoucherMismatchError(ValueError):
+    """A valid voucher that is bound to a different intent."""
 
 GENESIS_HASH = "0" * 64
 
@@ -735,7 +770,7 @@ class AuditStorage:
             if self.verify_chain(_check_anchor=False)["valid"]:
                 self._write_anchor(self._seq, self._last_hash)
         except Exception as e:  # pragma: no cover - best effort
-            logger.warning(f"audit anchor bootstrap failed: {e}")
+            logger.warning("audit anchor bootstrap failed: %s", _digest_tag(error_digest(e)))
 
     def _check_anchor(self, hashes_in_order: List[str]) -> Tuple[bool, str]:
         """Compare the chain (in verify order) against the signed anchor."""
@@ -911,7 +946,7 @@ class AuditStorage:
             except Exception as e:
                 # The row is durable; a lagging anchor is still sound (it
                 # only guards a shorter prefix), so do not fail the append.
-                logger.warning(f"audit anchor update failed: {e}")
+                logger.warning("audit anchor update failed: %s", _digest_tag(error_digest(e)))
         return entry_id
 
     def enqueue_pending_review(self, entry_id: str) -> bool:
@@ -1341,16 +1376,16 @@ class SecurityLayer:
                 voucher, self.crypto.public_pem, algorithms=["RS256"]
             )
         except Exception as e:
-            raise ValueError(f"Invalid approval voucher: {e}")
+            raise GovernanceAuthError(f"Invalid approval voucher: {e}") from None
 
         if decoded.get("typ") != "approval_voucher":
-            raise ValueError("token is not an approval voucher")
+            raise GovernanceAuthError("token is not an approval voucher")
 
         intent_hash = hashlib.sha256(
             json.dumps(intent, sort_keys=True).encode()
         ).hexdigest()
         if decoded.get("intent_hash") != intent_hash:
-            raise ValueError(
+            raise VoucherMismatchError(
                 "approval voucher intent_hash does not match supplied intent "
                 "(voucher is bound to the exact intent that was reviewed)"
             )
@@ -1362,7 +1397,7 @@ class SecurityLayer:
                 "SELECT 1 FROM token_blacklist WHERE jti = ?", (jti,)
             ).fetchone()
             if row:
-                raise ValueError("approval voucher has been revoked")
+                raise GovernanceAuthError("approval voucher has been revoked")
 
         return decoded
 
@@ -1378,7 +1413,7 @@ class SecurityLayer:
         try:
             decoded = jwt.decode(token, self.crypto.public_pem, algorithms=["RS256"])
         except Exception as e:
-            raise ValueError(f"Invalid token: {e}")
+            raise GovernanceAuthError(f"Invalid token: {e}") from None
 
         jti = decoded.get("jti")
         if jti:
@@ -1387,7 +1422,7 @@ class SecurityLayer:
                 "SELECT 1 FROM token_blacklist WHERE jti = ?", (jti,)
             ).fetchone()
             if row:
-                raise ValueError("Token revoked")
+                raise GovernanceAuthError("Token revoked")
 
         return decoded
 
@@ -2417,7 +2452,7 @@ class CertifiedGovernanceEngine:
                 chain_status = await self.breaker.call(_read_chain_status)
                 chain_unavailable = False
             except Exception as e:
-                logger.error(f"Chain verification unavailable: {e}")
+                logger.error("Chain verification unavailable: %s", _digest_tag(error_digest(e)))
                 chain_status = {
                     "valid": False,
                     "broken_entries": [],
@@ -2547,7 +2582,12 @@ class CertifiedGovernanceEngine:
                     # We do not silently drop this into the generic
                     # top-level error handler — we still return a coherent
                     # BLOCK result explaining why.
-                    logger.error(f"Audit log write failed, failing closed: {e}")
+                    # Exception TYPE + keyed digest only: storage text can
+                    # carry query values or row content.
+                    logger.error(
+                        "Audit log write failed, failing closed: %s",
+                        _digest_tag(error_digest(e)),
+                    )
                     final_decision = "BLOCK"
                     entry_id = None
                     logged = False
@@ -2605,10 +2645,14 @@ class CertifiedGovernanceEngine:
             return response
 
         except Exception as e:
-            logger.error(f"Action execution failed: {e}")
+            # Exception TYPE + keyed digest only, never the message. The class
+            # name is the ops-error reason (GovernanceAuthError -> GOV_AUTH_FAILED).
+            digest = error_digest(e)
+            logger.error("Action execution failed: %s", _digest_tag(digest))
             return {
                 "status": "error",
-                "error": str(e),
+                "error": digest["error_class"],
+                "error_digest": digest,
                 "timestamp": time.time(),
             }
 
@@ -3386,7 +3430,7 @@ class ZKEnhancedGovernanceEngine(CertifiedGovernanceEngine):
             except ValueError as e:
                 # A false claim (e.g. risk was NOT below the requested
                 # threshold) — report it, don't fabricate a proof.
-                errors.append(f"{claim}: {e}")
+                errors.append(f"{claim}: {_digest_tag(error_digest(e))}")
         return attestation_ids, errors
 
     async def _generate_claims_async(
@@ -3408,7 +3452,9 @@ class ZKEnhancedGovernanceEngine(CertifiedGovernanceEngine):
             if errors:
                 logger.warning(f"background proof generation for {entry_id} had errors: {errors}")
         except Exception as e:
-            logger.error(f"background proof generation for {entry_id} failed: {e}")
+            logger.error(
+                "background proof generation for %s failed: %s", entry_id, _digest_tag(error_digest(e))
+            )
 
     def resolve_review(
         self,
