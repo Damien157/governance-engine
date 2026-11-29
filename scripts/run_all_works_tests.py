@@ -41,14 +41,15 @@ AREAS: list[tuple[str, str]] = [
     # Cross-gate invariant/property suite (bio policy, connectors, bus).
     ("governance_invariants", r"advanced_properties"),
     ("sealed_mail", r"sealed_mail"),
-    ("mail", r"governed_mail"),
+    ("mail_relay", r"mail_relay"),
+    ("mail", r"governed_mail|mail_bio"),
     ("calendar", r"calendar"),
     ("social_posts", r"social"),
     ("tool_agent_0.7", r"governed_tool|action_bus|connectors|lint_no_bypass"),
     ("bio_judge_kernel_overlay", r"bio_"),
-    ("audit", r"audit|spectral|observability|review"),
+    ("audit", r"audit|spectral|observability|review|error_digest|mutation_check"),  # incl. test_audit_sign_metadata, test_error_digest, test_mutation_check
     ("control_loop_qp", r"osqp|clf_cbf|control_logic|math_cores|lie_and|safety_sim|qp_controller|invariant"),
-    ("governance_gate", r"governed_stack|stack_qp|contracts|key_providers|sidecar|runtime_bridge|governed_algorithm|runner_coverage"),
+    ("governance_gate", r"governed_stack|stack_qp|stack_3dm|contracts|key_providers|sidecar|runtime_bridge|governed_algorithm|runner_coverage"),
     ("unified_all_works", r"unified|all_works|quantum_line"),
 ]
 
@@ -58,6 +59,8 @@ EXTRA_PYTEST_DIRS = [
     "haven2/tests",
     "imprint/tests",
     "hais/hais_tests",
+    # CDCL SAT solver suite (separate from the governance product; compiles solvers/cdcl.c with gcc).
+    "solvers/tests",
 ]
 
 UNCLASSIFIED = "other"
@@ -89,6 +92,22 @@ def coverage_problems(root: Path = ROOT) -> list[str]:
     return problems
 
 
+SKIPS: list[str] = []  # "<area> <classname>::<name>: <reason>" for every skipped test
+
+
+def _print_collected(targets: list[str], env: dict) -> int:
+    """Print every collected test id (``COLLECTED <id>``) so CI and local runs
+    can be diffed line by line (``grep ^COLLECTED``). Returns the count."""
+    cmd = [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
+           "-p", "no:warnings", *targets]
+    out = subprocess.run(cmd, cwd=str(ROOT), env=env, capture_output=True, text=True).stdout
+    ids = sorted(line for line in out.splitlines() if "::" in line)
+    for i in ids:
+        print(f"COLLECTED {i}")
+    print(f"COLLECTED-TOTAL {len(ids)} ({' '.join(targets)[:60]})", flush=True)
+    return len(ids)
+
+
 def _run_pytest(targets: list[str], env: dict, extra: list[str], area_for) -> tuple[int, dict]:
     """Run pytest once; return (exit code, {area: {passed/failed/skipped: n}})."""
     fd, xml_name = tempfile.mkstemp(suffix=".xml")
@@ -106,6 +125,8 @@ def _run_pytest(targets: list[str], env: dict, extra: list[str], area_for) -> tu
                     kind = "failed"
                 elif child.tag == "skipped":
                     kind = "skipped"
+                    SKIPS.append(f"{area_for(tc)} {tc.get('classname')}::{tc.get('name')}: "
+                                 f"{(child.get('message') or '').strip()[:120]}")
             stats[area_for(tc)][kind] += 1
     except (ET.ParseError, FileNotFoundError):
         print("(no junit report; pytest probably failed to start)")
@@ -125,6 +146,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--area", action="append", help="only run this area (repeatable)")
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--print-collected", action="store_true",
+                    help="print every collected test id first (always on when CI=true)")
     ap.add_argument("pytest_args", nargs="*")
     a = ap.parse_args(argv)
 
@@ -157,7 +180,12 @@ def main(argv: list[str] | None = None) -> int:
         files = [f for ar in a.area for f in by_area.get(ar, [])]
         extra_dirs = {k: v for k, v in extra_areas.items() if k in a.area}
 
+    ap_print = bool(a.print_collected) or os.environ.get("CI") == "true"
     env = os.environ.copy()
+    if os.environ.get("CI") == "true":
+        # In CI a missing optional dependency (e.g. mcp for sealed-mail MCP
+        # tests) is a failure, never a silent skip.
+        env.setdefault("GE_REQUIRE_OPTIONAL_DEPS", "1")
     env["PYTHONPATH"] = os.pathsep.join(
         [str(ROOT), str(ROOT / "src"), str(ROOT / "hais"), str(ROOT / "imprint" / "src"),
          str(ROOT / "haven2" / "src"), env.get("PYTHONPATH", "")]
@@ -171,6 +199,8 @@ def main(argv: list[str] | None = None) -> int:
             for k, v in s.items():
                 all_stats[area][k] += v
 
+    if ap_print and files:
+        _print_collected([str(f.relative_to(ROOT)) for f in files], env)
     if files:
         print(f"Running {len(files)} test files via pytest", flush=True)
         rc, st = _run_pytest([str(f.relative_to(ROOT)) for f in files], env,
@@ -194,6 +224,9 @@ def main(argv: list[str] | None = None) -> int:
         flag = "  <-- FAIL" if s["failed"] else ""
         print(f"{area:28} {s['passed']:7} {s['failed']:7} {s['skipped']:8}{flag}")
     print(f"{'TOTAL':28} {tot['passed']:7} {tot['failed']:7} {tot['skipped']:8}")
+    print(f"Skipped tests ({len(SKIPS)}):")
+    for line in sorted(SKIPS):
+        print(f"  SKIPPED {line}")
     print("RESULT:", "PASS" if rc == 0 else f"FAIL (pytest exit {rc})")
     return rc
 

@@ -126,9 +126,23 @@
  */
 
 #include <stdio.h>
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
+#include <errno.h>
+#include <limits.h>
+
+/* ---------- Allocation (fail loudly, never continue on NULL) ---------- */
+/* An allocation failure used to be an unchecked NULL dereference. Exit 1 with a
+ * message instead: no verdict is ever printed from a half-built formula.      */
+static void die_oom(void) {
+    fputs("error: out of memory\n", stderr);
+    exit(1);
+}
+static void *xmalloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) die_oom(); return p; }
+static void *xcalloc(size_t k, size_t n) { void *p = calloc(k ? k : 1, n ? n : 1); if (!p) die_oom(); return p; }
+static void *xrealloc(void *q, size_t n) { void *p = realloc(q, n ? n : 1); if (!p) die_oom(); return p; }
 
 /* ---------- Basic types ---------- */
 
@@ -196,13 +210,14 @@ static bool g_trivial_unsat = false;
 
 static int add_clause_storage(Lit *lits, int size, bool learnt) {
     if (S.clauses_size == S.clauses_cap) {
+        if (S.clauses_cap > INT_MAX / 2) die_oom();   /* int overflow guard */
         S.clauses_cap = S.clauses_cap ? S.clauses_cap * 2 : 256;
-        S.clauses = realloc(S.clauses, sizeof(Clause) * S.clauses_cap);
+        S.clauses = xrealloc(S.clauses, sizeof(Clause) * S.clauses_cap);
     }
     Clause *c = &S.clauses[S.clauses_size];
     c->size = size;
     c->capacity = size;
-    c->lits = malloc(sizeof(Lit) * size);
+    c->lits = xmalloc(sizeof(Lit) * size);
     memcpy(c->lits, lits, sizeof(Lit) * size);
     c->learnt = learnt;
     c->activity = 0.0;
@@ -217,7 +232,7 @@ static inline int watch_index(Lit l) {
 
 static void watch_add(Lit l, int clause_idx) {
     int idx = watch_index(l);
-    WatchNode *n = malloc(sizeof(WatchNode));
+    WatchNode *n = xmalloc(sizeof(WatchNode));
     n->clause_idx = clause_idx;
     n->next = S.watches[idx];
     S.watches[idx] = n;
@@ -248,7 +263,7 @@ static inline Value lit_value(Lit l) {
 
 static void new_decision_level(void) {
     if (S.trail_lim_size == 0 || 1) {
-        S.trail_lim = realloc(S.trail_lim, sizeof(int) * (S.trail_lim_size + 1));
+        S.trail_lim = xrealloc(S.trail_lim, sizeof(int) * (S.trail_lim_size + 1));
         S.trail_lim[S.trail_lim_size++] = S.trail_size;
         S.decision_level++;
     }
@@ -303,7 +318,7 @@ static void analyze(int confl_clause, Lit **out_lits, int *out_size, int *out_le
     static int buf_cap = 0;
     int buf_size = 0;
 
-    if (!seen) seen = calloc(S.num_vars + 1, sizeof(bool));
+    if (!seen) seen = xcalloc(S.num_vars + 1, sizeof(bool));
     memset(seen, 0, sizeof(bool) * (S.num_vars + 1));
 
     int counter = 0;
@@ -313,7 +328,7 @@ static void analyze(int confl_clause, Lit **out_lits, int *out_size, int *out_le
 
     if (buf_cap < S.num_vars + 2) {
         buf_cap = S.num_vars + 2;
-        buf = realloc(buf, sizeof(Lit) * buf_cap);
+        buf = xrealloc(buf, sizeof(Lit) * buf_cap);
     }
     /* reserve slot 0 for the asserting (UIP) literal, fill later */
     buf_size = 1;
@@ -334,7 +349,7 @@ static void analyze(int confl_clause, Lit **out_lits, int *out_size, int *out_le
                     buf[buf_size++] = q;
                     if (buf_size >= buf_cap) {
                         buf_cap *= 2;
-                        buf = realloc(buf, sizeof(Lit) * buf_cap);
+                        buf = xrealloc(buf, sizeof(Lit) * buf_cap);
                     }
                 }
             }
@@ -501,10 +516,10 @@ static void ensure_var_capacity(int v) {
     if (v <= S.num_vars) return;
     int old = S.num_vars;
     S.num_vars = v;
-    S.assign = realloc(S.assign, sizeof(Value) * (v + 1));
-    S.level = realloc(S.level, sizeof(int) * (v + 1));
-    S.reason = realloc(S.reason, sizeof(int) * (v + 1));
-    S.activity = realloc(S.activity, sizeof(double) * (v + 1));
+    S.assign = xrealloc(S.assign, sizeof(Value) * (v + 1));
+    S.level = xrealloc(S.level, sizeof(int) * (v + 1));
+    S.reason = xrealloc(S.reason, sizeof(int) * (v + 1));
+    S.activity = xrealloc(S.activity, sizeof(double) * (v + 1));
     for (int i = old + 1; i <= v; i++) {
         S.assign[i] = UNASSIGNED;
         S.level[i] = -1;
@@ -516,7 +531,7 @@ static void ensure_var_capacity(int v) {
     int new_len = 2 * (v + 1);
     if (new_len > S.watches_len) {
         int old_len = S.watches_len;
-        S.watches = realloc(S.watches, sizeof(WatchNode *) * new_len);
+        S.watches = xrealloc(S.watches, sizeof(WatchNode *) * new_len);
         for (int i = old_len; i < new_len; i++) S.watches[i] = NULL;
         S.watches_len = new_len;
     }
@@ -525,46 +540,174 @@ static void ensure_var_capacity(int v) {
 static void init_watches(void) {
     /* Start with a small watch array; ensure_var_capacity grows it as variables are seen. */
     S.watches_len = 2;
-    S.watches = calloc(S.watches_len, sizeof(WatchNode *));
+    S.watches = xcalloc(S.watches_len, sizeof(WatchNode *));
+}
+
+/* DIMACS CNF reader (hardened).
+ *  - streams characters, so comment length is unlimited
+ *  - any whitespace (incl. '\r') separates tokens; '\n', '\r\n' and a bare
+ *    '\r' (classic Mac) all end a line, so a comment never swallows the file
+ *  - clause buffer grows dynamically (no fixed 10000-literal limit)
+ *  - 'c' lines are comments
+ *  - the problem line must be exactly "p cnf <vars> <clauses>" (decimal, no
+ *    overflow, no trailing junk, at most once, before any clause)
+ *  - when a problem line is present, the number of clauses read must equal
+ *    the declared count (a file truncated at a clause boundary is an error)
+ *  - a '%' line ends input (SATLIB trailer "%\n0"); after it only whitespace
+ *    and lone "0" tokens are allowed, so a stray '%' cannot hide clauses
+ *  - a non-numeric or over-long (>63 chars) token is an error (exit 1),
+ *    never truncated and never an empty clause
+ *  - a clause not terminated by 0 at end of file is an error (exit 1)
+ *  - a lone "0" with no literals is a genuine empty clause => UNSAT        */
+#define DIMACS_MAX_VAR 99999999L
+#define DIMACS_MAX_CLAUSES 2147483647L
+#define DIMACS_MAX_HEADER 4096
+
+static bool parse_fail(const char *msg, const char *tok) {
+    fprintf(stderr, "parse error: %s%s%s\n", msg, tok ? ": " : "", tok ? tok : "");
+    return false;
+}
+
+static inline bool is_eol(int ch) { return ch == '\n' || ch == '\r'; }
+
+/* Strict decimal: optional sign, digits only, within [lo, hi]. */
+static bool parse_long_strict(const char *t, long lo, long hi, long *out) {
+    if (!t || !*t) return false;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(t, &end, 10);
+    if (end == t || *end != 0 || errno == ERANGE || v < lo || v > hi) return false;
+    *out = v;
+    return true;
+}
+
+/* "p cnf <vars> <clauses>" exactly; tokens separated by spaces/tabs. */
+static bool parse_problem_line(char *line, int *nvars, long *nclauses) {
+    char *tok[5] = {0};
+    int nt = 0;
+    for (char *t = strtok(line, " \t\v\f"); t; t = strtok(NULL, " \t\v\f")) {
+        if (nt == 5) return false;
+        tok[nt++] = t;
+    }
+    if (nt != 4 || strcmp(tok[0], "p") != 0 || strcmp(tok[1], "cnf") != 0) return false;
+    long v = 0, c = 0;
+    if (!parse_long_strict(tok[2], 0, DIMACS_MAX_VAR, &v)) return false;
+    if (!parse_long_strict(tok[3], 0, DIMACS_MAX_CLAUSES, &c)) return false;
+    *nvars = (int)v;
+    *nclauses = c;
+    return true;
 }
 
 static bool parse_dimacs(const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) { fprintf(stderr, "Cannot open %s\n", path); return false; }
 
-    char line[65536];
-    int expected_vars = 0, expected_clauses = 0;
-    Lit buf[10000];
-    int buf_n = 0;
+    Lit *buf = NULL;
+    size_t cap = 0, n = 0;
+    int ch;
+    bool line_start = true;
+    bool ok = true;
+    bool have_header = false;
+    long declared_clauses = 0;
+    long read_clauses = 0;
 
-    while (fgets(line, sizeof(line), f)) {
-        if (line[0] == 'c') continue;
-        if (line[0] == 'p') {
-            sscanf(line, "p cnf %d %d", &expected_vars, &expected_clauses);
-            ensure_var_capacity(expected_vars);
+    while (ok && (ch = getc(f)) != EOF) {
+        if (isspace(ch)) { if (is_eol(ch)) line_start = true; continue; }
+        if (line_start && ch == '%') {
+            /* SATLIB end marker. Anything other than whitespace / lone 0s after it
+               would be silently dropped, so it is an error instead. */
+            while ((ch = getc(f)) != EOF) {
+                if (isspace(ch) || ch == '0') continue;
+                ok = parse_fail("unexpected content after '%' end marker", NULL);
+                break;
+            }
+            break;
+        }
+        if (line_start && ch == 'c') {
+            while ((ch = getc(f)) != EOF && !is_eol(ch)) { }
+            line_start = true;
             continue;
         }
-        char *tok = strtok(line, " \t\n");
-        while (tok) {
-            int val = atoi(tok);
-            if (val == 0) {
-                if (buf_n > 0) {
-                    for (int i = 0; i < buf_n; i++) ensure_var_capacity(var_of(buf[i]));
-                    int ci = add_clause_storage(buf, buf_n, false);
-                    attach_clause(ci);
-                    buf_n = 0;
-                } else {
-                    /* Empty clause: formula is trivially unsatisfiable. */
-                    g_trivial_unsat = true;
-                }
-            } else {
-                buf[buf_n++] = val;
+        if (line_start && ch == 'p') {
+            char line[DIMACS_MAX_HEADER];
+            size_t k = 0;
+            bool too_long = false;
+            line[k++] = (char)ch;
+            while ((ch = getc(f)) != EOF && !is_eol(ch)) {
+                if (k < sizeof(line) - 1) line[k++] = (char)ch;
+                else too_long = true;   /* never parse a truncated header */
             }
-            tok = strtok(NULL, " \t\n");
+            line[k] = 0;
+            line_start = true;
+            if (too_long) { ok = parse_fail("problem line too long", NULL); break; }
+            if (have_header) { ok = parse_fail("duplicate problem line", NULL); break; }
+            if (read_clauses > 0 || n > 0) {
+                ok = parse_fail("problem line after clauses", NULL);
+                break;
+            }
+            int hv = 0;
+            char shown[80];
+            snprintf(shown, sizeof(shown), "%s", line);
+            if (!parse_problem_line(line, &hv, &declared_clauses)) {
+                ok = parse_fail("bad problem line", shown);
+                break;
+            }
+            ensure_var_capacity(hv);
+            have_header = true;
+            continue;
+        }
+        line_start = false;
+        char tok[64];
+        size_t k = 0;
+        bool too_long = false;
+        tok[k++] = (char)ch;
+        while ((ch = getc(f)) != EOF && !isspace(ch)) {
+            if (k < sizeof(tok) - 1) tok[k++] = (char)ch;
+            else too_long = true;   /* never parse a truncated token */
+        }
+        tok[k] = 0;
+        if (is_eol(ch)) line_start = true;
+        if (too_long) { ok = parse_fail("token too long", tok); break; }
+
+        long val = 0;
+        if (!parse_long_strict(tok, -DIMACS_MAX_VAR, DIMACS_MAX_VAR, &val)) {
+            ok = parse_fail("invalid token", tok);
+            break;
+        }
+        if (val == 0) {
+            if (read_clauses == DIMACS_MAX_CLAUSES) { ok = parse_fail("too many clauses", NULL); break; }
+            read_clauses++;
+            if (n > 0) {
+                for (size_t i = 0; i < n; i++) ensure_var_capacity(var_of(buf[i]));
+                int ci = add_clause_storage(buf, (int)n, false);
+                attach_clause(ci);
+                n = 0;
+            } else {
+                g_trivial_unsat = true;   /* genuine empty clause */
+            }
+        } else {
+            if (n >= (size_t)INT_MAX) { ok = parse_fail("clause too long", NULL); break; }
+            if (n == cap) {
+                size_t ncap = cap ? cap * 2 : 64;
+                if (ncap > (size_t)INT_MAX) ncap = (size_t)INT_MAX;
+                Lit *nbuf = realloc(buf, sizeof(Lit) * ncap);
+                if (!nbuf) { ok = parse_fail("out of memory", NULL); break; }
+                buf = nbuf;
+                cap = ncap;
+            }
+            buf[n++] = (Lit)val;
         }
     }
+    if (ok && n > 0) ok = parse_fail("clause not terminated by 0 at end of file", NULL);
+    if (ok && have_header && read_clauses != declared_clauses) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "problem line declares %ld clauses, file has %ld",
+                 declared_clauses, read_clauses);
+        ok = parse_fail("clause count mismatch", msg);
+    }
+    free(buf);
     fclose(f);
-    return true;
+    return ok;
 }
 
 /* ---------- Entry point ---------- */
@@ -577,10 +720,10 @@ int main(int argc, char **argv) {
 
     S.num_vars = 0;
     S.clauses = NULL; S.clauses_size = 0; S.clauses_cap = 0;
-    S.assign = malloc(sizeof(Value)); /* placeholder, resized in ensure_var_capacity */
-    S.level = malloc(sizeof(int));
-    S.reason = malloc(sizeof(int));
-    S.activity = malloc(sizeof(double));
+    S.assign = xmalloc(sizeof(Value)); /* placeholder, resized in ensure_var_capacity */
+    S.level = xmalloc(sizeof(int));
+    S.reason = xmalloc(sizeof(int));
+    S.activity = xmalloc(sizeof(double));
     S.trail = NULL;
     S.trail_size = 0;
     S.trail_lim = NULL;
@@ -593,7 +736,7 @@ int main(int argc, char **argv) {
     init_watches();
     if (!parse_dimacs(argv[1])) return 1;
 
-    S.trail = malloc(sizeof(Lit) * (S.num_vars + 1));
+    S.trail = xmalloc(sizeof(Lit) * (S.num_vars + 1));
 
     Result r = g_trivial_unsat ? UNSAT : solve();
 

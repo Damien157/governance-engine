@@ -8,6 +8,48 @@ Verification labels match [UNIFIED_USEFUL.md](UNIFIED_USEFUL.md):
 
 ---
 
+## Status snapshot (2026-11-07)
+
+Merged to `main` (at `43712f9` before this PR), CI green on Python 3.12 and 3.13:
+
+- **#31** `fix/stack-qp-status`: QP failure, non-ok status (including degraded `cbf_only_after:*` solves) or solver error tightens ALLOW to **BLOCK**; voucher cannot reopen.
+- **#34** `test/qp-block-cvxopt-followup`: real-CVXOPT end-to-end tests and docs carried over from #32 (closed as duplicate).
+- **#33** `fix/tool-gate-fail-closed`: tool gate fails closed (root `rm -r` variants, Unicode/quoting tricks, `find / -delete`, base64-to-shell, non-string keys).
+- **#35** `fix/audit-truncation-guard`: signed forward-only anchor; truncation, rollback or deletion gives terminal **BLOCK**.
+
+Older sections below marked "PR open" predate these merges.
+
+Open items: 3DM solver errors do not yet feed back into the decision; hardened `cdcl.c` pending source files.
+
+## fix/audit-final-decision — audit chain records the final decision (**Reported**, PR open)
+
+The ops layer logs before the HAIS cap, latch and control QP run. When the stack tightens that decision, `GovernedStack` now appends a linked `stack_final` entry (`result=stack_tightened`, `metadata.overrides_entry_id`, `from`, `to`) to the same signed chain, advancing the truncation anchor and never entering the review queue. The original row is untouched. A failed final write forces **BLOCK** (`audit_final_write_failed`).
+
+**Signed link (review follow-up).** When this was written the `metadata` and `policy_reasons` columns were not covered by the entry hash (hash body v2, below, now covers them for new rows), so the link lives in the signed intent: `overrides_entry_id`, `overrides_entry_hash` (the overridden row's `entry_hash`), `from`, `to`, `reasons`, `qp_tightened`. `metadata` only mirrors it. `prev_hash` is the chain tip at write time, which can be another writer's row; `overrides_entry_hash` binds the exact original regardless. If the original row cannot be found, the decision is **BLOCK** and nothing is appended. Tests: `tests/test_audit_final_decision.py` (incl. tamper, interleaved writer, missing original).
+
+**Failed final write leaves a trace (`fix/audit-final-write-trace`, stacked on #36, Reported).** If the lookup or the linked write fails, the decision is still **BLOCK** (`audit_final_write_failed`) and the failure is itself recorded, fail-closed and without raising out of `govern()`: (1) the thread's connection is rolled back (a failed commit must not ride along with the next row), then one minimal BLOCK row `result=stack_final_write_failed` is written via `log_decision`, with `{stack_final_write_failed_for, overrides_entry_hash (if known), from, to, error_class, error_size_bucket, error_hmac?}` in the signed intent; never queued for review. (2) If that write also fails, one JSON line `{record, sha256}` is appended to `config["audit_fallback_path"]` (default `<db>.final_write_failures.jsonl`; with an in-memory DB and no configured path there is no file), where `record` carries the facts, the error digests, the last known `chain_tip`/`chain_seq` and `prev_sha256` of the previous line; `GovernedStack.verify_fallback_file()` checks the line hashes and links. The envelope reports `audit.final_write_trace` (`kind` = `audit_row` | `fallback_file` | `lost`). Changes are confined to `src/governed_stack/stack.py`; `log_decision` is untouched. Tests: `tests/test_audit_final_write_trace.py`.
+
+*Fallback file (review follow-up, t188u).*
+- **Locking / no fork:** the tail read and the append run under one exclusive lock: a process-wide thread lock plus `fcntl.flock(LOCK_EX)` on the file descriptor, which also excludes other processes and other `GovernedStack` instances. The file is opened once (`O_RDWR|O_APPEND|O_CREAT`), the last record's `sha256` is read through that descriptor, the new line is written in one `write` and `fsync`ed before unlock. **The cross-process guarantee needs `fcntl` on a local POSIX filesystem.** On Windows (no `fcntl`) and on network filesystems where `flock` is not honoured across hosts (e.g. some NFS/SMB setups), only the in-process thread lock applies, so two processes can fork the chain; point `audit_fallback_path` at local disk.
+- **Partial lines:** a short or failed `write` is truncated back to the pre-write size (`ftruncate`, under the lock) and the failure falls into `kind=lost`. If the process dies mid-write, the file ends without `\n`; the next append starts with `\n` so the torn fragment stays its own line instead of being glued onto the new record. For *linking*, the writer skips lines that are not a well-formed record (it links to the last well-formed one); this hides nothing, because `verify_fallback_file()` still reports the first torn/unparseable line as the break. An attacker who can write the file can already rewrite it (it is unsigned), so the skip adds no capability.
+- **Serialisation:** fallback lines use `json.dumps(sort_keys=True, allow_nan=False)` with no `default=str`. A record holding an unserialisable or non-finite value is rejected *before the file is opened* and falls into `kind=lost`; the envelope/log copy of the record replaces such a value with `<unserialisable:Type>`, never its `str()`.
+- **New file durability:** when the file is first created (size 0 before the write), the parent directory is `fsync`ed after the line (best effort, POSIX only).
+- **Verifier:** `GovernedStack.verify_fallback_file(path)` recomputes every line's `sha256` and checks `prev_sha256` against the previous line (genesis = 64 zeros), and returns the FIRST break `{valid: false, line, error, records_ok}` (torn/unparseable line incl. bad UTF-8, non-object record, edited record, reordered or deleted middle line) without raising. It cannot detect a truncated tail or a wholesale rewrite (unsigned).
+- **Permissions:** created with mode `0o600` (umask can only narrow it); a pre-existing file with group/other bits is tightened to `0o600` on the next append (best effort, e.g. not if owned by another user).
+- **Growth:** append-only, one line (~1 KB) per final write that failed *both* the linked row and the trace row; no rotation or truncation by the engine. Rotate externally only by archiving the whole file (a new file restarts at the genesis `prev_sha256`).
+- **Read-only / missing directory:** the open fails, nothing is written, the decision is still **BLOCK**, and the envelope reports `kind=lost` with `fallback_error` and the full `record`, plus a note `audit_final_trace_lost:<ErrorClass>:<sha256 prefix>` and the `governed_stack.decisions` log line.
+- **No raw exception text:** `primary_error`, `trace_row_error`, `fallback_error` and the #36 envelope field `audit.final_write_error` are `{error_class, error_size_bucket, error_hmac, key_id}` from the shared keyed helper (`fix/keyed-error-digest`, see `docs/ERROR_DIGEST.md`): HMAC-SHA256 of `str(exc)` under the sidecar-held `GOVERNANCE_ERROR_DIGEST_KEY`, never the message, never an unkeyed hash or exact length. With no key configured: `error_hmac: null` plus `error_hmac_reason`. The note is `audit_final_write_failed:<ErrorClass>`.
+- **Not covered:** a failure of the engine's *first* audit write (the ops row) is handled in `certified_governance_unified.py`: BLOCK + `audit_log_unavailable`, `entry_id=None`, `logged=False`, but no durable trace beyond a `logger.error` line (which includes `str(e)`). Follow-up.
+
+Residual limits: the fallback file is hash-linked but not signed, so it detects edits/reordering/deleted middle lines but not a wholesale rewrite or truncation of its tail; with an in-memory DB and no `audit_fallback_path` the trace exists only in the envelope and the `governed_stack.decisions` log (`kind=lost`).
+
+### Accepted residuals
+
+- Auditors must join on `overrides_entry_id`; the first row alone still shows the ops-layer decision.
+- Only tightening is recorded (the stack never loosens), so final == ops decision produces no extra row.
+
+---
+
 ## test/all-works — one-command runner + default tool-gate hardening (**Reported**, PR open)
 
 | Field | Value |
@@ -322,3 +364,12 @@ See UNIFIED_USEFUL §3 (FIX 1–10, latch, hosted-check, audit projection). Thos
 ## Truncation guard (signed head anchor)
 
 Each per-key `audit.db` has a sidecar `audit.db.anchor`: a signed `{seq, head_hash}` that only moves forward. Before every decision, `verify_chain()` checks the chain against it. If the tail was truncated, the DB was deleted or rolled back, or the anchor was tampered with, `verify_chain()` reports `valid=False, anchor_ok=False`, and the engine returns a terminal **BLOCK** (`audit_truncation:*`). No voucher or cache entry can override it. Limits are listed in `docs/BUGFIXES.md`.
+
+## Signed metadata and policy_reasons (hash body v2)
+
+Every new audit row is written with `hash_schema = 2`. Its hashed and RSA-PSS-signed body is the v1 body plus `hash_schema: 2` and the exact stored canonical-JSON text of `metadata` and `policy_reasons`, so editing either column (even reformatting it) breaks that row in `verify_chain()`. Rows written before this change keep `hash_schema = 1` (added by an `ALTER TABLE ... DEFAULT 1` migration) and verify under the old body. The verifier takes each row's expected version from a signed cutover record (`audit_meta.hash_schema_cutover`, the id of the first v2 row), not from the row: rows before it must be v1 and the rest v2. Relabelling a v2 row as v1, nulling its new fields, an unknown version, or a missing, moved or forged cutover record all fail closed (`valid=False`). The head anchor is unchanged because `head_hash` already covers both columns for v2 rows. Limits are listed in `docs/BUGFIXES.md`. Tests: `tests/test_audit_sign_metadata.py`.
+
+**What the cutover boundary does and does not protect (review, t190u).**
+- *Protects against an old-format writer:* a v1 row (even one validly signed by an old binary holding the same key) at or after the cutover id, a v2 row relabelled as v1, or a v2 row with its new fields nulled, all fail `verify_chain()`.
+- *Not a defence against a stolen signing key:* the rows, the cutover record and the head anchor are all signed with the same RSA key, so anyone holding it can forge any row, re-sign a rewritten chain, or move the cutover, as with any signed log. Key custody (and, if needed, external pinning) is the control for that.
+- *Tail deletion is not detected by this mechanism:* removing the last N rows leaves a shorter chain whose hashes, signatures and cutover all still verify. The separate guard is the #35 signed head anchor (see *Truncation guard* above): `verify_chain()` fails closed (`anchor_ok=False`, terminal BLOCK) if the chain is shorter than the anchored `seq` or the row at `seq` doesn't match the anchored `head_hash`, if the DB was deleted or rolled back, or if the anchor is unreadable, tampered or deleted while the process runs. It does **not** catch: an attacker who controls both the DB and the anchor file (deletes both, or restores an old DB together with its old anchor); deleting the anchor and truncating while the engine is stopped (the next open re-bootstraps it as a legacy DB); a forged anchor from a key holder; or the last row when a crash landed between the DB commit and the anchor write (the anchor is then one entry behind). See `docs/BUGFIXES.md` (truncation guard limits).

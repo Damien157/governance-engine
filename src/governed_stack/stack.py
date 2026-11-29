@@ -6,10 +6,21 @@ Does not rewrite HAIS / Haven2 / imprint / CLF-CBF-QP internals; only wires them
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import re
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
+
+_fcntl: Any
+try:  # POSIX: cross-process lock for the audit fallback file
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX: thread lock only
+    _fcntl = None
 
 # ---------------------------------------------------------------------------
 # Import path bootstrap (repo layout is multi-root)
@@ -60,6 +71,11 @@ from hais_unified_kernel import SovereignKernel  # noqa: E402
 from haven2 import Haven2Engine  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
+from .error_digest import error_digest as _keyed_error_digest  # noqa: E402
+from .error_digest import require_key_at_startup as _require_digest_key  # noqa: E402
+from .error_digest import short_tag as _digest_tag  # noqa: E402
+
+_OPS_ERR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:\-]{0,79}$")
 from .contracts import (  # noqa: E402
     IntentValidationError,
     intent_invalid_envelope,
@@ -87,11 +103,19 @@ class GovernedStack:
         self,
         config: Optional[Dict[str, Any]] = None,
         crypto: Any = None,
+        anchor_write_guard: Any = None,
     ) -> None:
         ensure_import_paths()
+        # Optional audit_anchor.AnchorWriteGuard: tighten-only BLOCK once too
+        # many audit rows are unanchored or the anchor store is unreadable.
+        self.anchor_write_guard = anchor_write_guard
         cfg = dict(_OpsEngine._default_config())
         if config:
             cfg.update(config)
+        # Fail at start-up (before any audit write) if a digest key is
+        # required here but missing/unusable (GOVERNANCE_ERROR_DIGEST_REQUIRED=1
+        # or config["error_digest_required"]).
+        _require_digest_key(required=True if cfg.get("error_digest_required") else None)
         self.config = cfg
         self.engine = _OpsEngine(cfg, crypto=crypto)
         self.kernel = SovereignKernel()  # sigmoid m=0.5, cap=exp(-2.2*S*τ)
@@ -100,6 +124,11 @@ class GovernedStack:
         self._plant = None
         self._imprint_ready = False
         self.metrics = DecisionMetrics()
+        # Last-resort sink for a final-decision audit write that could not
+        # reach the hash chain at all (see _record_final_write_failure).
+        # Process-wide thread lock; cross-process safety is an flock on the
+        # file itself (see _append_fallback_record).
+        self._fallback_lock = GovernedStack._FALLBACK_THREAD_LOCK
 
     # ------------------------------------------------------------------
     # Lazy solvers
@@ -230,7 +259,7 @@ class GovernedStack:
                 "govern_error",
                 decision="ERROR",
                 latency_ms=round(latency_ms, 3),
-                error=str(exc),
+                error=_keyed_error_digest(exc),
                 action=(intent or {}).get("action") if isinstance(intent, dict) else action_hint,
             )
             raise
@@ -273,7 +302,13 @@ class GovernedStack:
         ops = await self.engine.execute_governed_action(intent, token, **ops_kwargs)
 
         if ops.get("status") == "error":
-            reasons = [f"ops_error:{ops.get('error', 'unknown')}"]
+            # The engine reports only an exception class name here; anything
+            # that does not look like one is replaced, never echoed.
+            raw_err = ops.get("error", "unknown")
+            ops_err = raw_err if isinstance(raw_err, str) and _OPS_ERR_RE.match(raw_err) else "unrecognised"
+            reasons = [f"ops_error:{ops_err}"]
+            ops = {k: v for k, v in ops.items() if k != "error"}
+            ops["error"] = ops_err
             code = map_error_code(decision="BLOCK", reasons=reasons)
             return self._envelope(
                 decision="BLOCK",
@@ -317,7 +352,7 @@ class GovernedStack:
             if decision == "ALLOW":
                 notes.append(
                     "hais_capability_cap override: CGE logged ALLOW; "
-                    "stack overrides decision to BLOCK without a second audit write"
+                    "stack overrides decision to BLOCK; final decision appended as a linked audit entry"
                 )
             decision = "BLOCK"
             if "hais_capability_cap" not in reasons:
@@ -371,23 +406,42 @@ class GovernedStack:
             try:
                 solver = {"kind": "3dm", **self._run_3dm_demo(intent)}
             except Exception as exc:
-                notes.append(f"3dm_solver_error:{exc}")
-                solver = {"kind": "3dm", "error": str(exc)}
+                # Exception TYPE + keyed digest only, never the message.
+                dm_err = _keyed_error_digest(exc)
+                notes.append(f"3dm_solver_error:{_digest_tag(dm_err)}")
+                solver = {"kind": "3dm", "error": dm_err}
+            # Same tighten-only feedback as the control step (#31): a crashed
+            # or malformed 3DM run turns the decision into BLOCK, never
+            # REVIEW, after the ops layer so a voucher cannot reopen it.
+            # Recorded as audit.qp_tightened (solver tightening, any kind).
+            dm_reason = self._3dm_failure_reason(solver)
+            if dm_reason is not None:
+                if dm_reason not in reasons:
+                    reasons.append(dm_reason)
+                tightened = self._tighten(decision, "BLOCK")
+                if tightened != decision:
+                    notes.append(
+                        f"{dm_reason}: stack tightens {decision} -> {tightened} "
+                        "after 3dm step"
+                    )
+                    qp_tightened = {"from": decision, "to": tightened, "reason": dm_reason}
+                decision = tightened
 
         # ---- e) CLF-CBF-QP one step ----------------------------------------
         if solver_ok and action == "control":
             try:
                 solver = {"kind": "control", **self._run_qp_step(intent)}
             except Exception as exc:
-                notes.append(f"qp_solver_error:{exc}")
-                solver = {"kind": "control", "error": str(exc)}
+                # Exception TYPE + keyed digest only, never the message.
+                qp_err = _keyed_error_digest(exc)
+                notes.append(f"qp_solver_error:{_digest_tag(qp_err)}")
+                solver = {"kind": "control", "error": qp_err}
             # Feed the controller's safety signal back into governance
             # (tighten-only: ALLOW/REVIEW -> BLOCK; never loosened, and it runs after
             # the ops layer so an approval voucher cannot reopen it). The ops
             # layer (CGE) has already written its audit entry with the
-            # pre-solver decision; like the HAIS cap override above, this
-            # tightening is recorded in the envelope (reasons/notes/
-            # audit.qp_tightened), not as a second audit write.
+            # pre-solver decision; the final decision is appended below as a
+            # linked "stack_final" audit entry (audit.final_entry_id).
             qp_reason = self._qp_failure_reason(solver)
             if qp_reason is not None:
                 if qp_reason not in reasons:
@@ -396,11 +450,95 @@ class GovernedStack:
                 if tightened != decision:
                     notes.append(
                         f"{qp_reason}: stack tightens {decision} -> {tightened} "
-                        "after control step; CGE audit entry holds the pre-solver "
-                        "decision (no second audit write)"
+                        "after control step; final decision appended as a linked "
+                        "audit entry"
                     )
                     qp_tightened = {"from": decision, "to": tightened, "reason": qp_reason}
                 decision = tightened
+
+        # Off-box anchoring lag (docs/AUDIT_ANCHORING.md): tighten-only. Past
+        # max_unanchored_rows, or with the anchor store unreadable, the action
+        # is BLOCKed; the audit rows are still written (and linked below).
+        guard = self.anchor_write_guard
+        if guard is not None:
+            try:
+                verdict, why = guard.check()
+            except Exception as exc:
+                verdict, why = "BLOCK", f"anchor_guard_error:{type(exc).__name__}"
+            if verdict != "ALLOW":
+                if "audit_anchor_lag" not in reasons:
+                    reasons.append("audit_anchor_lag")
+                notes.append(f"audit_anchor_guard:{why}")
+                decision = self._tighten(decision, "BLOCK")
+
+        # Record the final decision in the signed audit chain whenever the
+        # stack tightened what the ops layer logged (HAIS cap, latch, QP).
+        # The original row is never edited: a linked "stack_tightened" entry
+        # is appended to the same hash chain (and advances the truncation
+        # anchor). Tighten-only: we only ever append a stricter decision.
+        #
+        # Everything that explains the override goes in the *intent*, which
+        # is inside the hashed + signed body: the overridden entry id AND its
+        # entry_hash (so the link survives concurrent writers landing between
+        # the two rows), from/to, reasons and qp_tightened. ``metadata`` and
+        # ``policy_reasons`` columns are NOT covered by the entry hash, so
+        # they only mirror the signed intent for convenience.
+        # If the lookup or the write fails the decision stays (or becomes)
+        # BLOCK.
+        ops_decision = result.get("decision")
+        final_entry_id: Optional[str] = None
+        final_write_error: Optional[Dict[str, Any]] = None
+        final_write_trace: Optional[Dict[str, Any]] = None
+        if entry_id and ops_decision and decision != ops_decision:
+            overridden_hash: Optional[str] = None
+            try:
+                overridden_hash = self.engine.storage.entry_hash_of(entry_id)
+                if not overridden_hash:
+                    raise LookupError(f"overridden entry {entry_id} not found in audit_log")
+                link = {
+                    "stack_final_for": entry_id,
+                    "overrides_entry_id": entry_id,
+                    "overrides_entry_hash": overridden_hash,
+                    "from": ops_decision,
+                    "to": decision,
+                    "reasons": list(reasons),
+                    **({"qp_tightened": qp_tightened} if qp_tightened else {}),
+                }
+                final_entry_id = self.engine.storage.log_decision(
+                    intent=link,
+                    decision=decision,
+                    result="stack_tightened",
+                    verification_score=0.3,
+                    risk_signal=risk_signal,
+                    anomaly_signal=0.0,
+                    policy_reasons=list(reasons),
+                    metadata={k: v for k, v in link.items() if k != "stack_final_for"},
+                    engine_version="GovernedStack final-decision",
+                    enqueue_review=False,
+                )
+            except Exception as exc:
+                # Exception TYPE (+ keyed digest of the message) only, never
+                # the message: storage-layer text can carry query values/content.
+                final_write_error = self._error_digest(exc)
+                notes.append(f"audit_final_write_failed:{final_write_error['error_class']}")
+                if "audit_final_write_failed" not in reasons:
+                    reasons.append("audit_final_write_failed")
+                decision = self._tighten(decision, "BLOCK")
+                # Leave a trace of the failure itself: a minimal signed row
+                # in the chain, else a hashed line in the fallback file.
+                # Never raises; the decision is BLOCK either way.
+                final_write_trace = self._record_final_write_failure(
+                    entry_id=entry_id,
+                    overridden_hash=overridden_hash,
+                    ops_decision=ops_decision,
+                    decision=decision,
+                    reasons=list(reasons),
+                    exc=exc,
+                    risk_signal=risk_signal,
+                )
+                if final_write_trace.get("fallback_error"):
+                    fe = final_write_trace["fallback_error"]
+                    notes.append(f"audit_final_trace_lost:{_digest_tag(fe)}")
 
         code = map_error_code(decision=decision, reasons=reasons, notes=notes)
         return self._envelope(
@@ -424,10 +562,324 @@ class GovernedStack:
                 "risk_signal": risk_signal,
                 "attestations": ops.get("attestations"),
                 **({"qp_tightened": qp_tightened} if qp_tightened else {}),
+                **({"final_entry_id": final_entry_id} if final_entry_id else {}),
+                **({"final_write_error": final_write_error} if final_write_error else {}),
+                **({"final_write_trace": final_write_trace} if final_write_trace else {}),
             },
             notes=notes or None,
             error_code=code,
         )
+
+    # ------------------------------------------------------------------
+    # Final-decision audit failure trace
+    # ------------------------------------------------------------------
+
+    FALLBACK_GENESIS = "0" * 64
+    _FALLBACK_THREAD_LOCK = threading.Lock()
+
+    @staticmethod
+    def _error_digest(exc: BaseException) -> Dict[str, Any]:
+        """Exception class + size bucket + keyed HMAC of its message, never the text.
+
+        One shared helper (``governed_stack.error_digest``) for every path.
+        No unkeyed hash and no exact length: those are brute-forceable for
+        short or predictable text. Without a configured key: class + bucket.
+        """
+        return _keyed_error_digest(exc)
+
+    def _fallback_path(self) -> Optional[str]:
+        """Path of the append-only fallback file (None if none can be derived).
+
+        ``config["audit_fallback_path"]`` wins; otherwise it sits next to a
+        file-backed audit DB as ``<db>.final_write_failures.jsonl``.
+        """
+        p = self.config.get("audit_fallback_path")
+        if p:
+            return str(p)
+        db = str(getattr(self.engine.storage, "db_path", "") or "")
+        if not db or db == ":memory:" or db.startswith("file:"):
+            return None
+        return db + ".final_write_failures.jsonl"
+
+    def _record_final_write_failure(
+        self,
+        *,
+        entry_id: str,
+        overridden_hash: Optional[str],
+        ops_decision: str,
+        decision: str,
+        reasons: list,
+        exc: BaseException,
+        risk_signal: Any,
+    ) -> Dict[str, Any]:
+        """Leave a durable trace when the linked final-decision write failed.
+
+        1. One minimal BLOCK row (``result=stack_final_write_failed``) via
+           ``log_decision``; the failure facts sit in the signed intent.
+        2. If that also fails: one JSON line appended (O_APPEND + fsync) to
+           the fallback file, carrying its own sha256, the previous line's
+           sha256 and the last known chain tip / seq.
+
+        Never raises and never changes the decision (the caller has already
+        tightened to BLOCK).
+        """
+        storage = self.engine.storage
+        # A failed commit can leave this thread's connection mid-transaction
+        # with the half-written row; roll it back so the trace row does not
+        # commit it alongside (it would carry a stale prev_hash).
+        try:
+            storage.conn.rollback()
+        except Exception:
+            pass
+        facts: Dict[str, Any] = {
+            "stack_final_write_failed_for": entry_id,
+            **({"overrides_entry_hash": overridden_hash} if overridden_hash else {}),
+            "from": ops_decision,
+            "to": decision,
+            **self._error_digest(exc),
+        }
+        trace: Dict[str, Any] = {"kind": None}
+        try:
+            trace_id = storage.log_decision(
+                intent=facts,
+                decision="BLOCK",
+                result="stack_final_write_failed",
+                verification_score=0.0,
+                risk_signal=risk_signal,
+                anomaly_signal=0.0,
+                policy_reasons=list(reasons),
+                metadata=dict(facts),
+                engine_version="GovernedStack final-write-failure",
+                enqueue_review=False,
+            )
+            return {"kind": "audit_row", "entry_id": trace_id}
+        except Exception as trace_exc:
+            trace["trace_row_error"] = self._error_digest(trace_exc)
+            try:
+                storage.conn.rollback()
+            except Exception:
+                pass
+
+        path = self._fallback_path()
+        record = {
+            "ts": time.time(),
+            "event": "stack_final_write_failed",
+            **facts,
+            "reasons": list(reasons),
+            "primary_error": self._error_digest(exc),
+            "trace_row_error": trace["trace_row_error"],
+            "chain_tip": getattr(storage, "_last_hash", None),
+            "chain_seq": getattr(storage, "_seq", None),
+        }
+        try:
+            if not path:
+                raise RuntimeError("no audit_fallback_path configured for a non-file audit DB")
+            digest = self._append_fallback_record(path, record)
+            trace.update(kind="fallback_file", path=path, sha256=digest,
+                         chain_tip=self._json_safe(record["chain_tip"]))
+        except Exception as fb_exc:
+            trace["kind"] = "lost"
+            trace["fallback_error"] = self._error_digest(fb_exc)
+            # JSON-safe copy: an unserialisable value is replaced by its type
+            # name, never str(value) (structured_log would otherwise apply
+            # default=str and could leak content).
+            trace["record"] = self._json_safe(record)
+        structured_log("audit_final_write_failed", entry_id=entry_id, trace=trace)
+        return trace
+
+    @classmethod
+    def _json_safe(cls, obj: Any, _depth: int = 0) -> Any:
+        """Copy of ``obj`` with only JSON types; others become a type marker.
+
+        Never calls ``str()`` on an unknown object, so its text cannot leak.
+        """
+        if obj is None or isinstance(obj, (bool, int, str)):
+            return obj
+        if isinstance(obj, float):
+            return obj if obj == obj and obj not in (float("inf"), float("-inf")) else repr(obj)
+        if _depth > 20:
+            return "<too-deep>"
+        if isinstance(obj, dict):
+            return {
+                (k if isinstance(k, str) else f"<key:{type(k).__name__}>"): cls._json_safe(v, _depth + 1)
+                for k, v in obj.items()
+            }
+        if isinstance(obj, (list, tuple)):
+            return [cls._json_safe(v, _depth + 1) for v in obj]
+        return f"<unserialisable:{type(obj).__name__}>"
+
+    @staticmethod
+    def _fallback_dumps(obj: Any) -> str:
+        """Canonical JSON for fallback lines: no default=str, no NaN/inf.
+
+        An unserialisable or non-finite value raises (TypeError/ValueError),
+        so the record fails into the ``lost`` tier instead of being written
+        with str() of an arbitrary object.
+        """
+        return json.dumps(obj, sort_keys=True, allow_nan=False)
+
+    @classmethod
+    def _append_fallback_record(cls, path: str, record: Dict[str, Any]) -> str:
+        """Append one hash-linked line; return its sha256.
+
+        The tail read and the append happen under one exclusive lock so two
+        failures can never link to the same ``prev_sha256`` (no fork):
+        a process-wide thread lock plus ``fcntl.flock(LOCK_EX)`` on the file
+        itself, which also excludes other processes and other stacks. The
+        file is opened once (O_RDWR|O_APPEND|O_CREAT, mode 0o600), read and
+        appended through the same descriptor, and fsynced before unlock.
+
+        Partial lines: if the file does not end in ``\n`` (an earlier crash
+        mid-write), the new line starts with ``\n`` so the torn fragment
+        stays its own (invalid) line and is not glued onto this record. A
+        short or failed write is truncated back to the pre-write size under
+        the lock, then raises (caller -> ``lost``). On first creation the
+        parent directory is fsynced (best effort, POSIX).
+        Mutates ``record["prev_sha256"]``.
+        """
+        # Fail before touching the file if the record cannot be serialised.
+        cls._fallback_dumps({**record, "prev_sha256": cls.FALLBACK_GENESIS})
+        with cls._FALLBACK_THREAD_LOCK:
+            fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                if _fcntl is not None:
+                    _fcntl.flock(fd, _fcntl.LOCK_EX)
+                try:
+                    st = os.fstat(fd)
+                    if st.st_mode & 0o077:
+                        try:  # tighten a pre-existing, looser file
+                            os.fchmod(fd, 0o600)
+                        except OSError:
+                            pass
+                    size = st.st_size
+                    record["prev_sha256"] = cls._tail_sha(fd, size)
+                    canon = cls._fallback_dumps(record)
+                    digest = hashlib.sha256(canon.encode()).hexdigest()
+                    line = cls._fallback_dumps({"record": record, "sha256": digest}) + "\n"
+                    data = line.encode()
+                    if size > 0 and os.pread(fd, 1, size - 1) != b"\n":
+                        data = b"\n" + data  # isolate a torn previous line
+                    try:
+                        written = os.write(fd, data)
+                        if written != len(data):
+                            raise OSError(f"short write to fallback file ({written}/{len(data)})")
+                    except BaseException:
+                        try:  # leave no partial line behind
+                            os.ftruncate(fd, size)
+                            os.fsync(fd)
+                        except OSError:
+                            pass
+                        raise
+                    os.fsync(fd)
+                    if size == 0:
+                        cls._fsync_parent_dir(path)
+                    return digest
+                finally:
+                    if _fcntl is not None:
+                        _fcntl.flock(fd, _fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    @staticmethod
+    def _fsync_parent_dir(path: str) -> None:
+        """Best-effort fsync of the parent directory (new-file durability)."""
+        if os.name != "posix":
+            return
+        try:
+            dfd = os.open(os.path.dirname(os.path.abspath(path)) or ".",
+                          os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        except OSError:
+            return
+        try:
+            os.fsync(dfd)
+        except OSError:
+            pass
+        finally:
+            os.close(dfd)
+
+    @staticmethod
+    def _record_line_sha(raw: bytes) -> Optional[str]:
+        """The ``sha256`` of a well-formed fallback line, else None."""
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+            digest = doc["sha256"]
+            if not isinstance(doc.get("record"), dict):
+                return None
+        except Exception:
+            return None
+        if isinstance(digest, str) and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+            return digest
+        return None
+
+    @classmethod
+    def _tail_sha(cls, fd: int, size: int) -> str:
+        """sha256 of the last well-formed line, read backwards via pread.
+
+        Lines that are not a well-formed record (a torn fragment from a
+        crash mid-write, or other garbage) are skipped for *linking* only;
+        ``verify_fallback_file`` still reports the first such line as the
+        break, so nothing is hidden. Genesis if no well-formed line exists.
+        """
+        pos, carry = size, b""
+        while pos > 0:
+            start = max(0, pos - 4096)
+            buf = os.pread(fd, pos - start, start) + carry
+            pos = start
+            parts = buf.split(b"\n")
+            # parts[0] may be an incomplete line unless we reached offset 0
+            carry = parts[0] if pos > 0 else b""
+            complete = parts[1:] if pos > 0 else parts
+            for raw in reversed(complete):
+                if raw.strip():
+                    digest = cls._record_line_sha(raw)
+                    if digest is not None:
+                        return digest
+        return cls.FALLBACK_GENESIS
+
+    @classmethod
+    def _last_fallback_sha(cls, path: str) -> str:
+        """sha256 of the last line in the fallback file (genesis if none)."""
+        if not os.path.exists(path):
+            return cls.FALLBACK_GENESIS
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            return cls._tail_sha(fd, os.fstat(fd).st_size)
+        finally:
+            os.close(fd)
+
+    @classmethod
+    def verify_fallback_file(cls, path: str) -> Dict[str, Any]:
+        """Recompute every line's sha256 and its prev_sha256 link.
+
+        Returns ``{"valid": True, "records": n}`` or, at the FIRST break,
+        ``{"valid": False, "line": i, "error": ..., "records_ok": n}``.
+        Never raises on file content: a torn/unparseable line (including bad
+        UTF-8), a non-object record, an edited record, a reordered or
+        deleted middle line are all reported as a break. Blank lines are
+        ignored. Error strings carry no file content.
+        """
+        prev = cls.FALLBACK_GENESIS
+        n = 0
+        with open(path, "rb") as fh:
+            for i, raw in enumerate(fh, 1):
+                if not raw.strip():
+                    continue
+                try:
+                    doc = json.loads(raw.decode("utf-8"))
+                    rec, digest = doc["record"], doc["sha256"]
+                    if not isinstance(rec, dict) or not isinstance(digest, str):
+                        raise TypeError("record/sha256 have wrong types")
+                    canon = cls._fallback_dumps(rec)
+                except Exception as e:
+                    return {"valid": False, "line": i, "error": f"unparseable:{type(e).__name__}",
+                            "records_ok": n}
+                if hashlib.sha256(canon.encode()).hexdigest() != digest:
+                    return {"valid": False, "line": i, "error": "sha256 mismatch", "records_ok": n}
+                if rec.get("prev_sha256") != prev:
+                    return {"valid": False, "line": i, "error": "prev_sha256 mismatch", "records_ok": n}
+                prev = digest
+                n += 1
+        return {"valid": True, "records": n}
 
     # ------------------------------------------------------------------
     # Solvers
@@ -512,6 +964,36 @@ class GovernedStack:
             or status not in cls._QP_OK_STATUSES
         ):
             return f"qp_not_feasible:{status}"
+        return None
+
+    _3DM_REQUIRED = ("instance", "abs_S", "abs_L", "matching_key", "hit_imprint_reversed", "in_L")
+
+    @classmethod
+    def _3dm_failure_reason(cls, solver: Optional[Dict[str, Any]]) -> Optional[str]:
+        """Reason string if a 3DM solver result is not a usable run.
+
+        Fails closed on an exception, a missing field, a non-finite or
+        out-of-range hit probability, or non-integer/negative set sizes.
+        A legitimate sampler miss (``in_L`` False) is a result, not a failure.
+        """
+        import math
+
+        if not solver or solver.get("kind") != "3dm":
+            return None
+        if "error" in solver:
+            return "3dm_solver_error"
+        missing = [k for k in cls._3DM_REQUIRED if k not in solver]
+        if missing:
+            return f"3dm_result_invalid:missing:{','.join(missing)}"
+        hit = solver.get("hit_imprint_reversed")
+        if isinstance(hit, bool) or not isinstance(hit, (int, float)) or not math.isfinite(hit) or not 0.0 <= hit <= 1.0:
+            return "3dm_result_invalid:hit_imprint_reversed"
+        for k in ("abs_S", "abs_L"):
+            v = solver.get(k)
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                return f"3dm_result_invalid:{k}"
+        if not isinstance(solver.get("in_L"), bool):
+            return "3dm_result_invalid:in_L"
         return None
 
     # ------------------------------------------------------------------

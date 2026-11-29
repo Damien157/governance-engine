@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Verify hash-chained audit log signatures (cron-friendly).
 
-Exit 0 on OK, 1 on FAIL, 2 on usage/missing DB.
+Exit 0 on OK, 1 on FAIL, 2 on usage/missing DB, 3 when the chain verifies
+but the mail relay has uploads needing a manual Drafts check (an
+``upload_started`` row with no completion row, or an ``outcome_unknown``
+completion; see governed_stack.mail_relay.find_unfinished_uploads).
 Bootstrap matches audit_report.py / review_ops.py.
 """
 
@@ -72,11 +75,18 @@ def main(argv: list[str] | None = None) -> int:
     storage = AuditStorage(str(db_path), crypto)
     result = storage.verify_chain()
     ok = bool(result.get("valid"))
+    try:
+        from governed_stack.mail_relay import relay_status
+
+        relay = relay_status(storage)
+    except Exception as exc:  # unknown is not "nothing pending"
+        relay = {"ok": False, "needs_manual_check": None, "error_class": type(exc).__name__}
     payload = {
         "ok": ok,
         "db_path": str(db_path),
         "key_path": str(key_path),
         **result,
+        "mail_relay": relay,
     }
     if args.json:
         print(json.dumps(payload, indent=2, default=str))
@@ -87,7 +97,14 @@ def main(argv: list[str] | None = None) -> int:
             f"broken={len(result.get('broken_entries') or [])} "
             f"db={db_path}"
         )
-    return 0 if ok else 1
+        if not relay.get("ok"):
+            print(
+                f"WARN: mail relay uploads need a manual Drafts check: "
+                f"{relay.get('needs_manual_check')}"
+            )
+    if not ok:
+        return 1
+    return 0 if relay.get("ok") else 3
 
 
 if __name__ == "__main__":

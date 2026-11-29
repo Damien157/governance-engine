@@ -47,6 +47,7 @@ from .contracts import (
     _reject_forbidden_scan_keys,
 )
 from .mail import intent_for_scan as mail_intent_for_scan
+from .mail_bio import mail_bio_check_async, record_mail_bio_denial
 from .quantum_line import attach_quantum
 from .social import intent_for_scan as social_intent_for_scan
 from .spectral_audit import attach_spectrum
@@ -595,6 +596,17 @@ class SidecarService:
             if mail_body is None:
                 mail_body = body.get("text") or ""
             intent = mail_intent_for_scan(subject, str(mail_body))
+            # Shared mail bio check (same function as GovernedMail / sealed
+            # mail). Recipients never scanned. BLOCK/REVIEW is terminal.
+            sealed = await mail_bio_check_async(
+                subject,
+                str(mail_body),
+                attachments=body.get("attachments"),
+                judge=self.bio_semantic_judge,
+                reason_prefix="sidecar_mail",
+            )
+            if sealed is not None:
+                return self._mail_bio_denied(sealed, subject, str(mail_body), body)
         elif channel == "calendar":
             intent = calendar_intent_for_scan(
                 summary=str(body.get("summary") or ""),
@@ -805,6 +817,46 @@ class SidecarService:
 
     def check(self, body: Dict[str, Any]) -> Dict[str, Any]:
         return _run_coro(self.check_async(body))
+
+    def _mail_bio_denied(
+        self,
+        sealed: Dict[str, Any],
+        subject: str,
+        mail_body: str,
+        req: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Slim BLOCK/REVIEW for a mail bio denial, audited (digests only)."""
+        decision = sealed.get("decision")
+        decision = decision if decision in ("BLOCK", "REVIEW") else "BLOCK"
+        reasons = list(sealed.get("reasons") or [])
+        atts = req.get("attachments")
+        att_count = 0 if atts is None else (len(atts) if isinstance(atts, list) else 1)
+        entry_id: Optional[str] = None
+        try:
+            entry_id = record_mail_bio_denial(
+                getattr(self.stack, "engine", None),
+                source="sidecar_mail",
+                decision=decision,
+                reasons=reasons,
+                subject=subject,
+                body=mail_body,
+                attachment_count=att_count,
+                recipient_count=0,
+                error_code=sealed.get("error_code"),
+                bio_semantic=sealed.get("bio_semantic"),
+            )
+        except Exception:
+            reasons.append("sidecar_mail:bio_audit_write_failed")
+        return {
+            "decision": decision,
+            "ok": False,
+            "reasons": reasons,
+            "error_code": sealed.get("error_code"),
+            "latency_ms": 0.0,
+            "entry_id": entry_id,
+            "stage": "bio_seal",
+            "bio_semantic": sealed.get("bio_semantic"),
+        }
 
     @staticmethod
     def _bio_shaped_probe(payload: Dict[str, Any]) -> bool:
