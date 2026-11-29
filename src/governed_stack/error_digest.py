@@ -40,11 +40,13 @@ reported by variable name only).
 from __future__ import annotations
 
 import binascii
+import builtins
 import hashlib
 import hmac
 import logging
 import os
 import re
+import sys
 import threading
 from typing import Any, Dict, Optional, Tuple
 
@@ -63,11 +65,42 @@ FAILED_DIGEST: Dict[str, Any] = {
 }
 REASON_NO_KEY = "no_key"
 REASON_BAD_KEY = "bad_key"
-CLASS_MAX = 64
+CLASS_MAX = 40
 
 _UNPRINTABLE = "<unprintable>"
 _NON_STR = "<non-str>"
-_CLASS_RE = re.compile(r"^[A-Za-z0-9_.]{1,%d}$" % CLASS_MAX)
+# fullmatch only: with re.match, "$" also matches before a trailing "\n".
+_CLASS_RE = re.compile(r"[A-Za-z0-9_.]{1,%d}" % CLASS_MAX)
+
+# --- Exception class allowlist -------------------------------------------
+# A class label is stored only for (a) Python built-in exceptions (the
+# BaseException subclasses in ``builtins``) and (b) exception classes defined
+# in this repo, listed explicitly as (module, name). From a class OBJECT the
+# check is by identity (``builtins.<name> is cls`` / ``sys.modules[mod].<name>
+# is cls``), so a run-time ``type("ValueError", ...)`` or a class with a
+# spoofed ``__module__`` never passes as the real one. Everything else,
+# including any name that could carry a secret, is "<invalid>".
+BUILTIN_EXCEPTIONS = frozenset(
+    o for o in vars(builtins).values() if isinstance(o, type) and issubclass(o, BaseException)
+)
+BUILTIN_EXCEPTION_NAMES = frozenset(c.__name__ for c in BUILTIN_EXCEPTIONS)
+REPO_EXCEPTIONS = frozenset({
+    ("certified_governance_unified", "GovernanceAuthError"),
+    ("certified_governance_unified", "VoucherMismatchError"),
+    ("governed_stack.bio_semantic_judge", "StubScorerError"),
+    ("governed_stack.connectors", "ContentBindingError"),
+    ("governed_stack.contracts", "IntentValidationError"),
+    ("governed_stack.error_digest", "ErrorDigestKeyError"),
+    ("governed_stack.mail", "SendBlocked"),
+    ("governed_stack.mail_relay", "_StopRun"),
+    ("governed_stack.mail_relay_providers", "ProviderError"),
+})
+REPO_EXCEPTION_NAMES = frozenset(n for _, n in REPO_EXCEPTIONS)
+# ProviderError digests are labelled "ProviderError.<kind>" (mail_relay_providers.KIND_*).
+PROVIDER_KINDS = frozenset({
+    "credential_missing", "credential_scope_refused", "unreachable", "rate_limited",
+    "rejected", "server_error", "timeout", "bad_response", "refused_endpoint",
+})
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 
 _log = logging.getLogger("governed_stack.error_digest")
@@ -201,15 +234,48 @@ def size_bucket(n: int) -> str:
     return ">=256"
 
 
-def safe_class(error_class: Any) -> str:
-    """A class label only if it is already 1-64 chars of [A-Za-z0-9_.]; else '<invalid>'.
+def _allowed_name(name: str) -> bool:
+    if name in BUILTIN_EXCEPTION_NAMES or name in REPO_EXCEPTION_NAMES:
+        return True
+    mod, _, leaf = name.rpartition(".")
+    if mod == "ProviderError":
+        return leaf in PROVIDER_KINDS
+    return bool(mod) and (mod, leaf) in REPO_EXCEPTIONS  # dotted module.Class form
 
-    Deliberately all-or-nothing: replacing bad characters or truncating would
-    keep the alphanumeric runs of a crafted name (e.g. a secret), so a name that
-    is not already clean is dropped whole.
+
+def safe_class(error_class: Any) -> str:
+    """A class label only if it is an allowlisted exception name, at most 40
+    chars of [A-Za-z0-9_.] (fullmatch); else '<invalid>'.
+
+    Built-in exception names, this repo's exception classes (bare or as
+    ``module.Class``) and ``ProviderError.<kind>`` pass; any other string,
+    however clean it looks (e.g. ``sk_live_...``), is dropped whole.
     """
-    if isinstance(error_class, str) and _CLASS_RE.match(error_class):
+    if isinstance(error_class, str) and _CLASS_RE.fullmatch(error_class) and _allowed_name(error_class):
         return error_class
+    return "<invalid>"
+
+
+def class_label(cls: Any) -> str:
+    """Label for an exception CLASS, decided by identity, not by its name.
+
+    A class whose name matches a built-in or repo class but is not that very
+    object (a run-time ``type("ValueError", (Exception,), {})``, a spoofed
+    ``__module__``) gets "<invalid>", never the real class's label.
+    """
+    try:
+        name = cls.__name__
+        if not isinstance(name, str) or not _CLASS_RE.fullmatch(name):
+            return "<invalid>"
+        if cls in BUILTIN_EXCEPTIONS and getattr(builtins, name, None) is cls:
+            return name
+        mod = cls.__module__
+        if (mod, name) in REPO_EXCEPTIONS:
+            m = sys.modules.get(mod)
+            if m is not None and vars(m).get(name) is cls:
+                return name
+    except Exception:
+        pass
     return "<invalid>"
 
 
@@ -256,7 +322,7 @@ def error_digest(exc: BaseException, detail: Optional[str] = None, *,
     """
     try:
         try:
-            cls: Any = type(exc).__name__
+            cls: Any = class_label(type(exc))
         except Exception:
             cls = None
         if detail is None:
@@ -299,6 +365,10 @@ __all__ = [
     "key_status",
     "require_key_at_startup",
     "safe_class",
+    "class_label",
+    "BUILTIN_EXCEPTIONS",
+    "REPO_EXCEPTIONS",
+    "PROVIDER_KINDS",
     "short_tag",
     "size_bucket",
 ]
