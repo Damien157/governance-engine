@@ -99,9 +99,11 @@ services:
       - mail-outbox:/outbox
       - relay-audit:/var/lib/relay
 
-  # PLACEHOLDER: publishes signed audit head anchors. The real sink (Rekor)
-  # lands in a separate PR; this only fixes where the key lives (here, and
-  # nowhere else) and that its only route out is the anchor store.
+  # PLACEHOLDER publisher: loads the anchor key (#56 anchor_key, ECDSA P-256)
+  # and proves where it lives (here, nowhere else) and that its only route
+  # out is the anchor store (rekor.sigstore.dev via anchor-egress-proxy).
+  # The publish loop (scripts/audit_anchor.py, docs/AUDIT_ANCHORING.md) is
+  # not wired here yet.
   anchor-publisher:
     image: governed-no-creds-base:local
     depends_on: [sidecar, anchor-egress-proxy]
@@ -110,7 +112,7 @@ services:
     command:
       - python
       - -c
-      - "import os,time; print('anchor-publisher placeholder: key file', 'present' if os.path.exists(os.environ['GOVERNANCE_ANCHOR_SIGNING_KEY_FILE']) else 'MISSING', '- no sink configured', flush=True); time.sleep(10**9)"
+      - "import time; from governed_stack.anchor_key import AnchorSigningKey as K; k=K.from_env(); print('anchor-publisher placeholder: anchor key loaded, key_id', k.key_id, '- publish loop not wired', flush=True); time.sleep(10**9)"
     networks: [anchor_internal]
     environment:
       HAVEN_PROCESS_ROLE: sidecar
