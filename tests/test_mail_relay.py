@@ -797,7 +797,8 @@ class TestFinalDecisionBinding(RelayCase):
         p = self.spool_draft()
         eid = json.loads(p.read_text())["entry_id"]
         self.storage.log_decision(
-            intent={"stack_final_for": eid, "overrides_entry_id": eid, "from": "ALLOW", "to": "BLOCK"},
+            intent={"stack_final_for": eid, "overrides_entry_id": eid,
+                    "overrides_entry_hash": self.storage.entry_hash_of(eid), "from": "ALLOW", "to": "BLOCK"},
             decision="BLOCK", result="stack_tightened", verification_score=0.3, risk_signal=1.0,
             anomaly_signal=0.0, policy_reasons=["hais_capability_cap"], metadata={}, enqueue_review=False,
         )
@@ -806,6 +807,28 @@ class TestFinalDecisionBinding(RelayCase):
         self.assertEqual(out["results"][0]["status"], REFUSED)
         self.assertIn("mail_relay:governed_final_not_allow", out["results"][0]["reasons"])
         self.assertEqual(t.calls, [])
+
+    def test_real_stack_final_row_is_what_relay_reads(self):
+        """Bind to the real #36 writer: a QP-tightened govern() leaves a
+        ``stack_tightened`` row that ``_entry_tightened`` recognises for the
+        overridden (ops ALLOW) entry, and not for an untouched entry."""
+        import asyncio
+
+        from tests.test_audit_final_decision import CONTROL, TestAuditFinalDecision
+
+        helper = TestAuditFinalDecision("test_qp_tightening_appends_linked_block_entry")
+        helper.crypto = self.crypto
+        s = helper.make_stack()
+        self.addCleanup(helper.doCleanups)
+        helper.degrade(s)
+        env = asyncio.run(s.govern(dict(CONTROL), s.issue_token("alice", "user")))
+        self.assertEqual(env["decision"], "BLOCK")
+        self.assertTrue(env["audit"].get("final_entry_id"))
+        st = s.engine.storage
+        self.assertEqual(st.conn.execute("SELECT decision FROM audit_log WHERE id=?",
+                                         (env["entry_id"],)).fetchone()[0], "ALLOW")
+        self.assertTrue(relay_mod._entry_tightened(st, env["entry_id"]))
+        self.assertFalse(relay_mod._entry_tightened(st, "some-other-entry"))
 
 
 class TestSendBanLint(unittest.TestCase):

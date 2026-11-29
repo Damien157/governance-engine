@@ -27,6 +27,7 @@ Under an exclusive `flock` on `<spool>/.mail_relay.lock` (a second relay gets
    - `connectors.assert_bound_content(..., "mail")` passes on the record;
    - the govern() row named by `entry_id` exists in the signed chain, has
      decision `ALLOW`, and its scanned intent is exactly this subject and body;
+   - no signed `stack_tightened` row (#36 final decision) overrides that entry;
    - no sealed-mail denial row (for example a content-binding refusal) names
      that entry.
 3. **Partner recipient allowlist.** Every to/cc/bcc must be on the partner's
@@ -186,11 +187,12 @@ Does **not** protect against:
   process. Two processes writing the same audit DB fork the chain (and
   `verify_chain` then fails, which also stops the relay). Run the relay in the
   stack's process, or while the MCP server is stopped.
-- **Final decision:** the relay refuses a draft when any signed
-  `stack_tightened` row (PR #36) overrides its govern() entry. Before #36 is
-  on main the stack does not write that row, so the check has nothing to
-  find and the relay relies on the sealed adapter not spooling non-ALLOW
-  drafts.
+- **Final decision (bound to #36):** the relay refuses a draft when any
+  signed `stack_tightened` row overrides its govern() entry (read from the
+  signed intent: `overrides_entry_id` / `stack_final_for`). If #36's
+  final-row write itself fails, the stack returns BLOCK and the sealed
+  adapter spools nothing; that failure leaves no row until the failed-write
+  trace (#38) lands.
 - `verify_chain()` runs over the full chain each run (one RSA verify per row).
 - Refusals are terminal per spool file: changing the allowlist does not
   re-try an earlier refusal until its entry is removed from the state file.
