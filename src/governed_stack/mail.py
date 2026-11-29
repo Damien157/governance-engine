@@ -4,6 +4,14 @@ GovernedMail — thin outbound-email gate in front of GovernedStack.govern().
 Routing (To/Cc/From) stays out of band so PolicyEngine never sees recipient
 addresses in the scanned intent. Only subject + body are governed.
 Does not send mail; it only decides ALLOW vs BLOCK/REVIEW.
+
+Bio check (tighten-only): before ``govern()``, subject + body + attachment
+text go through the shared ``mail_bio.mail_bio_check`` (the same check
+``SealedMailAdapter`` and the sidecar mail path use, scoring with the bio
+channel's judge). A bio BLOCK/REVIEW is returned without calling ``govern()``
+(so no approval voucher can reach it) and is written to the signed audit chain
+with ``enqueue_review=False``. A scanner exception, unreadable attachment or
+timeout gives REVIEW, never ALLOW.
 """
 
 from __future__ import annotations
@@ -11,9 +19,11 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, Iterable, List, Optional, Union
 
+from .bio_semantic_judge import DEFAULT_JUDGE, BioSemanticJudge
 from .contracts import validate_mail_scan
+from .mail_bio import Attachment, mail_bio_check_async, record_mail_bio_denial
 from .stack import GovernedStack, ensure_import_paths
 
 ensure_import_paths()
@@ -32,6 +42,10 @@ _DEFAULT_DB = _DEFAULT_MAIL_DIR / "audit.db"
 _DEFAULT_KEY = _DEFAULT_MAIL_DIR / "signing_key.pem"
 
 Recipients = Union[str, List[str]]
+Attachments = Optional[Union[Attachment, Iterable[Attachment]]]
+
+MAIL_BIO_REASON_PREFIX = "mail"
+REASON_BIO_AUDIT_FAILED = "mail:bio_audit_write_failed"
 
 
 class SendBlocked(PermissionError):
@@ -54,6 +68,20 @@ def intent_for_scan(subject: str, body: str) -> Dict[str, Any]:
     return validate_mail_scan(subject=subject, body=body).dump_for_govern()
 
 
+def _normalize_attachments(attachments: Attachments) -> Optional[List[Any]]:
+    """One concrete list (so a generator is read once). Something that is not
+    an iterable of attachments is kept as a single item, which the bio check
+    then reports as not scannable (REVIEW)."""
+    if attachments is None:
+        return None
+    if isinstance(attachments, (str, bytes, dict)):
+        return [attachments]
+    try:
+        return list(attachments)  # type: ignore[arg-type]
+    except TypeError:
+        return [attachments]
+
+
 def _normalize_recipients(to: Recipients) -> List[str]:
     if isinstance(to, str):
         return [to]
@@ -63,11 +91,25 @@ def _normalize_recipients(to: Recipients) -> List[str]:
 class GovernedMail:
     """Adapter: keep To/Cc out of PolicyEngine's scanned intent."""
 
-    def __init__(self, stack: Optional[GovernedStack] = None) -> None:
+    def __init__(
+        self,
+        stack: Optional[GovernedStack] = None,
+        *,
+        bio_judge: Optional[BioSemanticJudge] = None,
+        bio_timeout_s: Optional[float] = None,
+    ) -> None:
         if stack is not None:
             self.stack = stack
         else:
             self.stack = self._build_default_stack()
+        if bio_judge is None:
+            bio_judge = DEFAULT_JUDGE  # same default as GovernedBio / sidecar
+        if not isinstance(bio_judge, BioSemanticJudge):
+            raise TypeError("bio_judge must be a BioSemanticJudge")
+        if bio_timeout_s is not None and not (float(bio_timeout_s) > 0):
+            raise ValueError("bio_timeout_s must be positive")
+        self.bio_judge = bio_judge
+        self.bio_timeout_s = bio_timeout_s
         self._token_cache: Dict[tuple, str] = {}
 
     @staticmethod
@@ -107,12 +149,33 @@ class GovernedMail:
         cc: Optional[Recipients] = None,
         user: str = "damien",
         role: str = "user",
+        attachments: Attachments = None,
     ) -> dict:
         recipients = _normalize_recipients(to)
         # cc is routing metadata: never enters the scanned intent, but is
         # echoed on the envelope so side_effects bind exact approved send.
         cc_list = _normalize_recipients(cc) if cc is not None else []
         intent = intent_for_scan(subject, body)
+        att_list = _normalize_attachments(attachments)
+        # Bio check first (shared with sealed mail / sidecar). Recipients are
+        # never passed in. BLOCK/REVIEW is terminal: govern() is not called.
+        sealed = await mail_bio_check_async(
+            subject,
+            body,
+            attachments=att_list,
+            judge=self.bio_judge,
+            reason_prefix=MAIL_BIO_REASON_PREFIX,
+            timeout_s=self.bio_timeout_s,
+        )
+        if sealed is not None:
+            return self._bio_denied(
+                sealed,
+                to=recipients,
+                cc=cc_list,
+                subject=subject,
+                body=body,
+                attachment_count=len(att_list or []),
+            )
         token = self.issue_token(user, role)
         env = await self.stack.govern(intent, token)
         decision = env.get("decision", "BLOCK")
@@ -128,7 +191,55 @@ class GovernedMail:
             "subject": subject,
             "body": body,
             "cc": cc_list,
+            "attachments": list(att_list or []),
             "blocked_send": not ok,
+        }
+
+    def _bio_denied(
+        self,
+        sealed: Dict[str, Any],
+        *,
+        to: List[str],
+        cc: List[str],
+        subject: str,
+        body: str,
+        attachment_count: int,
+    ) -> dict:
+        decision = sealed.get("decision")
+        decision = decision if decision in ("BLOCK", "REVIEW") else "BLOCK"
+        reasons = list(sealed.get("reasons") or [])
+        entry_id: Optional[str] = None
+        try:
+            entry_id = record_mail_bio_denial(
+                getattr(self.stack, "engine", None),
+                source="governed_mail",
+                decision=decision,
+                reasons=reasons,
+                subject=subject,
+                body=body,
+                attachment_count=attachment_count,
+                recipient_count=len(to) + len(cc),
+                error_code=sealed.get("error_code"),
+                bio_semantic=sealed.get("bio_semantic"),
+            )
+        except Exception:
+            # The denial stands; record that the audit write failed.
+            reasons.append(REASON_BIO_AUDIT_FAILED)
+        return {
+            "ok": False,
+            "decision": decision,
+            "reasons": reasons,
+            "entry_id": entry_id,
+            "hais": None,
+            "haven2": None,
+            "to": to,
+            "subject": subject,
+            "body": body,
+            "cc": cc,
+            "blocked_send": True,
+            "stage": "bio_seal",
+            "error_code": sealed.get("error_code"),
+            "bio_semantic": sealed.get("bio_semantic"),
         }
 
     async def require_allow(
@@ -140,13 +251,20 @@ class GovernedMail:
         cc: Optional[Recipients] = None,
         user: str = "damien",
         role: str = "user",
+        attachments: Attachments = None,
     ) -> dict:
         """
         Like check(), but raises SendBlocked (PermissionError) unless ALLOW.
         Callers cannot ignore ``ok`` — non-ALLOW cannot proceed to send.
         """
         result = await self.check(
-            to=to, subject=subject, body=body, cc=cc, user=user, role=role
+            to=to,
+            subject=subject,
+            body=body,
+            cc=cc,
+            user=user,
+            role=role,
+            attachments=attachments,
         )
         if not result.get("ok"):
             raise SendBlocked(result)
@@ -161,12 +279,19 @@ class GovernedMail:
         cc: Optional[Recipients] = None,
         user: str = "damien",
         role: str = "user",
+        attachments: Attachments = None,
     ) -> dict:
         """Sync wrapper around ``check`` (asyncio.run / running-loop safe)."""
 
         async def _run() -> dict:
             return await self.check(
-                to=to, subject=subject, body=body, cc=cc, user=user, role=role
+                to=to,
+                subject=subject,
+                body=body,
+                cc=cc,
+                user=user,
+                role=role,
+                attachments=attachments,
             )
 
         try:
@@ -186,12 +311,19 @@ class GovernedMail:
         cc: Optional[Recipients] = None,
         user: str = "damien",
         role: str = "user",
+        attachments: Attachments = None,
     ) -> dict:
         """Sync wrapper around ``require_allow``."""
 
         async def _run() -> dict:
             return await self.require_allow(
-                to=to, subject=subject, body=body, cc=cc, user=user, role=role
+                to=to,
+                subject=subject,
+                body=body,
+                cc=cc,
+                user=user,
+                role=role,
+                attachments=attachments,
             )
 
         try:

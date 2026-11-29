@@ -39,7 +39,7 @@ AREAS: list[tuple[str, str]] = [
     # Mathematics suite (docs/MATH_TESTS.md); listed first so it wins over the generic patterns below.
     ("mathematics", r"test_math_(?!cores)"),
     ("sealed_mail", r"sealed_mail"),
-    ("mail", r"governed_mail"),
+    ("mail", r"governed_mail|mail_bio"),
     ("calendar", r"calendar"),
     ("social_posts", r"social"),
     ("tool_agent_0.7", r"governed_tool|action_bus|connectors|lint_no_bypass"),

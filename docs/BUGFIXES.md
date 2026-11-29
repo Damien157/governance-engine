@@ -56,6 +56,21 @@ Full useful map: [UNIFIED_USEFUL.md](UNIFIED_USEFUL.md).
 - The anchor binds the DB file's basename (`audit.db`), not its full path. Anchors for different keys are told apart by living next to their own DB. Copying another key's anchor that uses the same signing key and has a matching prefix is not detected.
 - Recovery after a real incident is a deliberate operator step: restore the correct DB, or remove the anchor after investigating. Until then the guard keeps blocking.
 
+## Plain-mail bio gap (one shared mail bio check)
+
+| Bug | Solution |
+|-----|----------|
+| **Plain mail had no bio check** — only `SealedMailAdapter` ran the bio seal. Plain `GovernedMail.check` / `require_allow`, the `ActionBus` `mail` channel and sidecar `channel=mail` sent subject + body straight to `govern()`, whose default mail policy ALLOWed bio-risky text (pinned in `test_sealed_mail.py` as `raw["decision"] == "ALLOW"`). Attachments were not accepted or scanned on any mail path. The sealed seal also only caught exact substrings, so case-preserving spacing / punctuation / full-width / zero-width / lookalike variants of an existing trigger phrase passed. | New `governed_stack/mail_bio.py` holds the **one** mail bio check (`mail_bio_check` + `mail_bio_check_async`). Plain `GovernedMail`, the sidecar mail path and `SealedMailAdapter.bio_seal` all call it; the judge is the bio channel's (`judge_bio_request`). It scans subject + body + attachment text (attachments are `str` or `{"text", "name"/"filename"}`; anything else → REVIEW `attachment_not_scannable`); To/Cc/From are never passed in. Tighten-only: a BLOCK/REVIEW is returned before `govern()` runs (so no approval voucher reaches it) and is audited with `enqueue_review=False` (digests and counts only, no text or addresses). Scanner exception → REVIEW `<prefix>:bio_seal_error`; timeout (`bio_timeout_s`, default judge timeout + 2 s) → REVIEW `<prefix>:bio_seal_timeout`; a malformed scanner result is never ALLOW. If the raw text is clean, the same judge also scores two mechanical normal forms (`canonical_forms`: NFKC, format-char removal, casefold, small Cyrillic/Greek lookalike map, dash/whitespace/punctuation folding); a denial there adds `<prefix>:bio_seal_normalized`. Tests: `tests/test_mail_bio_gap.py`. |
+
+**Residuals (not fixed here):**
+- Semantic paraphrase (reworded or word-reordered text) is only as good as the configured classifier; the default is the offline stub heuristic. Fully reversing word order of a block phrase is not caught.
+- The lookalike map is a short explicit list, not the Unicode confusables table (UTS #39).
+- The bio channel (`GovernedBio` / `channel=bio`) does not run the normalization pass; mail is now stricter than the bio channel for those variants.
+- The timeout stops waiting but cannot kill the worker thread; a hung classifier thread keeps running in the background.
+- Binary attachments (PDF, images) are not text-extracted; they are REVIEW, not scanned. `SealedMailAdapter.propose_draft` has no attachment input.
+- Sealed mail runs the shared check twice (its own seal, then plain `GovernedMail.check`): extra latency, no loosening.
+- Recipient policy (who mail goes to) is out of scope; routing is deliberately not scanned.
+
 ## Residual known issues
 
 - `adaptive_re_update_unclamped` remains available and can overshoot by design (opt-in regression).

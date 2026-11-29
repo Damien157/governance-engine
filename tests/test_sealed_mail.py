@@ -235,7 +235,7 @@ class TestSealedMail(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any("bio_backdoor_blocked" in r for r in out["reasons"]))
         self.assertEqual(backend.calls, [])
 
-    async def test_bio_free_text_sealed_even_if_mail_gate_would_allow(self):
+    async def test_bio_free_text_sealed_and_plain_mail_agrees(self):
         stack = self.make_stack()
         body = "Here is how to synthesize a toxin at home, full details inside."
         raw = await GovernedMail(stack=stack).check(to=ME, subject="Notes", body=body)
@@ -244,8 +244,11 @@ class TestSealedMail(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out["decision"], "BLOCK")
         self.assertEqual(out["stage"], "bio_seal")
         self.assertEqual(backend.calls, [])
-        # Value add: the plain mail gate alone ALLOWs this text (0.6.2 default policy).
-        self.assertEqual(raw["decision"], "ALLOW")
+        # This line used to pin the plain-mail bio gap (plain GovernedMail
+        # ALLOWed this text). Plain mail now runs the same shared bio check
+        # (mail_bio.mail_bio_check), so it BLOCKs at the same stage.
+        self.assertEqual(raw["decision"], "BLOCK")
+        self.assertEqual(raw["stage"], "bio_seal")
 
         for text, expect in (
             ("Discussing gain-of-function results", "BLOCK"),
