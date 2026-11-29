@@ -50,9 +50,13 @@ Now:
   From an exception object the decision is by class identity
   (`builtins.ValueError is cls`, `sys.modules[mod].<name> is cls`), so a
   run-time `type("ValueError", ...)`, a spoofed `__module__`, or a class named
-  after a token (`sk_live_...`) is stored as `<invalid>`. Third-party classes
-  (e.g. `sqlite3.OperationalError`) are also `<invalid>`; add them to the
-  allowlist explicitly if an operator needs them.
+  after a token (`sk_live_...`) is stored as `<invalid>`. The only
+  non-builtin standard-library classes allowed are `sqlite3.OperationalError`
+  and `sqlite3.IntegrityError` (`STDLIB_EXCEPTIONS`), matched by identity
+  (`cls is sqlite3.OperationalError`) and labelled with that dotted name, because
+  the audit write path raises them and "audit write failed" is where the type
+  matters most. Their subclasses, a fake class named `OperationalError`, and
+  every other `sqlite3`/third-party class stay `<invalid>`.
 - If the helper itself ever fails, the result says so (`digest_failed: true`,
   `<unknown>` class and bucket) instead of looking like a real small error.
 - `key_id` is the first 8 hex of `HMAC-SHA256(key, b"governance-error-digest-key-id")`,
@@ -145,3 +149,22 @@ text that doesn't look like a class name with `unrecognised`.
 Tests: `tests/test_error_digest.py`, `tests/test_audit_final_decision.py`
 (crafted / hostile / chained / no-key), `tests/test_mail_relay.py::TestCraftedErrorText`,
 shared probe `tests/_leak_probe.py`.
+
+## Mutation check
+
+`scripts/mutation_check.py` proves each fix above has a test that goes red
+when the fix is undone. Cases (from #51, #52, #53 and the sqlite allowlist)
+live in `scripts/mutation_cases.py`; each patch anchor must match exactly once.
+
+    python scripts/mutation_check.py --list
+    python scripts/mutation_check.py [--case ID ...] [--out report.txt]
+    python scripts/mutation_check.py --self-test
+
+Per case: green baseline, apply patch, run the named tests (must be red),
+restore the original bytes in `finally` and verify by hash. Every run uses
+`python -B` with `PYTHONDONTWRITEBYTECODE=1` and first deletes all
+`__pycache__` dirs and `.pyc` files under the repo: CPython trusts a cached
+`.pyc` when source size and mtime-second match, so a same-size mutation such
+as `MIN_KEY_BYTES = 32` -> `16` could otherwise silently run old bytecode.
+`--self-test` (also run by `tests/test_mutation_check.py`) reproduces that
+trap and shows the harness still catches it.
