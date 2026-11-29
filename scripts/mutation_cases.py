@@ -22,6 +22,7 @@ MAILBIO = "src/governed_stack/mail_bio.py"
 PLAINMAIL = "src/governed_stack/mail.py"
 BIOPOL = "src/governed_stack/bio_policy.py"
 CMB = "tests/test_mail_bio_combined.py::"
+TDM = "tests/test_stack_3dm_tighten_only.py::TestStack3dmTightenOnly::"
 
 CASES: List[Dict[str, Any]] = [
     # ---- #51: no raw exception text on any converted path ----------------
@@ -200,4 +201,25 @@ def error_digest"""),),
          patches=(('    canon_blob = " " + canonical_text(blob) + " "\n',
                    '    return None  # MUTATION\n    canon_blob = " " + canonical_text(blob) + " "\n'),),
          tests=(CMB + "TestMatcherTightenOnly::test_phrase_hit_raw_and_canonical",)),
+    # ---- 3DM tighten-only (Pinky's test design) --------------------------
+    dict(id="3dm-voucher-reopens", title="voucher reopens a 3DM solver BLOCK", file=STACK,
+         patches=(("                decision = tightened\n\n        # ---- e) CLF-CBF-QP",
+                   "                decision = decision if opts.get('approval_voucher') else tightened  # MUTATION\n\n        # ---- e) CLF-CBF-QP"),),
+         tests=(TDM + "test_voucher_can_never_reopen_3dm_block",)),
+    dict(id="3dm-later-stage-loosens", title="healthy 3DM run on REVIEW/BLOCK resets it to ALLOW", file=STACK,
+         patches=(('        solver_ok = decision == "ALLOW" and (\n',
+                   '        solver_ok = True and (  # MUTATION\n'),
+                  ("            dm_reason = self._3dm_failure_reason(solver)\n",
+                   "            dm_reason = self._3dm_failure_reason(solver)\n"
+                   "            if dm_reason is None:\n                decision = 'ALLOW'  # MUTATION\n")),
+         tests=(TDM + "test_review_and_block_never_loosened_by_any_later_stage",)),
+    dict(id="anchor-guard-loosens", title="anchor guard ALLOW resets REVIEW/BLOCK to ALLOW", file=STACK,
+         patches=(('            if verdict != "ALLOW":\n                if "audit_anchor_lag" not in reasons:',
+                   '            if verdict == "ALLOW":\n                decision = "ALLOW"  # MUTATION\n'
+                   '            if verdict != "ALLOW":\n                if "audit_anchor_lag" not in reasons:'),),
+         tests=(TDM + "test_review_and_block_never_loosened_by_any_later_stage",)),
+    dict(id="tighten-loosens", title="_tighten returns the floor (can loosen)", file=STACK,
+         patches=(('            return cur if cur in rank else "BLOCK"\n',
+                   '            return floor  # MUTATION\n'),),
+         tests=(TDM + "test_tighten_never_loosens_exhaustive",)),
 ]
