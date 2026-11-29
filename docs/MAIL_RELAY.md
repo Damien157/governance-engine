@@ -39,9 +39,37 @@ Under an exclusive `flock` on `<spool>/.mail_relay.lock` (a second relay gets
 5. **One provider call per draft per run.** No retries inside a run; the run
    stops at the first provider error (circuit breaker) and the rest are
    `not_attempted`.
-6. **One signed audit row per attempt** (refusal, failure or upload) through
-   `AuditStorage.log_decision`, `enqueue_review=False`, result
-   `mail_relay:<status>`, decision `ALLOW` only for `uploaded`, else `BLOCK`.
+6. **Two signed audit rows per upload attempt** through
+   `AuditStorage.log_decision` (`enqueue_review=False`):
+   - **before** the provider call, an `upload_started` row (decision
+     `REVIEW`, phase `pre`). If it cannot be written, the provider is not
+     called;
+   - **after** the call, a completion row (`uploaded` = `ALLOW`, any failure =
+     `BLOCK`, phase `post`) whose signed intent carries the same `attempt_id`
+     plus the pre-row's id and entry hash.
+
+   Refusals (no provider call) write one row. Everything is in the signed
+   intent; the `metadata` column only mirrors it.
+
+### Unfinished uploads (pending-row checker)
+
+`find_unfinished_uploads(storage)` flags every attempt whose pre-row has no
+matching completion row (`why: no_completion_row`: a crash before, during or
+after the call), and every completion with `outcome_unknown`
+(`why: provider_outcome_unknown`). Each one is reported as
+`status: outcome_unknown, action: check_drafts_manually`. It is **never**
+treated as "nothing happened". A completion row only clears a pre-row when
+its `attempt_id`, `pending_entry_id` and `pending_entry_hash` all match.
+
+Used by:
+- `MailRelay.run()`: never uploads a draft whose (governed entry, subject
+  hash, body hash) has an unfinished or completed upload in the chain, even
+  if the state file is lost; `needs_manual_check` and `unfinished_uploads`
+  are in every run summary;
+- `relay_status(storage)` and `python -m governed_stack.mail_relay --status
+  --partner ...` (exit 3 when anything needs a check);
+- `scripts/audit_verify.py`: adds a `mail_relay` section and exits **3** when
+  the chain verifies but uploads need a manual Drafts check.
 
 `run()` never raises. It is not called from `govern()` and cannot change any
 gate decision; it can only refuse.
@@ -56,7 +84,11 @@ gate decision; it can only refuse.
 | token missing, Graph token scope refused, connection refused / DNS failure | `retry_later` | yes (nothing reached the provider) |
 | 5xx, timeout, reset, 2xx without id, unknown client exception | `outcome_unknown` | **no**: the draft may exist; an operator checks Drafts |
 
-Errors are stored only as `{error_class, error_sha256, error_len}`.
+Errors are stored only as `{error_class, error_sha256, error_len}`: the
+exception type (or `ProviderError:<kind>`) and a digest of the message, never
+the message. A crafted message (token, address, body text, control
+characters) or an exception whose `__str__` raises is tested not to reach a
+stored row, the state file or the run summary.
 
 ## What is audited (and what is not)
 
@@ -78,10 +110,13 @@ checks this with marker strings.
 
 The HTTP layer issues only `POST`, only to those two URLs
 (`ALLOWED_ENDPOINTS`), and refuses redirects so the token is never forwarded.
-For Graph, if the token is a readable JWT, any permission outside
-`Mail.ReadWrite, User.Read, openid, profile, email, offline_access` (or any
-app-only role) is refused before a request is made
-(`GraphDraftsClient(require_readable_scopes=True)` also refuses opaque tokens).
+For Graph the client is **strict by default**: the token must be a readable
+JWT whose `scp` includes `Mail.ReadWrite` and nothing outside
+`Mail.ReadWrite, User.Read, openid, profile, email, offline_access` (app-only
+roles are refused). Opaque or unreadable tokens are refused before any
+request unless the partner explicitly opts in with
+`GraphDraftsClient(..., allow_opaque_token=True)`. That reads the claim; it
+does not check the token's signature (Microsoft does that).
 
 **Send ban lint.** `scripts/lint_no_bypass.py` scans `mail_relay*.py` in full
 (comments included) and fails CI on transmit endpoints (`/send`, `.send`,
@@ -151,16 +186,19 @@ Does **not** protect against:
   process. Two processes writing the same audit DB fork the chain (and
   `verify_chain` then fails, which also stops the relay). Run the relay in the
   stack's process, or while the MCP server is stopped.
-- **On main, the govern() row records the CGE decision**, not the stack's
-  final decision (that is PR #36). A stack-level tightening after a CGE ALLOW
-  is visible to the relay only once #36 is merged; until then the relay
-  relies on the sealed adapter not spooling non-ALLOW drafts.
+- **Final decision:** the relay refuses a draft when any signed
+  `stack_tightened` row (PR #36) overrides its govern() entry. Before #36 is
+  on main the stack does not write that row, so the check has nothing to
+  find and the relay relies on the sealed adapter not spooling non-ALLOW
+  drafts.
 - `verify_chain()` runs over the full chain each run (one RSA verify per row).
 - Refusals are terminal per spool file: changing the allowlist does not
   re-try an earlier refusal until its entry is removed from the state file.
 - POSIX only (`fcntl.flock`); on other platforms `run()` returns
   `relay_error` and uploads nothing.
-- One audit row is written *after* each provider call. If that write fails
-  after a successful upload, the draft exists unaudited: the run stops, the
-  state records `uploaded` and the summary reports `audit_write_failed`.
+- If the completion row cannot be written after a successful upload, the
+  pre-row stays unmatched, so the checker flags it for a manual Drafts check;
+  the run stops and reports `audit_write_failed`.
+- If the pre-row write fails, nothing is uploaded and the draft stays
+  `in_flight` in the state file (not retried automatically).
 - Tested only against fakes. No live Gmail or Graph call has been made.

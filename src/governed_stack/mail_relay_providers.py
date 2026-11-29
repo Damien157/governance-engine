@@ -80,7 +80,15 @@ KIND_REFUSED_ENDPOINT = "refused_endpoint"  # programming error: nothing sent
 
 def error_digest(exc: BaseException, detail: Optional[str] = None) -> Dict[str, Any]:
     """``{error_class, error_sha256, error_len}`` for an exception (never raw text)."""
-    text = str(exc) if detail is None else detail
+    if detail is None:
+        try:
+            text = str(exc)
+        except Exception:  # crafted __str__ that raises: digest a fixed marker
+            text = "<unprintable>"
+    else:
+        text = detail
+    if not isinstance(text, str):
+        text = "<non-str>"
     raw = text.encode("utf-8", "surrogatepass")
     return {
         "error_class": type(exc).__name__,
@@ -279,8 +287,10 @@ def graph_token_scopes(token: str) -> Optional[FrozenSet[str]]:
 
 class GraphDraftsClient:
     """Microsoft Graph ``POST /me/messages`` (creates in Drafts). Permission:
-    ``Mail.ReadWrite``. Readable JWT tokens carrying any permission outside
-    ``GRAPH_ALLOWED_SCOPES`` are refused before any request."""
+    ``Mail.ReadWrite``. Strict by default: the token must be a readable JWT
+    whose ``scp`` is within ``GRAPH_ALLOWED_SCOPES`` and includes
+    ``Mail.ReadWrite``; otherwise it is refused before any request. Opaque
+    tokens are accepted only with explicit ``allow_opaque_token=True``."""
 
     name = "outlook"
     scope = GRAPH_MAIL_PERMISSION
@@ -291,19 +301,19 @@ class GraphDraftsClient:
         *,
         transport: Transport = urllib_transport,
         timeout: float = DEFAULT_TIMEOUT_S,
-        require_readable_scopes: bool = False,
+        allow_opaque_token: bool = False,
     ) -> None:
         self._token_provider = token_provider
         self._transport = transport
         self._timeout = timeout
-        self._require_readable_scopes = require_readable_scopes
+        self._allow_opaque_token = allow_opaque_token
 
     def _check_scopes(self, token: str) -> None:
         scopes = graph_token_scopes(token)
         if scopes is None:
-            if self._require_readable_scopes:
+            if not self._allow_opaque_token:
                 raise ProviderError(KIND_CREDENTIAL_SCOPE, detail="opaque")
-            return
+            return  # explicit opt-in only: scopes cannot be checked
         extra = sorted(scopes - GRAPH_ALLOWED_SCOPES)
         if extra or GRAPH_MAIL_PERMISSION not in scopes:
             raise ProviderError(KIND_CREDENTIAL_SCOPE, detail=" ".join(extra))

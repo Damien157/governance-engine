@@ -27,10 +27,16 @@ Per relay run (``MailRelay.run``), under an exclusive ``flock`` on the spool:
      run; the run stops at the first provider error (circuit breaker).
      Ambiguous outcomes (timeout, 5xx, bad 2xx) are terminal
      ``outcome_unknown``: never retried automatically, so no duplicate.
-  6. One signed audit row per attempt (``storage.log_decision``,
-     ``enqueue_review=False``): SHA-256 of subject and body only, recipient
-     count, status, reason codes, error digest. No recipient addresses or
-     recipient hashes, no body, no token, no raw error text.
+  6. Two signed audit rows per upload attempt (``storage.log_decision``,
+     ``enqueue_review=False``): an ``upload_started`` row written BEFORE the
+     provider call (no row, no call) and a completion row AFTER it, linked
+     by ``attempt_id`` and the pre-row's id and entry hash inside the signed
+     intent. A pre-row with no completion is flagged by
+     ``find_unfinished_uploads`` as ``outcome_unknown`` (check Drafts by
+     hand); it is never read as "nothing happened". Rows hold SHA-256 of
+     subject and body only, recipient count, status, reason codes, error
+     digest. No addresses or recipient hashes, no body, no token, no raw
+     error text. Refusals (no provider call) write one row.
 
 ``run()`` never raises; every outcome is a status in its return value. The
 relay is not called from ``govern()`` and cannot loosen any decision.
@@ -52,6 +58,7 @@ import re
 import stat
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple, Union
@@ -98,6 +105,8 @@ REJECTED = "rejected"  # provider refused (4xx): terminal
 OUTCOME_UNKNOWN = "outcome_unknown"  # may exist in Drafts: terminal, operator checks
 FAILED_PERMANENT = "failed_permanent"  # retry budget used up
 AUDIT_FAILED = "audit_failed"
+UPLOAD_STARTED = "upload_started"  # pre-call row; must be followed by a completion row
+NEEDS_MANUAL_CHECK = "check_drafts_manually"
 
 TERMINAL_DRAFT_STATES = frozenset(
     {UPLOADED, REJECTED, OUTCOME_UNKNOWN, FAILED_PERMANENT, "in_flight"}
@@ -194,6 +203,38 @@ def _entry_denied(storage: Any, entry_id: str) -> bool:
     return False
 
 
+def _decoded_rows(storage: Any, where: str, params: Tuple[Any, ...] = ()) -> List[Dict[str, Any]]:
+    """Rows with their signed intent decoded (intent is inside the entry hash;
+    the metadata column is not, so checks read the intent)."""
+    rows = storage.conn.execute(
+        "SELECT id, decision, result, intent_envelope, entry_hash, timestamp FROM audit_log "
+        f"WHERE {where} ORDER BY timestamp ASC, rowid ASC",
+        params,
+    ).fetchall()
+    out = []
+    for r in rows:
+        d = {k: r[k] for k in r.keys()}
+        try:
+            d["intent"] = _row_intent(d)
+        except Exception:
+            d["intent"] = None
+        out.append(d)
+    return out
+
+
+def _entry_tightened(storage: Any, entry_id: str) -> bool:
+    """True if the stack appended a final-decision row overriding this entry
+    (PR #36 ``stack_tightened``: final decision is stricter than the ops row).
+    Read from the signed intent. Unreadable row -> True (fail closed)."""
+    for r in _decoded_rows(storage, "result = 'stack_tightened'"):
+        intent = r["intent"]
+        if not isinstance(intent, dict):
+            return True
+        if entry_id in (intent.get("overrides_entry_id"), intent.get("stack_final_for")):
+            return True
+    return False
+
+
 def verify_spool_record(record: Any, storage: Any) -> Tuple[Optional[RelayDraft], List[str]]:
     """Re-verify one spooled draft against its seal and the signed audit chain.
 
@@ -256,6 +297,8 @@ def verify_spool_record(record: Any, storage: Any) -> Tuple[Optional[RelayDraft]
             return None, [R_PREFIX + "governed_content_mismatch"]
         if _entry_denied(storage, entry_id):
             return None, [R_PREFIX + "governed_entry_denied"]
+        if _entry_tightened(storage, entry_id):
+            return None, [R_PREFIX + "governed_final_not_allow"]
     except Exception:
         return None, [R_PREFIX + "governed_row_unreadable"]
 
@@ -281,6 +324,82 @@ def check_allowlist(draft: RelayDraft, allowlist: FrozenSet[str], bcc: Iterable[
     if any(c in draft.subject for c in "\r\n"):
         return [R_PREFIX + "subject_header_unsafe"]
     return []
+
+
+# --------------------------------------------------------------------------
+# Pending-row checker
+# --------------------------------------------------------------------------
+
+
+def find_unfinished_uploads(storage: Any, partner_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Every relay upload that may have reached the provider without a known
+    result. Two kinds, both ``outcome_unknown`` / ``check_drafts_manually``:
+
+    * ``no_completion_row``: an ``upload_started`` row with no completion row
+      for its ``attempt_id`` (crash before the call, during it, or after it
+      but before the post-row). Never treated as "nothing happened".
+    * ``provider_outcome_unknown``: a completion row with status
+      ``outcome_unknown`` (timeout, 5xx, bad 2xx).
+
+    Linking is read from the signed intents only. Run it while no relay is
+    mid-upload (the relay holds the spool lock); an in-progress upload is
+    also reported, which errs on the safe side.
+    """
+    rows = _decoded_rows(storage, "result LIKE 'mail_relay:%'")
+    started: Dict[str, Dict[str, Any]] = {}
+    completed: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        intent = r["intent"]
+        if not isinstance(intent, dict) or intent.get("action") != RELAY_AUDIT_ACTION:
+            continue
+        if partner_id is not None and intent.get("partner_id") != partner_id:
+            continue
+        aid = intent.get("attempt_id")
+        if not isinstance(aid, str):
+            continue
+        if intent.get("phase") == "pre":
+            started[aid] = r
+        elif intent.get("phase") == "post":
+            pre = started.get(aid)
+            if (
+                pre is not None
+                and pre["id"] == intent.get("pending_entry_id")
+                and pre["entry_hash"] == intent.get("pending_entry_hash")
+            ):
+                completed[aid] = r
+    out: List[Dict[str, Any]] = []
+    for aid, pre in started.items():
+        intent = pre["intent"]
+        post = completed.get(aid)
+        if post is not None and post["intent"].get("status") != OUTCOME_UNKNOWN:
+            continue
+        out.append(
+            {
+                "status": OUTCOME_UNKNOWN,
+                "action": NEEDS_MANUAL_CHECK,
+                "why": "no_completion_row" if post is None else "provider_outcome_unknown",
+                "attempt_id": aid,
+                "pending_entry_id": pre["id"],
+                "completion_entry_id": None if post is None else post["id"],
+                "partner_id": intent.get("partner_id"),
+                "provider": intent.get("provider"),
+                "governed_entry_id": intent.get("governed_entry_id"),
+                "subject_sha256": intent.get("subject_sha256"),
+                "body_sha256": intent.get("body_sha256"),
+                "started_at": pre["timestamp"],
+            }
+        )
+    return out
+
+
+def relay_status(storage: Any, partner_id: Optional[str] = None) -> Dict[str, Any]:
+    """Status report for operators / ``scripts/audit_verify.py``."""
+    unfinished = find_unfinished_uploads(storage, partner_id)
+    return {
+        "ok": not unfinished,
+        "unfinished_uploads": unfinished,
+        "needs_manual_check": len(unfinished),
+    }
 
 
 # --------------------------------------------------------------------------
@@ -402,6 +521,8 @@ class MailRelay:
         self.provider = provider
         self.storage = storage
         self._thread_lock = threading.Lock()
+        self._unknown_keys: set = set()
+        self._uploaded_keys: set = set()
 
     # ---- audit ----
     def _audit(
@@ -416,43 +537,59 @@ class MailRelay:
         attempt: Optional[int] = None,
         error: Optional[Dict[str, Any]] = None,
         provider_ref: Optional[str] = None,
+        phase: str = "single",
+        attempt_id: Optional[str] = None,
+        pending: Optional[Tuple[str, str]] = None,
     ) -> str:
-        decision = "ALLOW" if status == UPLOADED else "BLOCK"
-        digests = {
-            "subject_sha256": None if subject is None else _sha256(subject),
-            "body_sha256": None if body is None else _sha256(body),
-        }
-        metadata = {
+        """One signed relay row. Everything that matters is in the *intent*
+        (inside the entry hash); ``metadata`` only mirrors it. ``phase`` is
+        ``pre`` (before the provider call), ``post`` (after it, linked to the
+        pre-row by ``attempt_id`` + its id and entry hash) or ``single``
+        (refusal: no provider call)."""
+        if status == UPLOADED:
+            decision = "ALLOW"
+        elif status == UPLOAD_STARTED:
+            decision = "REVIEW"  # not final; enqueue_review=False keeps it out of the queue
+        else:
+            decision = "BLOCK"
+        signed: Dict[str, Any] = {
+            "action": RELAY_AUDIT_ACTION,
             "channel": "mail",
-            "stage": "mail_relay",
+            "phase": phase,
             "status": status,
             "partner_id": self.config.partner_id,
             "provider": getattr(self.provider, "name", "unknown"),
             "governed_entry_id": entry_id,
-            "recipient_count": recipient_count,
+            "attempt_id": attempt_id,
             "attempt": attempt,
+            "pending_entry_id": None if pending is None else pending[0],
+            "pending_entry_hash": None if pending is None else pending[1],
+            "recipient_count": recipient_count,
             "error": error,
             "provider_ref_sha256": None if provider_ref is None else _sha256(provider_ref),
-            **digests,
+            "subject_sha256": None if subject is None else _sha256(subject),
+            "body_sha256": None if body is None else _sha256(body),
         }
         new_id = self.storage.log_decision(
-            intent={
-                "action": RELAY_AUDIT_ACTION,
-                "channel": "mail",
-                "partner_id": self.config.partner_id,
-                "provider": metadata["provider"],
-                **digests,
-            },
+            intent=signed,
             decision=decision,
             result=f"mail_relay:{status}",
             verification_score=1.0,
             risk_signal=0.0 if decision == "ALLOW" else 1.0,
             anomaly_signal=0.0,
             policy_reasons=[RELAY_STAGE_MARKER] + list(reasons),
-            metadata=metadata,
+            metadata=dict(signed, stage="mail_relay"),
             enqueue_review=False,
         )
         return str(new_id)
+
+    def _entry_hash(self, entry_id: str) -> str:
+        r = self.storage.conn.execute(
+            "SELECT entry_hash FROM audit_log WHERE id = ?", (entry_id,)
+        ).fetchone()
+        if r is None or not r["entry_hash"]:
+            raise LookupError("pending row not found")
+        return str(r["entry_hash"])
 
     def _audit_or_stop(self, out: Dict[str, Any], **kw: Any) -> None:
         try:
@@ -516,6 +653,10 @@ class MailRelay:
             if not chain_ok:
                 summary["status"] = "audit_chain_invalid"
                 return
+            # Audit-side guard (survives a lost or reset state file): any draft
+            # with an unfinished or already-completed upload in the signed
+            # chain is never uploaded again.
+            self._unknown_keys, self._uploaded_keys = self._audit_keys()
             files = sorted(p for p in spool.iterdir() if SPOOL_NAME_RE.match(p.name))
             stopped: Optional[str] = None
             for path in files:
@@ -534,8 +675,27 @@ class MailRelay:
             if stopped is not None:
                 summary["status"] = "stopped"
                 summary["stopped_on"] = stopped
+            try:
+                unfinished = find_unfinished_uploads(self.storage, self.config.partner_id)
+                summary["unfinished_uploads"] = unfinished
+                summary["needs_manual_check"] = len(unfinished)
+            except Exception as exc:
+                summary["needs_manual_check"] = None  # unknown: treat as needing a check
+                summary["checker_error"] = error_digest(exc)
         finally:
             lock.release()
+
+    def _audit_keys(self) -> Tuple[set, set]:
+        unknown = {
+            (u["governed_entry_id"], u["subject_sha256"], u["body_sha256"])
+            for u in find_unfinished_uploads(self.storage, self.config.partner_id)
+        }
+        uploaded = set()
+        for r in _decoded_rows(self.storage, "result = ?", (f"mail_relay:{UPLOADED}",)):
+            i = r["intent"]
+            if isinstance(i, dict) and i.get("partner_id") == self.config.partner_id:
+                uploaded.add((i.get("governed_entry_id"), i.get("subject_sha256"), i.get("body_sha256")))
+        return unknown, uploaded
 
     def _one(self, path: Path, state: _State, out: Dict[str, Any]) -> Optional[str]:
         """Handle one spool file. Returns a stop reason to halt the run, else None."""
@@ -597,6 +757,17 @@ class MailRelay:
             # in_flight left by a crash is treated as outcome unknown: never re-sent.
             out.update(status=SKIPPED, prior=pstatus if pstatus != "in_flight" else OUTCOME_UNKNOWN)
             return None
+        key = (entry_id, _sha256(draft.subject), _sha256(draft.body))
+        if key in self._uploaded_keys:
+            state.set_draft(ch, status=UPLOADED, attempts=int(prior.get("attempts") or 0))
+            out.update(status=ALREADY_UPLOADED, reasons=[R_PREFIX + "uploaded_per_audit"])
+            return None
+        if key in self._unknown_keys:
+            state.set_draft(ch, status=OUTCOME_UNKNOWN, attempts=int(prior.get("attempts") or 0))
+            out.update(
+                status=SKIPPED, prior=OUTCOME_UNKNOWN, reasons=[R_PREFIX + "unfinished_upload_in_audit"]
+            )
+            return None
         attempts = int(prior.get("attempts") or 0)
         if attempts >= self.config.max_attempts:
             state.set_draft(ch, status=FAILED_PERMANENT, attempts=attempts)
@@ -604,14 +775,33 @@ class MailRelay:
             return None
 
         attempt = attempts + 1
-        state.set_draft(ch, status="in_flight", attempts=attempt, file=path.name)
-        common = dict(
+        attempt_id = str(uuid.uuid4())
+        common: Dict[str, Any] = dict(
             subject=draft.subject,
             body=draft.body,
             entry_id=entry_id,
             recipient_count=len(draft.to) + len(draft.cc),
             attempt=attempt,
+            attempt_id=attempt_id,
         )
+        # Pre-call: state in_flight (fsynced), then the signed upload_started
+        # row. No pre-row -> no provider call.
+        state.set_draft(ch, status="in_flight", attempts=attempt, file=path.name, attempt_id=attempt_id)
+        try:
+            pre_id = self._audit(status=UPLOAD_STARTED, reasons=[], phase="pre", **common)
+            pending = (pre_id, self._entry_hash(pre_id))
+        except Exception as exc:
+            # Nothing reached the provider; a pre-row may or may not exist, so
+            # the checker (not this branch) decides. Draft stays in_flight.
+            out.update(
+                status=AUDIT_FAILED,
+                reasons=[R_PREFIX + "audit_write_failed"],
+                audit_error=error_digest(exc),
+                audit_entry_id=None,
+            )
+            raise _StopRun(AUDIT_FAILED) from None
+        out["pending_entry_id"] = pre_id
+
         try:
             ref = self.provider.upload_draft(draft)
             if not isinstance(ref, str) or not ref:
@@ -627,7 +817,9 @@ class MailRelay:
             reasons = [f"{R_PREFIX}provider_{kind}"]
             state.set_draft(ch, status=new_status, attempts=attempt, error=err)
             out.update(status=new_status, reasons=reasons, error=err)
-            self._audit_or_stop(out, status=new_status, reasons=reasons, error=err, **common)
+            self._audit_or_stop(
+                out, status=new_status, reasons=reasons, error=err, phase="post", pending=pending, **common
+            )
             log.warning("mail_relay provider failure content=%s kind=%s", ch[:12], kind)
             return f"provider_{kind}"  # circuit breaker: stop this run
 
@@ -635,7 +827,9 @@ class MailRelay:
             ch, status=UPLOADED, attempts=attempt, provider_ref_sha256=_sha256(ref)
         )
         out.update(status=UPLOADED, provider_ref=ref)
-        self._audit_or_stop(out, status=UPLOADED, reasons=[], provider_ref=ref, **common)
+        self._audit_or_stop(
+            out, status=UPLOADED, reasons=[], provider_ref=ref, phase="post", pending=pending, **common
+        )
         log.info("mail_relay uploaded content=%s", ch[:12])
         return None
 
@@ -660,10 +854,15 @@ def main(argv: Optional[List[str]] = None) -> int:  # pragma: no cover - entrypo
     p.add_argument("--partner", required=True)
     p.add_argument("--provider", choices=("gmail", "outlook"), required=True)
     p.add_argument("--allowlist", default=os.environ.get("HAVEN_RELAY_ALLOWLIST", ""))
+    p.add_argument("--status", action="store_true", help="Only report unfinished uploads")
     args = p.parse_args(argv)
     from .mail import GovernedMail
 
     stack = GovernedMail._build_default_stack()  # same audit DB as sealed_mail_mcp
+    if args.status:
+        rep = relay_status(stack.engine.storage, args.partner)
+        print(json.dumps(rep, indent=2, sort_keys=True))
+        return 0 if rep["ok"] else 3
     cfg = PartnerConfig.build(
         partner_id=args.partner,
         spool_dir=args.spool,
@@ -674,6 +873,8 @@ def main(argv: Optional[List[str]] = None) -> int:  # pragma: no cover - entrypo
     for r in out["results"]:
         r.pop("provider_ref", None)
     print(json.dumps(out, indent=2, sort_keys=True))
+    if out.get("needs_manual_check") != 0:
+        return 3
     return 0 if out["status"] == "ok" else 1
 
 
@@ -687,6 +888,8 @@ __all__ = [
     "RELAY_AUDIT_ACTION",
     "RETRY_POLICY",
     "check_allowlist",
+    "find_unfinished_uploads",
+    "relay_status",
     "provider_from_env",
     "verify_spool_record",
 ]

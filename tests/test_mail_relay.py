@@ -61,6 +61,7 @@ ME = "me@example.com"
 YOU = "you@example.com"
 TOKEN = "ya29.SECRET-TOKEN-MARKER-7f3a"
 ERR_MARKER = "SECRET-ERROR-TEXT-MARKER-91bd"
+GRAPH_TOKEN = None  # set below (needs _jwt)
 BODY = "Are you free for lunch on Thursday? BODY-MARKER-55e1"
 SUBJECT = "Lunch"
 
@@ -89,6 +90,9 @@ class FakeTransport:
 def _jwt(claims):
     seg = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()  # noqa: E731
     return f"{seg({'alg': 'none'})}.{seg(claims)}.sig"
+
+
+GRAPH_TOKEN = _jwt({"scp": "Mail.ReadWrite User.Read", "marker": "SECRET-TOKEN-MARKER-7f3a"})
 
 
 class RelayCase(unittest.TestCase):
@@ -124,8 +128,12 @@ class RelayCase(unittest.TestCase):
     def gmail(self, transport, token=TOKEN):
         return GmailDraftsClient(lambda: token, transport=transport)
 
-    def graph(self, transport, token=TOKEN):
-        return GraphDraftsClient(lambda: token, transport=transport)
+    def graph(self, transport, token=None, **kw):
+        tok = token if token is not None else GRAPH_TOKEN
+        return GraphDraftsClient(lambda: tok, transport=transport, **kw)
+
+    def completion_rows(self):
+        return [r for r in self.relay_rows() if r["intent"].get("phase") != "pre"]
 
     def relay_rows(self):
         rows = self.storage.conn.execute(
@@ -169,11 +177,15 @@ class TestHappyPaths(RelayCase):
         self.assertEqual(msg["Subject"], SUBJECT)
         self.assertEqual(msg.get_content().strip(), BODY)
         rows = self.relay_rows()
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["decision"], "ALLOW")
-        self.assertEqual(rows[0]["meta"]["status"], UPLOADED)
-        self.assertEqual(rows[0]["meta"]["provider"], "gmail")
-        self.assertEqual(rows[0]["meta"]["recipient_count"], 2)
+        self.assertEqual([(r["intent"]["phase"], r["intent"]["status"], r["decision"]) for r in rows],
+                         [("pre", "upload_started", "REVIEW"), ("post", UPLOADED, "ALLOW")])
+        pre, post = rows
+        self.assertEqual(post["intent"]["attempt_id"], pre["intent"]["attempt_id"])
+        self.assertEqual(post["intent"]["pending_entry_id"], pre["id"])
+        self.assertEqual(post["intent"]["pending_entry_hash"], pre["entry_hash"])
+        self.assertEqual(post["intent"]["provider"], "gmail")
+        self.assertEqual(pre["intent"]["recipient_count"], 2)
+        self.assertEqual(relay_mod.find_unfinished_uploads(self.storage), [])
         self.assertTrue(self.storage.verify_chain()["valid"])
 
     def test_outlook_happy_path_posts_me_messages(self):
@@ -190,7 +202,7 @@ class TestHappyPaths(RelayCase):
         self.assertEqual(payload["body"], {"contentType": "Text", "content": BODY})
         self.assertEqual(payload["toRecipients"], [{"emailAddress": {"address": ME}}])
         self.assertEqual(payload["ccRecipients"], [{"emailAddress": {"address": YOU}}])
-        self.assertEqual(self.relay_rows()[0]["meta"]["provider"], "outlook")
+        self.assertEqual(self.completion_rows()[0]["intent"]["provider"], "outlook")
 
     def test_graph_token_with_transmit_permission_refused_before_request(self):
         self.spool_draft()
@@ -338,7 +350,7 @@ class TestIdempotency(RelayCase):
         out3 = self.relay(self.gmail(t)).run()
         self.assertEqual(out3["results"][0]["status"], ALREADY_UPLOADED)
         self.assertEqual(len(t.calls), 1)
-        self.assertEqual(len(self.relay_rows()), 1)
+        self.assertEqual(len(self.relay_rows()), 2)  # one pre + one post
         st = self.state()
         self.assertEqual(len(st["drafts"]), 1)
         self.assertEqual(next(iter(st["drafts"].values()))["status"], UPLOADED)
@@ -476,9 +488,30 @@ class TestProviderFailures(RelayCase):
             del self.storage.log_decision
         self.assertEqual(out["status"], "stopped")
         self.assertEqual(out["stopped_on"], "audit_failed")
-        self.assertEqual(len(t.calls), 1)
+        self.assertEqual(len(t.calls), 0)  # no pre-row -> no provider call
         self.assertIn("mail_relay:audit_write_failed", out["results"][0]["reasons"])
         self.assertNotIn(ERR_MARKER, json.dumps(out))
+
+    def test_post_row_failure_stops_run_and_is_flagged(self):
+        self._two_drafts()
+        t = FakeTransport()
+        r = self.relay(self.gmail(t))
+        real = self.storage.log_decision
+
+        def failing(**kw):
+            if str(kw.get("result", "")) == "mail_relay:uploaded":
+                raise RuntimeError("disk full " + ERR_MARKER)
+            return real(**kw)
+
+        self.storage.log_decision = failing
+        try:
+            out = r.run()
+        finally:
+            del self.storage.log_decision
+        self.assertEqual(out["stopped_on"], "audit_failed")
+        self.assertEqual(len(t.calls), 1)
+        self.assertEqual(out["needs_manual_check"], 1)
+        self.assertEqual(out["unfinished_uploads"][0]["why"], "no_completion_row")
 
     def test_run_never_raises(self):
         r = self.relay(self.gmail(FakeTransport()))
@@ -509,8 +542,8 @@ class TestSecrets(RelayCase):
         # Only subject/body hashes; no recipient hash in relay rows.
         for row in self.relay_rows():
             self.assertNotIn("recipients_sha256", row["meta"])
-            self.assertEqual(set(row["intent"]) - {"action", "channel", "partner_id", "provider"},
-                             {"subject_sha256", "body_sha256"})
+            for k in row["intent"]:
+                self.assertNotIn(k, ("to", "cc", "bcc", "recipients", "subject", "body", "token"))
 
     def test_provider_error_str_has_no_detail(self):
         e = ProviderError("rejected", status=400, detail=ERR_MARKER)
@@ -565,6 +598,214 @@ class TestConcurrency(RelayCase):
         finally:
             proc.kill()
             proc.wait()
+
+
+class _Crash(BaseException):
+    """Simulated process death: not an Exception, so run() does not contain it."""
+
+
+class TestPrePostRows(RelayCase):
+    def test_crash_between_pre_row_and_call_is_flagged(self):
+        self.spool_draft()
+        t = FakeTransport()
+
+        class DiesBeforeCall:
+            name = "gmail"
+
+            def upload_draft(self, draft):
+                raise _Crash()
+
+        with self.assertRaises(_Crash):
+            self.relay(DiesBeforeCall()).run()
+        self.assertEqual(t.calls, [])
+        rows = self.relay_rows()
+        self.assertEqual([r["intent"]["phase"] for r in rows], ["pre"])
+        flagged = relay_mod.find_unfinished_uploads(self.storage)
+        self.assertEqual(len(flagged), 1)
+        f = flagged[0]
+        self.assertEqual((f["status"], f["action"], f["why"]),
+                         ("outcome_unknown", "check_drafts_manually", "no_completion_row"))
+        self.assertEqual(f["pending_entry_id"], rows[0]["id"])
+        self.assertFalse(relay_mod.relay_status(self.storage)["ok"])
+        # Re-run (even with the state file gone) never uploads it.
+        (self.spool / STATE_FILE).unlink()
+        out = self.relay(self.gmail(t)).run()
+        self.assertEqual(out["results"][0]["status"], SKIPPED)
+        self.assertEqual(out["results"][0]["prior"], OUTCOME_UNKNOWN)
+        self.assertEqual(t.calls, [])
+        self.assertEqual(out["needs_manual_check"], 1)
+
+    def test_crash_after_call_before_post_row_is_flagged(self):
+        self.spool_draft()
+        t = FakeTransport()
+        real = self.storage.log_decision
+
+        def die_on_post(**kw):
+            if kw["intent"].get("phase") == "post":
+                raise _Crash()
+            return real(**kw)
+
+        self.storage.log_decision = die_on_post
+        try:
+            with self.assertRaises(_Crash):
+                self.relay(self.gmail(t)).run()
+        finally:
+            del self.storage.log_decision
+        self.assertEqual(len(t.calls), 1)  # the draft was created
+        flagged = relay_mod.find_unfinished_uploads(self.storage)
+        self.assertEqual([f["why"] for f in flagged], ["no_completion_row"])
+        (self.spool / STATE_FILE).unlink()
+        out = self.relay(self.gmail(t)).run()
+        self.assertEqual(out["results"][0]["status"], SKIPPED)
+        self.assertEqual(len(t.calls), 1)  # never a duplicate
+
+    def test_provider_outcome_unknown_completion_is_flagged(self):
+        self.spool_draft()
+        self.relay(self.gmail(FakeTransport([(502, b"bad gateway")]))).run()
+        flagged = relay_mod.find_unfinished_uploads(self.storage)
+        self.assertEqual([f["why"] for f in flagged], ["provider_outcome_unknown"])
+
+    def test_completed_upload_not_flagged_and_audit_guards_lost_state(self):
+        self.spool_draft()
+        t = FakeTransport()
+        self.relay(self.gmail(t)).run()
+        self.assertEqual(relay_mod.relay_status(self.storage)["ok"], True)
+        (self.spool / STATE_FILE).unlink()
+        out = self.relay(self.gmail(t)).run()
+        self.assertEqual(out["results"][0]["status"], ALREADY_UPLOADED)
+        self.assertEqual(len(t.calls), 1)
+
+    def test_forged_completion_without_matching_pre_hash_does_not_clear_flag(self):
+        self.spool_draft()
+
+        class DiesBeforeCall:
+            name = "gmail"
+
+            def upload_draft(self, draft):
+                raise _Crash()
+
+        with self.assertRaises(_Crash):
+            self.relay(DiesBeforeCall()).run()
+        pre = self.relay_rows()[0]
+        forged = dict(pre["intent"], phase="post", status=UPLOADED,
+                      pending_entry_id=pre["id"], pending_entry_hash="0" * 64)
+        self.storage.log_decision(intent=forged, decision="ALLOW", result="mail_relay:uploaded",
+                                  verification_score=1.0, risk_signal=0.0, anomaly_signal=0.0,
+                                  policy_reasons=[], metadata={}, enqueue_review=False)
+        self.assertEqual(len(relay_mod.find_unfinished_uploads(self.storage)), 1)
+
+    def test_audit_verify_script_reports_unfinished(self):
+        import subprocess
+
+        db_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(db_dir, ignore_errors=True))
+        key = db_dir / "signing_key.pem"
+        crypto = CryptoEngine(private_key_path=str(key))
+        from certified_governance_unified import AuditStorage
+
+        st = AuditStorage(str(db_dir / "audit.db"), crypto)
+        st.log_decision(intent={"action": "mail_relay_upload", "phase": "pre", "attempt_id": "a1",
+                                "partner_id": "pilot-1", "status": "upload_started"},
+                        decision="REVIEW", result="mail_relay:upload_started", verification_score=1.0,
+                        risk_signal=1.0, anomaly_signal=0.0, policy_reasons=[], metadata={},
+                        enqueue_review=False)
+        proc = subprocess.run([sys.executable, str(ROOT / "scripts" / "audit_verify.py"),
+                               "--db", str(db_dir / "audit.db"), "--json"],
+                              capture_output=True, text=True, cwd=str(ROOT))
+        self.assertEqual(proc.returncode, 3, proc.stderr)
+        rep = json.loads(proc.stdout)
+        self.assertTrue(rep["valid"])
+        self.assertEqual(rep["mail_relay"]["needs_manual_check"], 1)
+
+
+class TestStrictGraphScopes(RelayCase):
+    def test_opaque_graph_token_refused_by_default(self):
+        self.spool_draft()
+        t = FakeTransport()
+        out = self.relay(self.graph(t, token="EwB4A8l6BAAU-opaque-token")).run()
+        self.assertEqual(t.calls, [])
+        self.assertIn("mail_relay:provider_credential_scope_refused", out["results"][0]["reasons"])
+
+    def test_opaque_graph_token_only_with_explicit_opt_in(self):
+        self.spool_draft()
+        t = FakeTransport([(201, b'{"id": "m1"}')])
+        out = self.relay(self.graph(t, token="EwB4A8l6BAAU-opaque-token", allow_opaque_token=True)).run()
+        self.assertEqual(out["results"][0]["status"], UPLOADED)
+
+    def test_jwt_without_mail_readwrite_refused(self):
+        self.spool_draft()
+        t = FakeTransport()
+        self.relay(self.graph(t, token=_jwt({"scp": "User.Read"}))).run()
+        self.assertEqual(t.calls, [])
+
+    def test_default_is_strict(self):
+        self.assertFalse(GraphDraftsClient(lambda: "x")._allow_opaque_token)
+
+
+class TestCraftedErrorText(RelayCase):
+    CRAFTED = "Bearer ya29.LEAK me@example.com BODY-MARKER-55e1 \r\n{\"x\": NaN} \u202e"
+
+    def test_crafted_exception_message_never_stored(self):
+        self.spool_draft()
+        crafted = self.CRAFTED
+
+        class Evil:
+            name = "gmail"
+
+            def upload_draft(self, draft):
+                raise ValueError(crafted)
+
+        out = self.relay(Evil()).run()
+        err = out["results"][0]["error"]
+        self.assertEqual(set(err), {"error_class", "error_sha256", "error_len"})
+        self.assertEqual(err["error_class"], "ValueError")
+        self.assertEqual(err["error_len"], len(crafted))
+        stored = self.all_audit_text() + json.dumps(self.state()) + json.dumps(out)
+        for frag in ("ya29.LEAK", "LEAK", "BODY-MARKER-55e1", "\u202e"):
+            self.assertNotIn(frag, stored)
+        self.assertNotIn("\u202e", stored)
+
+    def test_crafted_provider_response_never_stored(self):
+        self.spool_draft()
+        out = self.relay(self.gmail(FakeTransport([(400, self.CRAFTED.encode())]))).run()
+        self.assertEqual(out["results"][0]["error"]["error_class"], "ProviderError:rejected")
+        self.assertNotIn("LEAK", self.all_audit_text() + json.dumps(out) + json.dumps(self.state()))
+
+    def test_unprintable_exception_is_contained(self):
+        self.spool_draft()
+
+        class Nasty(Exception):
+            def __str__(self):
+                raise RuntimeError("LEAK from __str__")
+
+        class Evil:
+            name = "gmail"
+
+            def upload_draft(self, draft):
+                raise Nasty()
+
+        out = self.relay(Evil()).run()
+        self.assertEqual(out["results"][0]["status"], OUTCOME_UNKNOWN)
+        self.assertEqual(out["results"][0]["error"]["error_class"], "Nasty")
+        self.assertNotIn("LEAK", self.all_audit_text() + json.dumps(out))
+
+
+class TestFinalDecisionBinding(RelayCase):
+    def test_stack_tightened_row_refuses_draft(self):
+        """#36 appends a signed ``stack_tightened`` row when the stack's final
+        decision is stricter than the ops row; the relay must honour it."""
+        p = self.spool_draft()
+        eid = json.loads(p.read_text())["entry_id"]
+        self.storage.log_decision(
+            intent={"stack_final_for": eid, "overrides_entry_id": eid, "from": "ALLOW", "to": "BLOCK"},
+            decision="BLOCK", result="stack_tightened", verification_score=0.3, risk_signal=1.0,
+            anomaly_signal=0.0, policy_reasons=["hais_capability_cap"], metadata={}, enqueue_review=False,
+        )
+        t = FakeTransport()
+        out = self.relay(self.gmail(t)).run()
+        self.assertEqual(out["results"][0]["status"], REFUSED)
+        self.assertIn("mail_relay:governed_final_not_allow", out["results"][0]["reasons"])
+        self.assertEqual(t.calls, [])
 
 
 class TestSendBanLint(unittest.TestCase):
