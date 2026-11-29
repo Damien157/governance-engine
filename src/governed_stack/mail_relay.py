@@ -340,14 +340,21 @@ def find_unfinished_uploads(storage: Any, partner_id: Optional[str] = None) -> L
       but before the post-row). Never treated as "nothing happened".
     * ``provider_outcome_unknown``: a completion row with status
       ``outcome_unknown`` (timeout, 5xx, bad 2xx).
+    * ``duplicate_start_row``: more than one ``pre`` row for an
+      ``attempt_id``. The earliest is kept; a later one can never replace it.
+    * ``duplicate_completion_row``: more than one valid completion for an
+      ``attempt_id``.
+
+    A completion is valid only if it links (id + entry hash) to the earliest
+    ``pre`` row of its attempt. ``why`` is the first reason, ``whys`` all.
 
     Linking is read from the signed intents only. Run it while no relay is
     mid-upload (the relay holds the spool lock); an in-progress upload is
     also reported, which errs on the safe side.
     """
     rows = _decoded_rows(storage, "result LIKE 'mail_relay:%'")
-    started: Dict[str, Dict[str, Any]] = {}
-    completed: Dict[str, Dict[str, Any]] = {}
+    pres: Dict[str, List[Dict[str, Any]]] = {}  # attempt_id -> pre rows, chain order
+    posts: Dict[str, List[Dict[str, Any]]] = {}  # attempt_id -> valid completions
     for r in rows:
         intent = r["intent"]
         if not isinstance(intent, dict) or intent.get("action") != RELAY_AUDIT_ACTION:
@@ -358,29 +365,44 @@ def find_unfinished_uploads(storage: Any, partner_id: Optional[str] = None) -> L
         if not isinstance(aid, str):
             continue
         if intent.get("phase") == "pre":
-            started[aid] = r
+            pres.setdefault(aid, []).append(r)  # never overwrite: earliest is pres[aid][0]
         elif intent.get("phase") == "post":
-            pre = started.get(aid)
+            first = pres.get(aid, [None])[0]
+            # A completion is valid only if it links to the EARLIEST pre row.
             if (
-                pre is not None
-                and pre["id"] == intent.get("pending_entry_id")
-                and pre["entry_hash"] == intent.get("pending_entry_hash")
+                first is not None
+                and first["id"] == intent.get("pending_entry_id")
+                and first["entry_hash"] == intent.get("pending_entry_hash")
             ):
-                completed[aid] = r
+                posts.setdefault(aid, []).append(r)
     out: List[Dict[str, Any]] = []
-    for aid, pre in started.items():
+    for aid, pre_rows in pres.items():
+        pre = pre_rows[0]
         intent = pre["intent"]
-        post = completed.get(aid)
-        if post is not None and post["intent"].get("status") != OUTCOME_UNKNOWN:
+        done = posts.get(aid, [])
+        whys: List[str] = []
+        if len(pre_rows) > 1:
+            whys.append("duplicate_start_row")
+        if len(done) > 1:
+            whys.append("duplicate_completion_row")
+        if not done:
+            whys.append("no_completion_row")
+        elif done[0]["intent"].get("status") == OUTCOME_UNKNOWN:
+            whys.append("provider_outcome_unknown")
+        if not whys:
             continue
+        post = done[0] if done else None
         out.append(
             {
                 "status": OUTCOME_UNKNOWN,
                 "action": NEEDS_MANUAL_CHECK,
-                "why": "no_completion_row" if post is None else "provider_outcome_unknown",
+                "why": whys[0],
+                "whys": whys,
                 "attempt_id": aid,
                 "pending_entry_id": pre["id"],
+                "duplicate_start_entry_ids": [r["id"] for r in pre_rows[1:]],
                 "completion_entry_id": None if post is None else post["id"],
+                "completion_entry_ids": [r["id"] for r in done],
                 "partner_id": intent.get("partner_id"),
                 "provider": intent.get("provider"),
                 "governed_entry_id": intent.get("governed_entry_id"),
@@ -758,15 +780,16 @@ class MailRelay:
             out.update(status=SKIPPED, prior=pstatus if pstatus != "in_flight" else OUTCOME_UNKNOWN)
             return None
         key = (entry_id, _sha256(draft.subject), _sha256(draft.body))
-        if key in self._uploaded_keys:
-            state.set_draft(ch, status=UPLOADED, attempts=int(prior.get("attempts") or 0))
-            out.update(status=ALREADY_UPLOADED, reasons=[R_PREFIX + "uploaded_per_audit"])
-            return None
         if key in self._unknown_keys:
             state.set_draft(ch, status=OUTCOME_UNKNOWN, attempts=int(prior.get("attempts") or 0))
             out.update(
                 status=SKIPPED, prior=OUTCOME_UNKNOWN, reasons=[R_PREFIX + "unfinished_upload_in_audit"]
             )
+            return None
+        # flagged attempts win over any completion row (checked first)
+        if key in self._uploaded_keys:
+            state.set_draft(ch, status=UPLOADED, attempts=int(prior.get("attempts") or 0))
+            out.update(status=ALREADY_UPLOADED, reasons=[R_PREFIX + "uploaded_per_audit"])
             return None
         attempts = int(prior.get("attempts") or 0)
         if attempts >= self.config.max_attempts:

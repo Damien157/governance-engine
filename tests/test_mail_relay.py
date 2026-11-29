@@ -694,6 +694,70 @@ class TestPrePostRows(RelayCase):
                                   policy_reasons=[], metadata={}, enqueue_review=False)
         self.assertEqual(len(relay_mod.find_unfinished_uploads(self.storage)), 1)
 
+    def _log_relay(self, **intent):
+        return self.storage.log_decision(
+            intent=dict({"action": "mail_relay_upload", "partner_id": "pilot-1"}, **intent),
+            decision="REVIEW", result="mail_relay:" + intent.get("status", "x"), verification_score=1.0,
+            risk_signal=1.0, anomaly_signal=0.0, policy_reasons=[], metadata={}, enqueue_review=False,
+        )
+
+    def test_duplicate_start_row_cannot_hide_original_pending(self):
+        self.spool_draft()
+
+        class DiesBeforeCall:
+            name = "gmail"
+
+            def upload_draft(self, draft):
+                raise _Crash()
+
+        with self.assertRaises(_Crash):
+            self.relay(DiesBeforeCall()).run()
+        orig = self.relay_rows()[0]
+        aid = orig["intent"]["attempt_id"]
+        # Forged second pre row for the same attempt, plus a completion that
+        # links to the forged row (the old code would have cleared the flag).
+        forged_id = self._log_relay(**dict(orig["intent"], subject_sha256="f" * 64))
+        forged_hash = self.storage.entry_hash_of(forged_id)
+        self._log_relay(**dict(orig["intent"], phase="post", status=UPLOADED,
+                               pending_entry_id=forged_id, pending_entry_hash=forged_hash))
+        flagged = relay_mod.find_unfinished_uploads(self.storage)
+        self.assertEqual(len(flagged), 1)
+        f = flagged[0]
+        self.assertEqual(f["attempt_id"], aid)
+        self.assertEqual(f["why"], "duplicate_start_row")
+        self.assertIn("no_completion_row", f["whys"])  # forged completion did not link
+        self.assertEqual(f["pending_entry_id"], orig["id"])  # earliest kept
+        self.assertEqual(f["subject_sha256"], orig["intent"]["subject_sha256"])
+        self.assertEqual(f["duplicate_start_entry_ids"], [forged_id])
+        self.assertEqual((f["status"], f["action"]), (OUTCOME_UNKNOWN, "check_drafts_manually"))
+        # The real draft is still never re-uploaded.
+        (self.spool / STATE_FILE).unlink()
+        t = FakeTransport()
+        out = self.relay(self.gmail(t)).run()
+        self.assertEqual(out["results"][0]["status"], SKIPPED)
+        self.assertEqual(t.calls, [])
+
+    def test_duplicate_start_row_flagged_even_when_completed(self):
+        self.spool_draft()
+        self.relay(self.gmail(FakeTransport())).run()
+        pre = [r for r in self.relay_rows() if r["intent"]["phase"] == "pre"][0]
+        self.assertEqual(relay_mod.find_unfinished_uploads(self.storage), [])
+        self._log_relay(**pre["intent"])
+        flagged = relay_mod.find_unfinished_uploads(self.storage)
+        self.assertEqual([f["whys"] for f in flagged], [["duplicate_start_row"]])
+        self.assertEqual(flagged[0]["pending_entry_id"], pre["id"])
+
+    def test_duplicate_completion_row_flagged(self):
+        self.spool_draft()
+        self.relay(self.gmail(FakeTransport())).run()
+        post = [r for r in self.relay_rows() if r["intent"]["phase"] == "post"][0]
+        self._log_relay(**post["intent"])  # second valid completion, same link
+        flagged = relay_mod.find_unfinished_uploads(self.storage)
+        self.assertEqual(len(flagged), 1)
+        self.assertEqual(flagged[0]["why"], "duplicate_completion_row")
+        self.assertEqual(len(flagged[0]["completion_entry_ids"]), 2)
+        self.assertFalse(relay_mod.relay_status(self.storage)["ok"])
+
     def test_audit_verify_script_reports_unfinished(self):
         import subprocess
 
