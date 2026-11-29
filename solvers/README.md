@@ -23,10 +23,20 @@ useful engineering in their own right.
   parser regression tests, including an ASan/UBSan pass when available) is
   listed under the `solvers` area in `scripts/run_all_works_tests.py`, so CI
   compiles `cdcl.c` with gcc and runs it.
-- `solvers/cdcl` is a **stale prebuilt binary** from the initial import
-  (`fe5a678`), built from the original, unhardened parser. Nothing in the repo
-  runs it; build from `cdcl.c` instead (`gcc -O2 -o cdcl cdcl.c`). Follow-up:
-  remove it or rebuild it.
+- **Second parser audit** (`chore/cdcl-binary-and-buffers`): the problem line
+  is parsed strictly (`p cnf <vars> <clauses>`, no overflow, no trailing junk,
+  at most once, before any clause); the declared clause count must match the
+  file (a file truncated at a clause boundary is an error); a `%` end marker
+  may only be followed by whitespace and lone `0`s; bare `\r` line endings end
+  a line; header lines are never parsed from a truncated copy; allocation
+  failure exits 1 instead of crashing. Each has a regression test in
+  `TestParserStrictness`.
+- There is **no prebuilt binary** in the repo. The stale `solvers/cdcl` from
+  the initial import (`fe5a678`, unhardened parser) was deleted and is
+  git-ignored, because a binary nothing builds can't be vouched for. Every
+  test compiles `cdcl.c` itself with gcc (`tests/test_math_cores.py::TestCDCL`
+  and `solvers/tests/`), or uses `CDCL_BIN` if you point it at a build.
+  To build by hand: `gcc -O2 -o cdcl cdcl.c`.
 - The smoke formulas (`cnf/smoke_sat.cnf` → SAT, `cnf/smoke_unsat.cnf` →
   UNSAT) and the C-vs-Python cross-check in `examples/unified_works.py` (check
   `[1b]`) also run against `cdcl.c`.
