@@ -17,6 +17,11 @@ RELAY = "src/governed_stack/mail_relay_providers.py"
 T = "tests/test_error_digest.py::"
 FINAL = "tests/test_audit_final_decision.py::TestAuditFinalDecision::"
 MAIL = "tests/test_mail_relay.py::TestCraftedErrorText::"
+JUDGE = "src/governed_stack/bio_semantic_judge.py"
+MAILBIO = "src/governed_stack/mail_bio.py"
+PLAINMAIL = "src/governed_stack/mail.py"
+BIOPOL = "src/governed_stack/bio_policy.py"
+CMB = "tests/test_mail_bio_combined.py::"
 
 CASES: List[Dict[str, Any]] = [
     # ---- #51: no raw exception text on any converted path ----------------
@@ -162,4 +167,37 @@ def error_digest"""),),
     dict(id="sqlite-safe-class", title="sqlite3 names dropped from safe_class", file=ED,
          patches=((" or name in STDLIB_EXCEPTION_NAMES:\n", ":  # MUTATION\n"),),
          tests=(T + "TestSqliteAllowlist::test_real_sqlite_classes_are_labelled",)),
+    # ---- bio pipeline (#55: combines #48 + #49) -----------------------------
+    dict(id="bio-strictest-wins", title="normalised stages skipped unless raw is ALLOW (#48 bug)",
+         file=JUDGE,
+         patches=(("    for stage, req in stages[1:]:\n",
+                   "    for stage, req in (stages[1:] if best.policy.decision == 'ALLOW_CANDIDATE' else []):  # MUTATION\n"),),
+         tests=(CMB + "TestStrictestStageWins::test_judge_raw_review_normalised_block_is_block",
+                CMB + "TestStrictestStageWins::test_every_stage_runs_even_when_raw_is_review")),
+    dict(id="bio-mail-shared-check", title="mail judges raw text with a private judge, not the pipeline",
+         file=MAILBIO,
+         patches=(("        judgement: BioJudgement = judge_bio_request(\n",
+                   "        from .bio_semantic_judge import _judge_one  # MUTATION\n"
+                   "        judgement: BioJudgement = (lambda r, j: _judge_one(r, j, 'raw'))(\n"),),
+         tests=(CMB + "TestOneSharedCheck::test_every_path_calls_judge_bio_request_once",)),
+    dict(id="bio-governedbio-shared-check", title="GovernedBio bypasses the stage pipeline",
+         file=JUDGE,
+         patches=(("    judgement = await asyncio.to_thread(judge_bio_request, request, judge)\n",
+                   "    judgement = await asyncio.to_thread(_judge_one, request, judge, 'raw')  # MUTATION\n"),),
+         tests=(CMB + "TestStrictestStageWins::test_mail_and_governed_bio_both_block_on_disagreement",)),
+    dict(id="bio-cc-not-scanned", title="recipient addresses passed to the bio scan",
+         file=PLAINMAIL,
+         patches=(("            display_names=recipient_display_names(recipients + cc_list),\n",
+                   "            display_names=recipients + cc_list,  # MUTATION\n"),),
+         tests=(CMB + "TestMailCriteria::test_cc_and_to_addresses_never_scanned",)),
+    dict(id="bio-govern-floor", title="bio REVIEW no longer floored by govern()",
+         file=PLAINMAIL,
+         patches=(('        if sealed is not None and sealed.get("decision") == "REVIEW":\n',
+                   '        if False:  # MUTATION\n'),),
+         tests=(CMB + "TestMailCriteria::test_clinical_review_never_softens_govern_block",)),
+    dict(id="bio-phrase-hit-canonical", title="phrase_hit raw-only (#49 matcher reverted)",
+         file=BIOPOL,
+         patches=(('    canon_blob = " " + canonical_text(blob) + " "\n',
+                   '    return None  # MUTATION\n    canon_blob = " " + canonical_text(blob) + " "\n'),),
+         tests=(CMB + "TestMatcherTightenOnly::test_phrase_hit_raw_and_canonical",)),
 ]
