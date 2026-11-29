@@ -9,3 +9,6 @@ PyYAML
 osqp
 scipy
 pydantic>=2
+# Test/CI: sealed_mail_mcp wrapper tests (pyproject extra 'mcp'). Installed in CI so
+# those tests run; with CI=true a missing mcp fails loudly (GE_REQUIRE_OPTIONAL_DEPS).
+mcp>=2
