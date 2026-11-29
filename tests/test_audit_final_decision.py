@@ -140,6 +140,80 @@ class TestAuditFinalDecision(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(env["decision"], "BLOCK")
         self.assertIn("audit_final_write_failed", env["reasons"])
         self.assertIn("final_write_error", env["audit"])
+        self.assertEqual(env["audit"]["final_write_error"]["error_class"], "RuntimeError")
+
+    async def test_crafted_exception_message_never_stored_or_returned(self):
+        # A storage exception whose message carries a secret, a newline and
+        # a JSON/log-injection attempt must never reach a stored row, notes,
+        # metadata, the returned envelope or the decisions log; only its
+        # type and a digest are kept.
+        import hashlib
+        import io
+        import logging
+        crafted = 'SECRET-MARKER-36\n{"decision": "ALLOW", "injected": true}\r\n"},{"x":"'
+        logger = logging.getLogger("governed_stack.decisions")
+        buf = io.StringIO()
+        handler = logging.StreamHandler(buf)
+        old_level, old_disabled = logger.level, logger.disabled
+        logger.addHandler(handler)
+        logger.setLevel(logging.DEBUG)
+        logger.disabled = False
+        self.addCleanup(logger.removeHandler, handler)
+        self.addCleanup(logger.setLevel, old_level)
+        self.addCleanup(setattr, logger, "disabled", old_disabled)
+
+        for mode in ("write_fails", "lookup_fails"):
+            with self.subTest(mode=mode):
+                s = self.make_stack()
+                self.degrade(s)
+                storage = s.engine.storage
+                if mode == "write_fails":
+                    real = storage.log_decision
+                    calls = {"n": 0}
+
+                    def flaky(*a, _real=real, _calls=calls, **kw):
+                        _calls["n"] += 1
+                        if _calls["n"] >= 2:
+                            raise RuntimeError(crafted)
+                        return _real(*a, **kw)
+
+                    storage.log_decision = flaky
+                else:
+                    def bad_lookup(_eid):
+                        raise ValueError(crafted)
+
+                    storage.entry_hash_of = bad_lookup
+                env = await s.govern(dict(CONTROL), s.issue_token("alice", "user"))
+                self.assertEqual(env["decision"], "BLOCK")
+                self.assertIn("audit_final_write_failed", env["reasons"])
+                err = env["audit"]["final_write_error"]
+                self.assertEqual(set(err), {"error_class", "error_sha256", "error_len"})
+                self.assertEqual(err["error_sha256"], hashlib.sha256(crafted.encode()).hexdigest())
+                self.assertEqual(err["error_len"], len(crafted))
+                expected_cls = "RuntimeError" if mode == "write_fails" else "ValueError"
+                self.assertEqual(err["error_class"], expected_cls)
+                self.assertIn(f"audit_final_write_failed:{expected_cls}", env["notes"])
+                for needle in ("SECRET-MARKER-36", '"injected"', crafted):
+                    self.assertNotIn(needle, json.dumps(env, default=str))
+                    self.assertNotIn(needle, " ".join(env.get("notes") or []))
+                cur = storage.conn.cursor()
+                for table in ("audit_log", "review_queue"):
+                    try:
+                        cur.execute(f"SELECT * FROM {table}")
+                    except Exception:
+                        continue
+                    for row in cur.fetchall():
+                        for col in row:
+                            blob = str(col)
+                            self.assertNotIn("SECRET-MARKER-36", blob)
+                            if isinstance(col, str) and '"data"' in col:
+                                import base64
+                                inner = base64.b64decode(json.loads(col)["data"]).decode()
+                                self.assertNotIn("SECRET-MARKER-36", inner)
+                for row in self.rows(s):  # metadata column explicitly
+                    self.assertNotIn("SECRET-MARKER-36", str(row[3]))
+        handler.flush()
+        self.assertNotIn("SECRET-MARKER-36", buf.getvalue())
 
     async def test_anchor_advances_with_final_entry(self):
         s = self.make_stack()

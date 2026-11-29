@@ -432,7 +432,7 @@ class GovernedStack:
         # BLOCK.
         ops_decision = result.get("decision")
         final_entry_id: Optional[str] = None
-        final_write_error: Optional[str] = None
+        final_write_error: Optional[Dict[str, Any]] = None
         final_write_trace: Optional[Dict[str, Any]] = None
         if entry_id and ops_decision and decision != ops_decision:
             overridden_hash: Optional[str] = None
@@ -462,8 +462,10 @@ class GovernedStack:
                     enqueue_review=False,
                 )
             except Exception as exc:
-                final_write_error = f"{type(exc).__name__}: {exc}"
-                notes.append(f"audit_final_write_failed:{exc}")
+                # Exception TYPE (+ digest of the message) only, never the
+                # message: storage-layer text can carry query values/content.
+                final_write_error = self._error_digest(exc)
+                notes.append(f"audit_final_write_failed:{final_write_error['error_class']}")
                 if "audit_final_write_failed" not in reasons:
                     reasons.append("audit_final_write_failed")
                 decision = self._tighten(decision, "BLOCK")

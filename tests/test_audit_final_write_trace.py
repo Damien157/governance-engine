@@ -425,14 +425,11 @@ class TestAuditFinalWriteTrace(unittest.IsolatedAsyncioTestCase):
                 trace = env["audit"]["final_write_trace"]
                 self.assertEqual(trace["kind"], kind)
                 self.assertNotIn(SENTINEL, json.dumps(trace, default=str))
-                # Envelope, minus the two pre-existing #36 fields that still
-                # carry str(exc) (audit.final_write_error and the
-                # "audit_final_write_failed:<exc>" note): follow-up on #36.
-                env_scrubbed = json.loads(json.dumps(env, default=str))
-                env_scrubbed["audit"].pop("final_write_error", None)
-                env_scrubbed["notes"] = [n for n in env_scrubbed.get("notes") or []
-                                         if not n.startswith("audit_final_write_failed:")]
-                self.assertNotIn(SENTINEL, json.dumps(env_scrubbed, default=str))
+                # The whole envelope, including #36's final_write_error and
+                # its note (type + digest only since #36's fix).
+                self.assertNotIn(SENTINEL, json.dumps(env, default=str))
+                self.assertEqual(env["audit"]["final_write_error"], expected)
+                self.assertIn("audit_final_write_failed:RuntimeError", env["notes"])
                 if kind != "audit_row":
                     self.assertEqual(trace["trace_row_error"], expected)
                 if kind == "fallback_file":
