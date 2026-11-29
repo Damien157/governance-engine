@@ -6,6 +6,7 @@ Does not rewrite HAIS / Haven2 / imprint / CLF-CBF-QP internals; only wires them
 
 from __future__ import annotations
 
+import hashlib
 import sys
 import time
 from pathlib import Path
@@ -417,7 +418,7 @@ class GovernedStack:
         # BLOCK.
         ops_decision = result.get("decision")
         final_entry_id: Optional[str] = None
-        final_write_error: Optional[str] = None
+        final_write_error: Optional[Dict[str, Any]] = None
         if entry_id and ops_decision and decision != ops_decision:
             try:
                 overridden_hash = self.engine.storage.entry_hash_of(entry_id)
@@ -445,8 +446,10 @@ class GovernedStack:
                     enqueue_review=False,
                 )
             except Exception as exc:
-                final_write_error = f"{type(exc).__name__}: {exc}"
-                notes.append(f"audit_final_write_failed:{exc}")
+                # Exception TYPE (+ digest of the message) only, never the
+                # message: storage-layer text can carry query values/content.
+                final_write_error = self._error_digest(exc)
+                notes.append(f"audit_final_write_failed:{final_write_error['error_class']}")
                 if "audit_final_write_failed" not in reasons:
                     reasons.append("audit_final_write_failed")
                 decision = self._tighten(decision, "BLOCK")
@@ -536,6 +539,25 @@ class GovernedStack:
 
     _DECISION_RANK = {"ALLOW": 0, "REVIEW": 1, "BLOCK": 2}
     _QP_OK_STATUSES = frozenset({"optimal"})
+
+    @staticmethod
+    def _error_digest(exc: BaseException) -> Dict[str, Any]:
+        """Exception class + sha256 (and length) of its message, never the text.
+
+        Storage-layer exception text can carry query values or content, so
+        stored/returned audit data only ever sees this digest. The hash is a
+        correlation aid, not secrecy: a short message can be brute-forced
+        (a keyed HMAC would close that if it ever matters).
+        """
+        try:
+            msg = str(exc)
+        except Exception:  # pragma: no cover - pathological __str__
+            msg = "<unprintable>"
+        return {
+            "error_class": type(exc).__name__,
+            "error_sha256": hashlib.sha256(msg.encode("utf-8", "replace")).hexdigest(),
+            "error_len": len(msg),
+        }
 
     @classmethod
     def _tighten(cls, current: str, floor: str) -> str:
