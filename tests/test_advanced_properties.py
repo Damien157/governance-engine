@@ -382,13 +382,12 @@ class TestBusProperties(unittest.IsolatedAsyncioTestCase):
             for k in ("to", "subject", "body"):
                 self.assertIn(k, entry)
 
-    @unittest.expectedFailure
     async def test_bio_phrases_in_mail_body_are_gated(self):
-        """KNOWN GAP (found by this suite): the pilot brief says bio-shaped content hits the
-        bio gate, but mail.py has no bio logic - the bio classifier only runs on the separate
-        ``bio`` channel. A mail body containing a hard-block phrase is ALLOWed and delivered.
-        Either wire classify_bio into the mail gate or reword the brief. Remove this marker
-        once fixed (the suite will report an unexpected success)."""
+        """Bio-shaped mail content hits the bio gate (bus mail too).
+
+        Found by this suite as a known gap (mail.py had no bio logic); fixed by
+        #55 (shared ``mail_bio`` check -> ``judge_bio_request`` on every mail
+        path), so the former ``expectedFailure`` marker is removed."""
         bus = self.make_bus()
         sender = cn.MockMailSender()
         try:
