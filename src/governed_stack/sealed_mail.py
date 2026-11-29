@@ -45,7 +45,9 @@ host (e.g. an agent relaying the sealed payload to its Gmail connector).
 Enforcement limit (honest): this module only constrains callers that go
 through it. An agent that still holds a raw Gmail tool can bypass it. Real
 enforcement requires the agent's *only* mail tool to be the gated one (e.g.
-``sealed_mail_mcp`` registered instead of the raw Gmail connector).
+``sealed_mail_mcp`` registered instead of the raw Gmail connector) AND an
+agent with no provider credentials or route; see ``docs/NO_RAW_CREDENTIALS.md``
+and ``deploy/no-creds/`` (``provider_relay`` consumes the spool).
 """
 
 from __future__ import annotations

@@ -27,6 +27,16 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && pip install --no-cache-dir -e . \
     && mkdir -p /app/artifacts/customer
 
+# deploy/no-creds/: socket dir (sidecar uid 10001, group 10010 shared with
+# the agent) and sealed-mail outbox (group 10011 shared by agent + relay).
+# Named volumes mounted here start with this ownership. Default CMD is
+# unchanged (root, TCP) for the single-container shape above.
+RUN mkdir -p /run/governance /outbox \
+    && chown 10001:10010 /run/governance /app/artifacts/customer \
+    && chmod 2770 /run/governance \
+    && chown 10003:10011 /outbox \
+    && chmod 2770 /outbox
+
 ENV GOVERNANCE_HOST=0.0.0.0 \
     GOVERNANCE_PORT=8080 \
     GOVERNANCE_DB_PATH=/app/artifacts/customer/audit.db \
