@@ -18,3 +18,6 @@ hais_audit_trail.jsonl
 .DS_Store
 *.png
 sim_summary.txt
+
+# deploy/no-creds provider secret (never commit)
+deploy/no-creds/secrets/
