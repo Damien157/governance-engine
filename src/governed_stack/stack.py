@@ -103,8 +103,12 @@ class GovernedStack:
         self,
         config: Optional[Dict[str, Any]] = None,
         crypto: Any = None,
+        anchor_write_guard: Any = None,
     ) -> None:
         ensure_import_paths()
+        # Optional audit_anchor.AnchorWriteGuard: tighten-only BLOCK once too
+        # many audit rows are unanchored or the anchor store is unreadable.
+        self.anchor_write_guard = anchor_write_guard
         cfg = dict(_OpsEngine._default_config())
         if config:
             cfg.update(config)
@@ -451,6 +455,21 @@ class GovernedStack:
                     )
                     qp_tightened = {"from": decision, "to": tightened, "reason": qp_reason}
                 decision = tightened
+
+        # Off-box anchoring lag (docs/AUDIT_ANCHORING.md): tighten-only. Past
+        # max_unanchored_rows, or with the anchor store unreadable, the action
+        # is BLOCKed; the audit rows are still written (and linked below).
+        guard = self.anchor_write_guard
+        if guard is not None:
+            try:
+                verdict, why = guard.check()
+            except Exception as exc:
+                verdict, why = "BLOCK", f"anchor_guard_error:{type(exc).__name__}"
+            if verdict != "ALLOW":
+                if "audit_anchor_lag" not in reasons:
+                    reasons.append("audit_anchor_lag")
+                notes.append(f"audit_anchor_guard:{why}")
+                decision = self._tighten(decision, "BLOCK")
 
         # Record the final decision in the signed audit chain whenever the
         # stack tightened what the ops layer logged (HAIS cap, latch, QP).
