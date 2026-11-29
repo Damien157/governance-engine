@@ -64,6 +64,12 @@ from .contracts import (
     validate_mail_scan,
     validate_social_scan,
 )
+from .credential_guard import (
+    RawCredentialError,
+    assert_agent_environment,
+    find_credential_files,
+    find_raw_credentials,
+)
 from .key_providers import (
     EnvKMSKeyProvider,
     LocalPEMKeyProvider,
@@ -101,6 +107,10 @@ from .unified import GovernedUnified, HavenUnified
 __all__ = [
     "GovernedStack",
     "GovernedActionBus",
+    "RawCredentialError",
+    "assert_agent_environment",
+    "find_credential_files",
+    "find_raw_credentials",
     "MailSender",
     "CalendarWriter",
     "SocialPublisher",

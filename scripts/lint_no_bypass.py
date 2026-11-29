@@ -15,6 +15,17 @@ Allowlist (relative to repo root):
   - scripts/send_governed_mail.py (documents forbidden symbols in strings)
   - src/governed_stack/AGENT_*.md
 
+No raw agent credentials (TRIPWIRE, docs/NO_RAW_CREDENTIALS.md): outside the
+sealed connector modules (SEALED_CONNECTOR_PREFIXES), code must not:
+  - read a provider token env var by literal name (os.environ[...],
+    os.environ.get/pop/setdefault, os.getenv, or any *env* helper; names
+    classified by credential_guard.is_provider_credential_name);
+  - read the environment dynamically (os.environ[name], getenv(var), or
+    enumerate os.environ.items()/keys()/values()/iteration) unless the
+    enclosing function is in DYNAMIC_ENV_REVIEWED;
+  - import a provider SDK, construct a provider client, or name a provider
+    API host in a (non-docstring) string.
+Static lint is dodgeable (getattr, exec, subprocess); it is a tripwire.
 Draft-only relay ban (``src/governed_stack/mail_relay*.py``): those modules
 must never name a mail-transmit endpoint or scope, or an inbox-read method.
 Scanned over the whole file, comments and docstrings included, so the ban
@@ -25,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import importlib.util
 import re
 import sys
 from pathlib import Path
@@ -94,6 +106,60 @@ ALLOWLIST_PREFIXES: Tuple[str, ...] = (
     "src/governed_stack/AGENT_ALGORITHM.md",
     "docs/AGENT_MANDATES.md",
 )
+
+# --- No raw agent credentials (tripwire) ----------------------------------
+# Only these modules (the sealed sidecar / connector side) may read provider
+# tokens or build provider clients. mail_relay* is #41's partner-side relay.
+SEALED_CONNECTOR_PREFIXES: Tuple[str, ...] = (
+    "src/governed_stack/connectors.py",
+    "src/governed_stack/sealed_mail.py",
+    "src/governed_stack/sealed_mail_mcp.py",
+    "src/governed_stack/mail_relay",
+    "src/governed_stack/credential_guard.py",
+)
+# Reviewed dynamic env readers: (path, Class.func) -> non-provider names only.
+DYNAMIC_ENV_REVIEWED: frozenset[Tuple[str, str]] = frozenset(
+    {
+        # GOVERNANCE_SIGNING_KEY_PEM / _PATH env names passed by callers.
+        ("src/governed_stack/key_providers.py", "EnvKMSKeyProvider.__init__"),
+        # GOVERNANCE_* config helper for the check-only HTTP sidecar.
+        ("src/governed_stack/sidecar.py", "_env"),
+    }
+)
+PROVIDER_SDK_MODULES: Tuple[str, ...] = (
+    "googleapiclient", "google.oauth2", "google_auth_oauthlib", "google.auth",
+    "msal", "msgraph", "O365", "exchangelib", "azure.identity",
+    "tweepy", "twitter", "pytwitter", "slack_sdk", "slack_bolt", "slack",
+)
+PROVIDER_CLIENT_CALLS: frozenset[str] = frozenset(
+    {
+        "WebClient", "AsyncWebClient", "GraphServiceClient",
+        "ConfidentialClientApplication", "PublicClientApplication",
+        "InstalledAppFlow", "from_authorized_user_file", "from_authorized_user_info",
+        "from_service_account_file", "from_service_account_info",
+        "ClientSecretCredential", "OAuth1UserHandler", "OAuthHandler",
+    }
+)
+GOOGLE_BUILD_SERVICES = frozenset({"gmail", "calendar", "drive", "people"})
+PROVIDER_HOSTS: Tuple[str, ...] = (
+    "googleapis.com", "graph.microsoft.com", "outlook.office.com",
+    "login.microsoftonline.com", "api.twitter.com", "api.x.com",
+    "slack.com/api", "hooks.slack.com",
+)
+ENV_ENUM_METHODS = frozenset({"items", "keys", "values"})
+
+
+def _load_credential_name_check():
+    """Share the classifier with the runtime guard (stdlib-only module)."""
+    path = ROOT / "src" / "governed_stack" / "credential_guard.py"
+    spec = importlib.util.spec_from_file_location("_lint_credential_guard", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.is_provider_credential_name
+
+
+is_provider_credential_name = _load_credential_name_check()
 
 SCAN_GLOBS: Tuple[str, ...] = (
     "src/governed_stack/**/*.py",
@@ -183,6 +249,127 @@ def _scan_ast(rel: str, text: str) -> List[str]:
     return visitor.hits
 
 
+def is_sealed_connector(rel: str) -> bool:
+    return any(rel == p or rel.startswith(p) for p in SEALED_CONNECTOR_PREFIXES)
+
+
+def _is_environ(node: ast.expr) -> bool:
+    return (isinstance(node, ast.Name) and node.id == "environ") or (
+        isinstance(node, ast.Attribute) and node.attr == "environ"
+    )
+
+
+def _str_literal(node: ast.expr | None) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _docstring_ids(tree: ast.AST) -> set[int]:
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = node.body
+            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+                ids.add(id(body[0].value))
+    return ids
+
+
+class _CredentialVisitor(ast.NodeVisitor):
+    def __init__(self, rel: str, docstrings: set[int]) -> None:
+        self.rel = rel
+        self.docstrings = docstrings
+        self.scope: List[str] = []
+        self.hits: List[str] = []
+
+    def _hit(self, node: ast.AST, why: str) -> None:
+        self.hits.append(f"{self.rel}:{getattr(node, 'lineno', '?')}: raw credential ban: {why}")
+
+    def _dynamic(self, node: ast.AST, why: str) -> None:
+        if (self.rel, ".".join(self.scope)) not in DYNAMIC_ENV_REVIEWED:
+            self._hit(node, f"dynamic env access {why} (add to DYNAMIC_ENV_REVIEWED after review)")
+
+    def _scoped(self, node: ast.AST, name: str) -> None:
+        self.scope.append(name)
+        self.generic_visit(node)
+        self.scope.pop()
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self._scoped(node, node.name)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._scoped(node, node.name)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._scoped(node, node.name)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
+        first = node.args[0] if node.args else None
+        literal = _str_literal(first)
+        on_environ = isinstance(func, ast.Attribute) and _is_environ(func.value)
+        env_read = name == "getenv" or (on_environ and name in {"get", "pop", "setdefault"})
+        if literal is not None and (env_read or (name and "env" in name.lower())):
+            if is_provider_credential_name(literal):
+                self._hit(node, f"reads provider token env var {literal!r}")
+        elif env_read and first is not None:
+            self._dynamic(node, f"{name}(<non-literal>)")
+        if on_environ and name in ENV_ENUM_METHODS:
+            self._dynamic(node, f"os.environ.{name}()")
+        if name in PROVIDER_CLIENT_CALLS:
+            self._hit(node, f"constructs provider client {name}(")
+        if name == "build" and literal in GOOGLE_BUILD_SERVICES:
+            self._hit(node, f"builds Google API client build({literal!r})")
+        self.generic_visit(node)
+
+    def visit_Subscript(self, node: ast.Subscript) -> None:
+        if _is_environ(node.value):
+            key = _str_literal(node.slice)  # type: ignore[arg-type]
+            if key is None:
+                self._dynamic(node, "os.environ[<non-literal>]")
+            elif is_provider_credential_name(key):
+                self._hit(node, f"reads provider token env var {key!r}")
+        self.generic_visit(node)
+
+    def visit_For(self, node: ast.For) -> None:
+        if _is_environ(node.iter):
+            self._dynamic(node, "iteration over os.environ")
+        self.generic_visit(node)
+
+    def visit_comprehension(self, node: ast.comprehension) -> None:
+        if _is_environ(node.iter):
+            self._dynamic(node.iter, "iteration over os.environ")
+        self.generic_visit(node)
+
+    def _imports(self, node: ast.AST, mods: List[str]) -> None:
+        for mod in mods:
+            if any(mod == m or mod.startswith(m + ".") for m in PROVIDER_SDK_MODULES):
+                self._hit(node, f"imports provider SDK {mod!r}")
+
+    def visit_Import(self, node: ast.Import) -> None:
+        self._imports(node, [a.name for a in node.names])
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        self._imports(node, [node.module or ""])
+
+    def visit_Constant(self, node: ast.Constant) -> None:
+        if isinstance(node.value, str) and id(node) not in self.docstrings:
+            for host in PROVIDER_HOSTS:
+                if host in node.value:
+                    self._hit(node, f"names provider API host {host!r}")
+
+
+def scan_credentials(rel: str, text: str) -> List[str]:
+    """Agent-side tripwire: token env reads (literal + dynamic), SDKs, clients, hosts."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    visitor = _CredentialVisitor(rel, _docstring_ids(tree))
+    visitor.visit(tree)
+    return visitor.hits
+
 def is_relay_module(rel: str) -> bool:
     return rel.startswith(RELAY_PREFIX) and rel.endswith(".py")
 
@@ -225,6 +412,8 @@ def lint_paths(paths: Iterable[Path]) -> List[str]:
         violations.extend(_scan_text(rel, text))
         if path.suffix == ".py":
             violations.extend(_scan_ast(rel, text))
+            if not is_sealed_connector(rel):
+                violations.extend(scan_credentials(rel, text))
         if is_relay_module(rel):
             violations.extend(scan_relay(rel, text))
     return violations
@@ -258,6 +447,24 @@ def self_check() -> int:
     assert _scan_text("src/governed_stack/clean.py", clean) == []
     assert _scan_ast("src/governed_stack/clean.py", clean) == []
 
+    # 4) Raw credential tripwire: planted token reads / SDK / client caught.
+    for snippet in (
+        "import os\nT = os.environ['GMAIL_TOKEN']\n",
+        "import os\nT = os.environ.get('SLACK_BOT_TOKEN')\n",
+        "import os\nT = os.getenv('X_BEARER_TOKEN')\n",
+        "import os\nn = 'GMAIL_' + 'TOKEN'\nT = os.environ[n]\n",
+        "import os\nT = [v for k, v in os.environ.items()]\n",
+        "from slack_sdk import WebClient\n",
+        "c = build('gmail', 'v1', credentials=c)\n",
+        "U = 'https://graph.microsoft.com/v1.0/me/messages'\n",
+    ):
+        assert scan_credentials("src/governed_stack/evil.py", snippet), snippet
+    assert scan_credentials(
+        "src/governed_stack/clean.py",
+        "import os\nP = os.environ.get('GOVERNANCE_DB_PATH')\n",
+    ) == []
+    assert is_sealed_connector("src/governed_stack/sealed_mail_mcp.py")
+    assert not is_sealed_connector("src/governed_stack/mail.py")
     # 4) Relay draft-only ban catches transmit endpoints/scopes, even in comments.
     for snippet in (
         "URL = 'https://gmail.googleapis.com/gmail/v1/users/me/drafts/send'\n",

@@ -28,6 +28,7 @@ from typing import Any, Awaitable, Callable, Dict, FrozenSet, Optional
 
 from .bio import GovernedBio
 from .calendar import GovernedCalendar
+from .credential_guard import assert_agent_environment
 from .mail import GovernedMail, SendBlocked
 from .social import GovernedPost
 from .stack import GovernedStack, ensure_import_paths
@@ -79,6 +80,8 @@ class GovernedActionBus:
         bio: Optional[GovernedBio] = None,
         tool: Optional[GovernedTool] = None,
     ) -> None:
+        # Re-check at the bus too: a stack built earlier may predate env changes.
+        assert_agent_environment()
         if stack is not None:
             self.stack = stack
         elif mail is not None:
@@ -245,7 +248,9 @@ class GovernedActionBus:
             if not result.get("ok"):
                 raise SendBlocked(result)
 
-        # ALLOW only reaches here.
+        # ALLOW only reaches here. Tripwire re-check: tokens can appear after
+        # startup, so refuse the side_effect if any are visible now.
+        assert_agent_environment()
         se_out = await _maybe_await(side_effect(result))
         out = dict(result)
         out["channel"] = channel
