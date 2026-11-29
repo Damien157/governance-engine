@@ -14,21 +14,22 @@ useful engineering in their own right.
 
 ## CDCL solver status (read before citing it)
 
-- The `cdcl.c` in this repo is the **original** file. Git shows it unchanged
-  since the initial import (`fe5a678`).
-- A hardened version of the parser exists only in Damien's own copy of
-  `cdcl.c`. It has **not** been committed here, and nothing in this repo
-  exercises the hardening yet. Until it lands, the repo's `cdcl.c` still needs
-  that hardened parser.
-- `test_cdcl_advanced.py` (Damien's solver test file, reported as 44 tests
-  including six parser tests that fail on the old file) is **not** in this repo
-  yet, so CI does not cover `cdcl.c`. When it lands, it belongs beside the
-  hardened `cdcl.c` (for example `solvers/tests/`) and must be listed in
-  `scripts/run_all_works_tests.py` so the runner-coverage guard accepts it.
-- What has been run against the repo's file: the smoke formulas
-  (`cnf/smoke_sat.cnf` → SAT, `cnf/smoke_unsat.cnf` → UNSAT) and the
-  C-vs-Python cross-check in `examples/unified_works.py` (check `[1b]`,
-  well-formed CRLF input only). Neither says anything about the hardening.
+- `cdcl.c` now carries the **hardened DIMACS parser** (landed in #43). It
+  streams input (no line-length limit), grows the clause buffer dynamically,
+  treats a SATLIB `%` trailer as end of input, and exits 1 on a non-numeric or
+  over-long token or on a clause not terminated by `0`, instead of silently
+  reading it as an empty clause (bogus UNSAT). See `README_cdcl.md`.
+- `solvers/tests/test_cdcl_advanced.py` (45 tests: the advanced suite plus
+  parser regression tests, including an ASan/UBSan pass when available) is
+  listed under the `solvers` area in `scripts/run_all_works_tests.py`, so CI
+  compiles `cdcl.c` with gcc and runs it.
+- `solvers/cdcl` is a **stale prebuilt binary** from the initial import
+  (`fe5a678`), built from the original, unhardened parser. Nothing in the repo
+  runs it; build from `cdcl.c` instead (`gcc -O2 -o cdcl cdcl.c`). Follow-up:
+  remove it or rebuild it.
+- The smoke formulas (`cnf/smoke_sat.cnf` → SAT, `cnf/smoke_unsat.cnf` →
+  UNSAT) and the C-vs-Python cross-check in `examples/unified_works.py` (check
+  `[1b]`) also run against `cdcl.c`.
 
 `examples/unified_works.py` contains a Python port of the solver and is a demo,
 not a test suite.

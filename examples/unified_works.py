@@ -18,8 +18,8 @@ HONEST SCOPE
   * The earlier Part 4 (re-adding the cost-to-recreate planning totals) was removed:
     those figures are unmeasured planning estimates and live only in
     docs/COST_TO_RECREATE.md.
-  * Part 1b compiles solvers/cdcl.c (the repo's ORIGINAL file, not the hardened
-    parser; see solvers/README.md) and checks it agrees with the Python port.
+  * Part 1b compiles solvers/cdcl.c (with the hardened parser since #43; see
+    solvers/README.md) and checks it agrees with the Python port.
   * Mail note: plain GovernedMail (mail.py) runs no bio check on mail text. The
     sealed-mail path (#23, sealed_mail.py) does, via judge_bio_request (see
     docs/SEALED_MAIL.md and tests/test_sealed_mail.py). Part 3 models only the three-level ordering and the voucher

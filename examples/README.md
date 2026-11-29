@@ -4,7 +4,7 @@ Demos and cross-checks. Not tests (the CI runner does not run them) and not
 part of the governance product.
 
 - `unified_works.py` — one-file demo: a Python CDCL solver checked against
-  brute force and against `solvers/cdcl.c` (the original, unhardened file), a
+  brute force and against `solvers/cdcl.c` (hardened parser since #43), a
   small random 3-SAT phase-transition experiment, and a mathematical model of
   the governance invariants (tighten-only, voucher never loosens BLOCK, content
   binding). With `GOV_REPO=.` the model is compared against the real
