@@ -214,7 +214,7 @@ class TestAuditFinalDecision(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(env["decision"], "BLOCK")
                 self.assertIn("audit_final_write_failed", env["reasons"])
                 err = env["audit"]["final_write_error"]
-                self.assertEqual(set(err), {"error_class", "error_size_bucket", "error_hmac"})
+                self.assertEqual(set(err), {"error_class", "error_size_bucket", "error_hmac", "key_id"})
                 self.assertEqual(err["error_class"], exc_cls.__name__)
                 self.assertEqual(err["error_size_bucket"], "<256")
                 self.assertNotEqual(err["error_hmac"], hashlib.sha256(CRAFTED.encode()).hexdigest())
@@ -236,7 +236,10 @@ class TestAuditFinalDecision(unittest.IsolatedAsyncioTestCase):
         s, env, logs = await self._run_crafted(lambda: RuntimeError(CRAFTED), mode="write_fails", key_hex=None)
         self.assertEqual(env["decision"], "BLOCK")
         err = env["audit"]["final_write_error"]
-        self.assertEqual(set(err), {"error_class", "error_size_bucket"})  # no hash of any kind
+        # no hash of any kind; visible null + reason instead
+        self.assertEqual(set(err), {"error_class", "error_size_bucket", "error_hmac", "error_hmac_reason"})
+        self.assertIsNone(err["error_hmac"])
+        self.assertEqual(err["error_hmac_reason"], "no_key")
         stored = self._everything_stored(s, env)
         assert_no_fragments(self, stored + logs, "no-key mode")
         self.assertNotIn(hashlib.sha256(CRAFTED.encode()).hexdigest(), stored + logs)
@@ -269,7 +272,7 @@ class TestAuditFinalDecision(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(env["decision"], "BLOCK")
                     self.assertIn("audit_final_write_failed", env["reasons"])
                     err = env["audit"]["final_write_error"]
-                    self.assertTrue(set(err) <= {"error_class", "error_size_bucket", "error_hmac"})
+                    self.assertTrue(set(err) <= {"error_class", "error_size_bucket", "error_hmac", "key_id"})
                     assert_no_fragments(self, self._everything_stored(s, env) + logs, f"{name}/{mode}")
 
     async def test_chained_cause_never_stored(self):

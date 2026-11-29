@@ -95,7 +95,7 @@ class ProviderError(Exception):
     def __init__(self, kind: str, *, status: Optional[int] = None, detail: str = "") -> None:
         self.kind = kind
         self.status = status
-        self.digest: Dict[str, Any] = digest_text(f"ProviderError:{kind}", detail or "")
+        self.digest: Dict[str, Any] = digest_text(f"ProviderError.{kind}", detail or "")
         super().__init__(f"{kind}" + (f":{status}" if status is not None else ""))
 
 

@@ -72,6 +72,7 @@ from haven2 import Haven2Engine  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
 from .error_digest import error_digest as _keyed_error_digest  # noqa: E402
+from .error_digest import require_key_at_startup as _require_digest_key  # noqa: E402
 from .error_digest import short_tag as _digest_tag  # noqa: E402
 
 _OPS_ERR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:\-]{0,79}$")
@@ -107,6 +108,10 @@ class GovernedStack:
         cfg = dict(_OpsEngine._default_config())
         if config:
             cfg.update(config)
+        # Fail at start-up (before any audit write) if a digest key is
+        # required here but missing/unusable (GOVERNANCE_ERROR_DIGEST_REQUIRED=1
+        # or config["error_digest_required"]).
+        _require_digest_key(required=True if cfg.get("error_digest_required") else None)
         self.config = cfg
         self.engine = _OpsEngine(cfg, crypto=crypto)
         self.kernel = SovereignKernel()  # sigmoid m=0.5, cap=exp(-2.2*S*τ)

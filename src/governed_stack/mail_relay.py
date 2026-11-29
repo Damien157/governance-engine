@@ -64,6 +64,7 @@ from pathlib import Path
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple, Union
 
 from .connectors import ContentBindingError, assert_bound_content
+from .error_digest import require_key_at_startup
 from .mail_relay_providers import (
     KIND_BAD_RESPONSE,
     KIND_CREDENTIAL_MISSING,
@@ -534,6 +535,8 @@ class MailRelay:
     """Draft-only relay from a sealed spool to one partner mailbox."""
 
     def __init__(self, *, config: PartnerConfig, provider: DraftProvider, storage: Any) -> None:
+        # The relay stores provider error digests: same start-up key check as the stack.
+        require_key_at_startup()
         for attr in ("log_decision", "verify_chain", "conn"):
             if not hasattr(storage, attr):
                 raise TypeError(f"storage must provide {attr} (AuditStorage)")
