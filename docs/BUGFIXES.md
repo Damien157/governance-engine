@@ -70,6 +70,14 @@ Limits:
 - Anyone holding the signing key can forge rows and the cutover record, as before.
 - The cutover boundary is a guard against old-format writers, not against key theft. Tail deletion is not detected by v2 hashing or the cutover; that is the #35 head anchor's job, within its own limits (above).
 
+## Audit log: off-box anchoring (signed checkpoints)
+
+| Bug | Solution |
+|-----|----------|
+| Every audit guard (row hashes and signatures, the v2 cutover, the #35 head anchor) lives on the agent's host and is signed with a key on that host. Anyone who controls the host could rewrite rows 3-4 and re-sign them, restore an old DB together with its old anchor file, or delete the tail and let the anchor re-bootstrap, and `verify_chain()` still returned `valid=True` in all three cases (reproduced on main `43712f9` and on #39). | `governed_stack.audit_anchor`: an `AnchorPublisher` publishes signed checkpoints `{log_id, seq, tip_hash, running_hash}` through a pluggable append-only `AnchorWriter`. `AnchorVerifier` checks the local chain against them through a read-only `AnchorReader` and returns `ok=False` on: a local hash mismatch, a fork (tip not on the local chain, a running-hash mismatch, or two checkpoints at one seq), a rollback, a truncated tail, an unreachable anchor (including a timeout), garbage from the anchor, or an empty anchor while the log has rows. The publisher refuses to anchor a chain that fails. It ships an in-memory test double and a git-ref backend (branch ref, pushed without force, so the remote's no-force-push/no-delete rules apply). Per-row v1/v2 handling stays in `verify_chain()`, so mixed chains verify. This PR does not change the hashed or signed body. **The code does not keep the anchor's write credential off the agent host. The deployment must do that.** See `docs/AUDIT_ANCHOR.md`. Tests: `tests/test_audit_anchor_offbox.py`. |
+
+Limits: rows after the newest checkpoint are covered only by the on-host guards. Columns outside `entry_hash` are not anchored (v1 rows' metadata/policy_reasons; the score columns and trace_id). The verifier is not wired into the per-decision gate. The agent-side reader does not pin the last checkpoint, so a remote admin who rewrites the anchor ref goes undetected. Full list in `docs/AUDIT_ANCHOR.md`.
+
 ## Residual known issues
 
 - `adaptive_re_update_unclamped` remains available and can overshoot by design (opt-in regression).
