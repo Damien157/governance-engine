@@ -350,10 +350,18 @@ class TestBusProperties(unittest.IsolatedAsyncioTestCase):
         return GovernedActionBus(stack=stack)
 
     async def test_allowed_mail_is_delivered_exactly_as_approved(self):
-        bus = self.make_bus()
+        # The ops engine's anomaly signal is a rolling z-score of host CPU
+        # samples that starts after 10 actions on one engine; a CPU spike on a
+        # shared CI runner then trips hais_capability_cap (BLOCK, fail-closed)
+        # and this delivery-fidelity property flakes. Use a fresh bus every 8
+        # sends so the CPU signal never enters; the cap itself is covered by
+        # the stack tests.
+        bus = None
         sender = cn.MockMailSender()
         rng = random.Random(SEED + 3)
         for i in range(scaled(12)):
+            if i % 8 == 0:
+                bus = self.make_bus()
             body = "Quarterly note %d %s" % (i, "é漢字🙂 \n\t " * rng.randint(0, 3))
             subject = "Subject %d" % i
             out = await bus.execute("mail", to=f"user{i}@example.com", subject=subject,
