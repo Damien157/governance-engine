@@ -409,7 +409,7 @@ class TestProviderFailures(RelayCase):
         self.assertEqual([x["status"] for x in out["results"]], [REJECTED, NOT_ATTEMPTED])
         self.assertEqual(len(t.calls), 1)
         err = out["results"][0]["error"]
-        self.assertEqual(set(err), {"error_class", "error_size_bucket", "error_hmac"})
+        self.assertEqual(set(err), {"error_class", "error_size_bucket", "error_hmac", "key_id"})
         self.assertEqual(err["error_size_bucket"], "<32" if len(ERR_MARKER) < 32 else "<256")
         out2 = r.run()  # rejected draft not retried; second one goes through
         self.assertEqual([x["status"] for x in out2["results"]], [SKIPPED, UPLOADED])
@@ -559,7 +559,7 @@ class TestSecrets(RelayCase):
         self.assertNotIn(ERR_MARKER, repr(e))
         self.assertNotIn("error_len", e.digest)
         self.assertNotIn("error_sha256", e.digest)
-        self.assertEqual(set(e.digest), {"error_class", "error_size_bucket", "error_hmac"})
+        self.assertEqual(set(e.digest), {"error_class", "error_size_bucket", "error_hmac", "key_id"})
 
 
 class TestConcurrency(RelayCase):
@@ -836,7 +836,7 @@ class TestCraftedErrorText(RelayCase):
         out = self.relay(Evil()).run()
         cap.stop()
         err = out["results"][0]["error"]
-        self.assertEqual(set(err), {"error_class", "error_size_bucket", "error_hmac"})
+        self.assertEqual(set(err), {"error_class", "error_size_bucket", "error_hmac", "key_id"})
         logs = cap.text()
         self.assertNotIn("ya29.LEAK", logs)
         self.assertNotIn("Traceback (most recent call last)", logs)
@@ -874,7 +874,7 @@ class TestCraftedErrorText(RelayCase):
     def test_crafted_provider_response_never_stored(self):
         self.spool_draft()
         out = self.relay(self.gmail(FakeTransport([(400, self.CRAFTED.encode())]))).run()
-        self.assertEqual(out["results"][0]["error"]["error_class"], "ProviderError:rejected")
+        self.assertEqual(out["results"][0]["error"]["error_class"], "ProviderError.rejected")
         self.assertNotIn("LEAK", self.all_audit_text() + json.dumps(out) + json.dumps(self.state()))
 
     def test_unprintable_exception_is_contained(self):

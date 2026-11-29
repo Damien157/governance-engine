@@ -4,9 +4,12 @@ Exception and provider text can carry secrets (query values, one-time codes,
 tokens with a known prefix). It is never stored, logged or returned in clear.
 What is kept instead::
 
-    {"error_class": "RuntimeError",
-     "error_size_bucket": "<32" | "<256" | ">=256",
-     "error_hmac": HMAC-SHA256(key, text)}   # only when a key is configured
+    with a key:  {"error_class": "RuntimeError", "error_size_bucket": "<32"|"<256"|">=256",
+                  "error_hmac": HMAC-SHA256(key, text), "key_id": "<8 hex>"}
+    no key:      {"error_class": ..., "error_size_bucket": ...,
+                  "error_hmac": None, "error_hmac_reason": "no_key" | "bad_key"}
+    internal failure (never expected):
+                 {"error_class": "<unknown>", "error_size_bucket": "<unknown>", "digest_failed": True}
 
 Why keyed: an unkeyed ``sha256(text)`` plus the exact length is reversible
 for short or predictable text (try every 6-digit code, or every suffix of a
@@ -14,15 +17,24 @@ known token prefix, and match the hash). HMAC under a key the log reader does
 not hold makes a copy of the log alone useless for that. The exact length is
 replaced by a coarse bucket.
 
-Key: ``GOVERNANCE_ERROR_DIGEST_KEY`` (hex, at least 32 bytes) or
+Key: ``GOVERNANCE_ERROR_DIGEST_KEY`` (hex text, at least 32 bytes decoded) or
 ``GOVERNANCE_ERROR_DIGEST_KEY_FILE`` (path to a file holding at least 32 raw
-bytes, or hex). It belongs to the process that writes audit rows (the stack /
-sidecar / relay), never to the agent process; see docs/ERROR_DIGEST.md. With
-no usable key the digest fails safe: class + bucket only, no hash of any kind.
-The key itself never appears in a digest, a log line or an exception message
-from this module (problems are reported by variable name only).
+bytes, or hex text). It is converted to ``bytes`` exactly once, in
+``key_status``; anything else is a misconfiguration (``bad_key``), never a
+silent fallback. It belongs to the process that writes audit rows (the stack /
+sidecar / relay), never to the agent process; see docs/ERROR_DIGEST.md: until
+that separation is enforced, any process that can read the variable can read
+the key, and the brute-force protection depends on that.
 
-``error_digest`` and ``digest_text`` never raise.
+``key_id`` is the first 8 hex of HMAC-SHA256(key, KEY_ID_LABEL), so a rotation
+is visible in the log without revealing anything about the key.
+
+``GOVERNANCE_ERROR_DIGEST_REQUIRED=1`` makes a missing or bad key a start-up
+error (``require_key_at_startup``, called by GovernedStack and MailRelay).
+
+``error_digest`` and ``digest_text`` never raise. The key itself never appears
+in a digest, a log line or an exception message from this module (problems are
+reported by variable name only).
 """
 
 from __future__ import annotations
@@ -38,13 +50,25 @@ from typing import Any, Dict, Optional, Tuple
 
 ENV_KEY = "GOVERNANCE_ERROR_DIGEST_KEY"
 ENV_KEY_FILE = "GOVERNANCE_ERROR_DIGEST_KEY_FILE"
+ENV_REQUIRED = "GOVERNANCE_ERROR_DIGEST_REQUIRED"
 MIN_KEY_BYTES = 32
 SIZE_BUCKETS = ("<32", "<256", ">=256")
-DIGEST_KEYS = frozenset({"error_class", "error_size_bucket", "error_hmac"})
+KEY_ID_LABEL = b"governance-error-digest-key-id"
+DIGEST_KEYS = frozenset({"error_class", "error_size_bucket", "error_hmac", "key_id"})
+NO_KEY_FIELDS = frozenset({"error_class", "error_size_bucket", "error_hmac", "error_hmac_reason"})
+FAILED_DIGEST: Dict[str, Any] = {
+    "error_class": "<unknown>",
+    "error_size_bucket": "<unknown>",
+    "digest_failed": True,
+}
+REASON_NO_KEY = "no_key"
+REASON_BAD_KEY = "bad_key"
+CLASS_MAX = 64
 
 _UNPRINTABLE = "<unprintable>"
 _NON_STR = "<non-str>"
-_CLASS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:\-]{0,79}$")
+_CLASS_RE = re.compile(r"^[A-Za-z0-9_.]{1,%d}$" % CLASS_MAX)
+_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 
 _log = logging.getLogger("governed_stack.error_digest")
 _lock = threading.Lock()
@@ -52,28 +76,43 @@ _file_cache: Dict[str, Tuple[int, Optional[bytes]]] = {}
 _warned: set = set()
 
 
+class ErrorDigestKeyError(RuntimeError):
+    """Required digest key missing or unusable (message names variables only)."""
+
+
 def _warn_once(what: str) -> None:
     if what in _warned:
         return
     _warned.add(what)
     # Variable names only, never a value.
-    _log.warning("error digest key unusable (%s); storing error class + size bucket only", what)
+    _log.warning("error digest key unusable (%s); storing error_hmac=null with a reason", what)
 
 
-def _decode_key(raw: bytes) -> Optional[bytes]:
-    text = raw.strip()
-    try:
-        decoded = binascii.unhexlify(text) if text else b""
-    except (binascii.Error, ValueError):
-        decoded = raw  # raw bytes key (key file)
-    return decoded if len(decoded) >= MIN_KEY_BYTES else None
+def coerce_key(raw: Any) -> Optional[bytes]:
+    """The one key conversion: hex ``str`` -> bytes; raw ``bytes`` as-is.
+
+    Returns None for anything else (wrong type, non-hex text, too short): a
+    misconfiguration, reported as ``bad_key``, never silently used.
+    """
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        key = bytes(raw)
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text or len(text) % 2 or not _HEX_RE.match(text):
+            return None
+        try:
+            key = binascii.unhexlify(text)
+        except (binascii.Error, ValueError):
+            return None
+    else:
+        return None
+    return key if len(key) >= MIN_KEY_BYTES else None
 
 
 def _key_from_file(path: str) -> Optional[bytes]:
     try:
         mtime = os.stat(path).st_mtime_ns
-    except OSError:
-        _warn_once(f"{ENV_KEY_FILE} unreadable")
+    except (OSError, TypeError, ValueError):
         return None
     with _lock:
         cached = _file_cache.get(path)
@@ -81,32 +120,77 @@ def _key_from_file(path: str) -> Optional[bytes]:
             return cached[1]
     try:
         with open(path, "rb") as fh:
-            key = _decode_key(fh.read(4096))
+            data = fh.read(4096)
     except OSError:
-        key = None
+        data = b""
+    stripped = data.strip()
+    key: Optional[bytes] = None
+    if stripped and _HEX_RE.match(stripped.decode("latin-1")):
+        key = coerce_key(stripped.decode("ascii"))  # hex text in the file
     if key is None:
-        _warn_once(f"{ENV_KEY_FILE} unreadable or shorter than {MIN_KEY_BYTES} bytes")
+        key = coerce_key(data)  # raw bytes
     with _lock:
         _file_cache[path] = (mtime, key)
     return key
 
 
-def current_key(environ: Optional[Any] = None) -> Optional[bytes]:
-    """The configured digest key, or None (fail safe: no hash at all)."""
+def key_status(environ: Optional[Any] = None) -> Tuple[Optional[bytes], Optional[str]]:
+    """``(key_bytes, None)`` or ``(None, "no_key" | "bad_key")``. Never raises."""
     env = os.environ if environ is None else environ
     try:
         val = env.get(ENV_KEY)
-        if val:
-            key = _decode_key(val.encode("utf-8", "surrogatepass"))
+        if val is not None and val != "" and val != b"":
+            key = coerce_key(val)
             if key is None:
-                _warn_once(f"{ENV_KEY} is not hex of at least {MIN_KEY_BYTES} bytes")
-            return key
+                _warn_once(f"{ENV_KEY} is not hex text / raw bytes of at least {MIN_KEY_BYTES} bytes")
+                return None, REASON_BAD_KEY
+            return key, None
         path = env.get(ENV_KEY_FILE)
         if path:
-            return _key_from_file(path)
+            if isinstance(path, bytes):
+                path = os.fsdecode(path)
+            key = _key_from_file(path)
+            if key is None:
+                _warn_once(f"{ENV_KEY_FILE} unreadable or shorter than {MIN_KEY_BYTES} bytes")
+                return None, REASON_BAD_KEY
+            return key, None
     except Exception:
-        return None
-    return None
+        return None, REASON_BAD_KEY
+    return None, REASON_NO_KEY
+
+
+def current_key(environ: Optional[Any] = None) -> Optional[bytes]:
+    """The configured digest key as ``bytes``, or None."""
+    return key_status(environ)[0]
+
+
+def key_id(key: bytes) -> str:
+    """First 8 hex of HMAC-SHA256(key, KEY_ID_LABEL): stable per key, not a hash of it."""
+    return hmac.new(key, KEY_ID_LABEL, hashlib.sha256).hexdigest()[:8]
+
+
+def _truthy(v: Any) -> bool:
+    if isinstance(v, bytes):
+        v = v.decode("latin-1")
+    return str(v or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def require_key_at_startup(environ: Optional[Any] = None, *, required: Optional[bool] = None) -> None:
+    """Fail start-up when a key is required (``GOVERNANCE_ERROR_DIGEST_REQUIRED=1``) but
+    missing or unusable. Names variables only, never a value."""
+    env = os.environ if environ is None else environ
+    if required is None:
+        required = _truthy(env.get(ENV_REQUIRED))
+    if not required:
+        return
+    key, reason = key_status(env)
+    if key is None:
+        what = "missing" if reason == REASON_NO_KEY else "unusable (not hex / too short / unreadable)"
+        raise ErrorDigestKeyError(
+            f"{ENV_REQUIRED} is set but the error digest key is {what}: set {ENV_KEY} "
+            f"(hex, >= {MIN_KEY_BYTES} bytes) or {ENV_KEY_FILE} in this (sidecar) process; "
+            "refusing to start"
+        )
 
 
 def size_bucket(n: int) -> str:
@@ -117,74 +201,104 @@ def size_bucket(n: int) -> str:
     return ">=256"
 
 
-def _safe_class(error_class: Any) -> str:
-    try:
-        if isinstance(error_class, str) and _CLASS_RE.match(error_class):
-            return error_class
-    except Exception:
-        pass
-    return "<unnamed>"
+def safe_class(error_class: Any) -> str:
+    """A class label only if it is already 1-64 chars of [A-Za-z0-9_.]; else '<invalid>'.
+
+    Deliberately all-or-nothing: replacing bad characters or truncating would
+    keep the alphanumeric runs of a crafted name (e.g. a secret), so a name that
+    is not already clean is dropped whole.
+    """
+    if isinstance(error_class, str) and _CLASS_RE.match(error_class):
+        return error_class
+    return "<invalid>"
 
 
-def digest_text(error_class: Any, text: Any, *, key: Optional[bytes] = None,
+_safe_class = safe_class  # backward-compatible alias
+
+
+def _resolve_key(key: Any, environ: Optional[Any]) -> Tuple[Optional[bytes], Optional[str]]:
+    if key is None:
+        return key_status(environ)
+    k = coerce_key(key)
+    return (k, None) if k is not None else (None, REASON_BAD_KEY)
+
+
+def digest_text(error_class: Any, text: Any, *, key: Any = None,
                 environ: Optional[Any] = None) -> Dict[str, Any]:
     """Digest of ``text`` labelled ``error_class``. Never raises."""
     try:
         if not isinstance(text, str):
             text = _NON_STR
         out: Dict[str, Any] = {
-            "error_class": _safe_class(error_class),
+            "error_class": safe_class(error_class),
             "error_size_bucket": size_bucket(len(text)),
         }
-        k = key if key is not None else current_key(environ)
-        if k:
+        k, reason = _resolve_key(key, environ)
+        if k is not None:
             out["error_hmac"] = hmac.new(
                 k, text.encode("utf-8", "surrogatepass"), hashlib.sha256
             ).hexdigest()
+            out["key_id"] = key_id(k)
+        else:
+            out["error_hmac"] = None
+            out["error_hmac_reason"] = reason or REASON_BAD_KEY
         return out
     except Exception:
-        return {"error_class": "<unnamed>", "error_size_bucket": "<32"}
+        return dict(FAILED_DIGEST)
 
 
 def error_digest(exc: BaseException, detail: Optional[str] = None, *,
-                 key: Optional[bytes] = None, environ: Optional[Any] = None) -> Dict[str, Any]:
+                 key: Any = None, environ: Optional[Any] = None) -> Dict[str, Any]:
     """Digest of an exception: type name + bucket (+ keyed HMAC). Never raises.
 
     Only ``str(exc)`` (or ``detail``) is digested; repr, args, ``__cause__``,
     ``__context__`` and tracebacks are never read.
     """
     try:
-        cls = type(exc).__name__
-    except Exception:
-        cls = "<unnamed>"
-    if detail is None:
         try:
-            text: Any = str(exc)
-        except Exception:  # crafted __str__ that raises / returns non-str
-            text = _UNPRINTABLE
-    else:
-        text = detail
-    return digest_text(cls, text, key=key, environ=environ)
+            cls: Any = type(exc).__name__
+        except Exception:
+            cls = None
+        if detail is None:
+            try:
+                text: Any = str(exc)
+            except Exception:  # crafted __str__ that raises / returns non-str
+                text = _UNPRINTABLE
+        else:
+            text = detail
+        return digest_text(cls, text, key=key, environ=environ)
+    except Exception:
+        return dict(FAILED_DIGEST)
 
 
 def short_tag(digest: Dict[str, Any]) -> str:
     """Compact ``class[:hmac16]`` for notes; no hash if there is no key."""
     try:
         h = digest.get("error_hmac")
-        return f"{digest.get('error_class', '<unnamed>')}" + (f":{h[:16]}" if h else "")
+        return f"{digest.get('error_class', '<unknown>')}" + (f":{h[:16]}" if h else "")
     except Exception:
-        return "<unnamed>"
+        return "<unknown>"
 
 
 __all__ = [
     "ENV_KEY",
     "ENV_KEY_FILE",
+    "ENV_REQUIRED",
     "MIN_KEY_BYTES",
     "SIZE_BUCKETS",
+    "KEY_ID_LABEL",
     "DIGEST_KEYS",
+    "NO_KEY_FIELDS",
+    "FAILED_DIGEST",
+    "ErrorDigestKeyError",
+    "coerce_key",
     "current_key",
     "digest_text",
     "error_digest",
+    "key_id",
+    "key_status",
+    "require_key_at_startup",
+    "safe_class",
     "short_tag",
     "size_bucket",
 ]

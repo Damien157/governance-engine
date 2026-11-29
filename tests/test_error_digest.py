@@ -2,7 +2,7 @@
 
 Damien's review of #36: ``sha256(str(exc))`` plus ``error_len`` is reversible
 for short or predictable text (a 6-digit code, a token with a known prefix).
-Every path now stores ``{error_class, error_size_bucket, error_hmac}`` with the
+Every path now stores ``{error_class, error_size_bucket, error_hmac, key_id}`` with the
 HMAC keyed by a sidecar-held key, or class + bucket only without a key.
 """
 from __future__ import annotations
@@ -72,7 +72,7 @@ class TestHelper(unittest.TestCase):
     def test_shape_and_buckets(self):
         for n, bucket in ((0, "<32"), (31, "<32"), (32, "<256"), (255, "<256"), (256, ">=256"), (5000, ">=256")):
             d = ed.error_digest(RuntimeError("x" * n), key=KEY)
-            self.assertEqual(set(d), {"error_class", "error_size_bucket", "error_hmac"})
+            self.assertEqual(set(d), {"error_class", "error_size_bucket", "error_hmac", "key_id"})
             self.assertEqual(d["error_size_bucket"], bucket)
             self.assertNotIn("error_len", d)
             self.assertNotIn("error_sha256", d)
@@ -102,7 +102,9 @@ class TestHelper(unittest.TestCase):
     def test_no_key_stores_no_hash_at_all(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             d = ed.error_digest(RuntimeError(CRAFTED))
-        self.assertEqual(set(d), {"error_class", "error_size_bucket"})
+        self.assertEqual(set(d), ed.NO_KEY_FIELDS)
+        self.assertIsNone(d["error_hmac"])
+        self.assertEqual(d["error_hmac_reason"], "no_key")
         self.assertNotIn(hashlib.sha256(CRAFTED.encode()).hexdigest(), json.dumps(d))
 
     def test_short_or_bad_key_fails_safe_to_no_hash(self):
@@ -111,7 +113,9 @@ class TestHelper(unittest.TestCase):
         for bad in ("abcd", "5a" * 31, "not-hex-and-short"):
             with mock.patch.dict(os.environ, {ed.ENV_KEY: bad}, clear=True):
                 d = ed.error_digest(RuntimeError("x"))
-            self.assertNotIn("error_hmac", d)
+            self.assertIsNone(d["error_hmac"])
+            self.assertEqual(d["error_hmac_reason"], "bad_key")
+            self.assertNotIn("key_id", d)
         logs = cap.text()
         for bad in ("abcd", "5a" * 31, "not-hex-and-short"):
             self.assertNotIn(bad, logs)
@@ -126,7 +130,7 @@ class TestHelper(unittest.TestCase):
         self.addCleanup(os.remove, path)
         with mock.patch.dict(os.environ, {ed.ENV_KEY_FILE: path}, clear=True):
             b = ed.error_digest(RuntimeError("boom"))
-        self.assertIn("error_hmac", b)
+        self.assertIsNotNone(b["error_hmac"])
         self.assertNotEqual(a["error_hmac"], b["error_hmac"])  # different key, different digest
 
     def test_key_never_appears_in_output_or_logs(self):
@@ -146,7 +150,7 @@ class TestHelper(unittest.TestCase):
             d = ed.error_digest(exc, key=KEY)
             self.assertIn(d["error_size_bucket"], ed.SIZE_BUCKETS)
             assert_no_fragments(self, json.dumps(d), f"digest of {type(exc).__name__[:12]}")
-        self.assertEqual(ed.error_digest(weird_cls("x"), key=KEY)["error_class"], "<unnamed>")
+        self.assertEqual(ed.error_digest(weird_cls("x"), key=KEY)["error_class"], "<invalid>")
         self.assertIn("error_size_bucket", ed.digest_text("X", b"bytes", key=KEY))  # type: ignore[arg-type]
 
     def test_chained_cause_is_not_read(self):
@@ -158,6 +162,125 @@ class TestHelper(unittest.TestCase):
         except RuntimeError as e:
             d = ed.error_digest(e, key=KEY)
         self.assertEqual(d, ed.error_digest(RuntimeError("generic"), key=KEY))
+
+
+# --------------------------------------------------------------------------- #
+# Hardening (fix/error-digest-hardening, Damien's review of #51)
+# --------------------------------------------------------------------------- #
+CLASS_NAME_SECRET = ("SECRET-" + CRAFTED) * 10  # run-time class name carrying a secret
+
+
+class TestHardening(unittest.TestCase):
+    # 1. key bytes vs str: converted once, HMAC produced for each, never a silent fallback
+    def test_str_and_bytes_keys_both_produce_an_hmac(self):
+        self.assertEqual(ed.current_key({ed.ENV_KEY: KEY_HEX}), KEY)
+        self.assertEqual(ed.current_key({ed.ENV_KEY: KEY}), KEY)  # raw bytes accepted
+        self.assertIsInstance(ed.current_key({ed.ENV_KEY: KEY_HEX}), bytes)
+        digests = [
+            ed.error_digest(RuntimeError("boom"), environ={ed.ENV_KEY: KEY_HEX}),
+            ed.error_digest(RuntimeError("boom"), environ={ed.ENV_KEY: KEY}),
+            ed.error_digest(RuntimeError("boom"), key=KEY_HEX),
+            ed.error_digest(RuntimeError("boom"), key=KEY),
+            ed.error_digest(RuntimeError("boom"), key=bytearray(KEY)),
+        ]
+        for d in digests:
+            self.assertEqual(set(d), ed.DIGEST_KEYS)
+            self.assertIsNotNone(d["error_hmac"])
+            self.assertNotIn("digest_failed", d)
+            self.assertEqual(d["error_class"], "RuntimeError")
+        self.assertEqual(len({d["error_hmac"] for d in digests}), 1)  # same key either way
+
+    def test_other_key_types_are_a_visible_misconfiguration(self):
+        for bad in (12345, 3.5, object(), ["5a"] * 32, "zz" * 32, "5a" * 31, "5" * 63):
+            d = ed.error_digest(RuntimeError("boom"), key=bad)
+            self.assertIsNone(d["error_hmac"], repr(type(bad)))
+            self.assertEqual(d["error_hmac_reason"], "bad_key")
+            self.assertNotIn("digest_failed", d)
+        for env in ({ed.ENV_KEY: 12345}, {ed.ENV_KEY: "not hex " * 10}):
+            self.assertEqual(ed.key_status(env), (None, "bad_key"))
+
+    # 2. visible fallback on internal failure
+    def test_internal_failure_is_visible_not_disguised(self):
+        with mock.patch.object(ed.hmac, "new", side_effect=RuntimeError("forced")):
+            d = ed.error_digest(RuntimeError("boom"), key=KEY)
+        self.assertEqual(d, {"error_class": "<unknown>", "error_size_bucket": "<unknown>", "digest_failed": True})
+        with mock.patch.object(ed, "size_bucket", side_effect=RuntimeError("forced")):
+            d2 = ed.digest_text("X", "y", key=KEY)
+        self.assertEqual(d2, ed.FAILED_DIGEST)
+        self.assertNotIn("<unnamed>", json.dumps([d, d2]))
+
+    # 3. missing key: null + reason; required mode fails at start-up
+    def test_missing_key_writes_null_with_reason(self):
+        d = ed.error_digest(RuntimeError("boom"), environ={})
+        self.assertEqual(d["error_hmac"], None)
+        self.assertEqual(d["error_hmac_reason"], "no_key")
+        d = ed.error_digest(RuntimeError("boom"), environ={ed.ENV_KEY_FILE: "/definitely/not/here"})
+        self.assertEqual(d["error_hmac_reason"], "bad_key")
+
+    def test_required_mode_fails_at_startup(self):
+        ed.require_key_at_startup({})  # not required: fine
+        ed.require_key_at_startup({ed.ENV_REQUIRED: "1", ed.ENV_KEY: KEY_HEX})  # required + good: fine
+        with self.assertRaisesRegex(ed.ErrorDigestKeyError, "missing"):
+            ed.require_key_at_startup({ed.ENV_REQUIRED: "1"})
+        bad = "abcdef0123"
+        with self.assertRaisesRegex(ed.ErrorDigestKeyError, "unusable") as cm:
+            ed.require_key_at_startup({ed.ENV_REQUIRED: "true", ed.ENV_KEY: bad})
+        self.assertNotIn(bad, str(cm.exception))
+        self.assertIn(ed.ENV_KEY, str(cm.exception))
+
+    def test_required_mode_blocks_stack_and_relay_startup(self):
+        from governed_stack.mail_relay import MailRelay
+
+        d = tempfile.mkdtemp()
+        cfg = {"db_path": os.path.join(d, "a.db"), "signing_key_path": os.path.join(d, "k.pem"), "log_level": 40}
+        crypto = CryptoEngine(private_key_path=None)
+        with mock.patch.dict(os.environ, {ed.ENV_REQUIRED: "1"}, clear=False):
+            os.environ.pop(ed.ENV_KEY, None)
+            os.environ.pop(ed.ENV_KEY_FILE, None)
+            with self.assertRaises(ed.ErrorDigestKeyError):
+                GovernedStack(config=cfg, crypto=crypto)
+            with self.assertRaises(ed.ErrorDigestKeyError):
+                MailRelay(config=None, provider=None, storage=None)  # type: ignore[arg-type]
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(ed.ENV_REQUIRED, None)
+            os.environ.pop(ed.ENV_KEY, None)
+            os.environ.pop(ed.ENV_KEY_FILE, None)
+            with self.assertRaises(ed.ErrorDigestKeyError):
+                GovernedStack(config={**cfg, "error_digest_required": True}, crypto=crypto)
+        with mock.patch.dict(os.environ, {ed.ENV_REQUIRED: "1", ed.ENV_KEY: KEY_HEX}, clear=False):
+            s = GovernedStack(config=cfg, crypto=crypto)
+            s.engine.storage.close()
+
+    # 4. class names
+    def test_safe_class_caps_length_and_characters(self):
+        self.assertEqual(ed.safe_class("RuntimeError"), "RuntimeError")
+        self.assertEqual(ed.safe_class("ProviderError.rejected"), "ProviderError.rejected")
+        self.assertEqual(ed.safe_class("A" * 64), "A" * 64)
+        for bad in ("A" * 65, "", "Foo:Bar", "Foo Bar", "x\ny", "<unnamed>", "Ünïcode", None, 7,
+                    CLASS_NAME_SECRET):
+            self.assertEqual(ed.safe_class(bad), "<invalid>", repr(bad)[:40])
+        weird = type(CLASS_NAME_SECRET, (Exception,), {})
+        d = ed.error_digest(weird(CRAFTED), key=KEY)
+        self.assertEqual(d["error_class"], "<invalid>")
+        blob = json.dumps(d)
+        assert_no_fragments(self, blob, "digest of run-time class")
+        self.assertNotIn("SECRET", blob)
+
+    # 5. key_id
+    def test_key_id_stable_and_changes_on_rotation(self):
+        import hmac as _hmac
+
+        k2 = bytes.fromhex("a5" * 32)
+        a = ed.error_digest(RuntimeError("boom"), key=KEY)
+        b = ed.error_digest(RuntimeError("other"), key=KEY)
+        c = ed.error_digest(RuntimeError("boom"), key=k2)
+        self.assertEqual(a["key_id"], b["key_id"])  # same key, stable id
+        self.assertNotEqual(a["key_id"], c["key_id"])  # rotation changes it
+        self.assertNotEqual(a["error_hmac"], c["error_hmac"])
+        self.assertEqual(a["key_id"], _hmac.new(KEY, b"governance-error-digest-key-id", hashlib.sha256).hexdigest()[:8])
+        self.assertNotEqual(a["key_id"], hashlib.sha256(KEY).hexdigest()[:8])  # not a raw hash of the key
+        self.assertEqual(len(a["key_id"]), 8)
+        self.assertNotIn("key_id", ed.error_digest(RuntimeError("boom"), environ={}))
 
 
 # --------------------------------------------------------------------------- #
@@ -321,6 +444,41 @@ class TestPaths(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(env["decision"], "BLOCK")
         self.assertIn("3dm_solver_error", env["reasons"])
         self.assertEqual(set(env["solver"]["error"]), ed.DIGEST_KEYS)
+
+    async def test_runtime_class_name_never_stored_or_logged(self):
+        weird = type(CLASS_NAME_SECRET, (Exception,), {})
+        for where in ("qp", "final_write"):
+            with self.subTest(path=where):
+                s = self.make_stack()
+                if where == "qp":
+                    def boom(intent):
+                        raise weird(CRAFTED)
+
+                    s._run_qp_step = boom
+                else:
+                    real_qp = s._run_qp_step
+
+                    def degraded(intent):
+                        out = real_qp(intent)
+                        out.update(status="cbf_only_after:unknown", feasible=True, fail_closed=False)
+                        return out
+
+                    s._run_qp_step = degraded
+                    real = s.engine.storage.log_decision
+                    calls = {"n": 0}
+
+                    def flaky(*a, **kw):
+                        calls["n"] += 1
+                        if calls["n"] >= 2:
+                            raise weird(CRAFTED)
+                        return real(*a, **kw)
+
+                    s.engine.storage.log_decision = flaky
+                env, logs, _ = await self.run_govern(s, CONTROL)
+                self.assertEqual(env["decision"], "BLOCK")
+                stored = json.dumps(env, default=str) + db_text(s.engine.storage.conn) + self.files_text()
+                self.assertNotIn("SECRET", stored + logs)
+                self.assertIn("<invalid>", json.dumps(env, default=str))
 
     async def test_govern_error_log(self):
         s = self.make_stack()

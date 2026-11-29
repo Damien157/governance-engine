@@ -6,8 +6,24 @@ Every path that used to keep exception text, or an unkeyed hash of it, now
 calls one helper and keeps only:
 
 ```json
-{"error_class": "RuntimeError", "error_size_bucket": "<32" | "<256" | ">=256", "error_hmac": "<hex>"}
+with a key:    {"error_class": "RuntimeError", "error_size_bucket": "<32" | "<256" | ">=256",
+                "error_hmac": "<hex>", "key_id": "<8 hex>"}
+no/bad key:    {"error_class": "...", "error_size_bucket": "...",
+                "error_hmac": null, "error_hmac_reason": "no_key" | "bad_key"}
+helper failed: {"error_class": "<unknown>", "error_size_bucket": "<unknown>", "digest_failed": true}
 ```
+
+## Key location is the security boundary (read this first)
+
+The HMAC only protects against brute force by someone who has the log but
+**not the key**. Until #44's separate containers and #45's forbidden-names
+check have landed, any process that can read `GOVERNANCE_ERROR_DIGEST_KEY`
+(or the file named by `GOVERNANCE_ERROR_DIGEST_KEY_FILE`) can read the key,
+including the agent process if it runs in the same environment. Anyone with
+both the key and the log can try every 6-digit code again. So today the
+brute-force protection depends entirely on the key being set only in the
+sidecar / stack / relay process and nowhere the agent can see it. Nothing in
+this repo enforces that yet.
 
 ## Why keyed, and why no length
 
@@ -26,7 +42,18 @@ Now:
   `__cause__`, `__context__` and tracebacks are never read. An exception whose
   `__str__` raises or returns non-text is digested as a fixed marker. The
   helper never raises.
-- Exception class names that don't look like identifiers become `<unnamed>`.
+- Exception class names are kept only if they are already 1-64 characters of
+  `[A-Za-z0-9_.]`; anything else becomes `<invalid>` as a whole. Replacing bad
+  characters or truncating was rejected on purpose: it would keep the
+  alphanumeric runs of a crafted run-time class name (e.g.
+  `type("SECRET-...", (Exception,), {})` would leave `SECRET_...`).
+  `ProviderError:<kind>` is now `ProviderError.<kind>` for that reason.
+- If the helper itself ever fails, the result says so (`digest_failed: true`,
+  `<unknown>` class and bucket) instead of looking like a real small error.
+- `key_id` is the first 8 hex of `HMAC-SHA256(key, b"governance-error-digest-key-id")`,
+  present whenever `error_hmac` is set. It's stable for a key and changes on
+  rotation, so "identical errors stopped matching" is explainable from the log.
+  It is not a hash of the key itself.
 
 ## Key
 
@@ -36,11 +63,22 @@ Now:
 | `GOVERNANCE_ERROR_DIGEST_KEY_FILE` | path to a file with at least 32 raw bytes, or hex |
 
 Generate one with `python -c "import secrets; print(secrets.token_hex(32))"`.
+Recommended file location for the sidecar: `/run/secrets/governance_error_digest_key`.
 
-**No key, or a short/unreadable one: fail safe.** The digest is class + bucket
-only, with no hash of any kind (never an unkeyed fallback). A one-time warning
-names the variable, never its value. The key never appears in a digest, a row,
-a log line or an error message.
+The key is converted to `bytes` exactly once (`key_status` / `coerce_key`):
+hex text is decoded, raw bytes are used as they are, and anything else (wrong
+type, non-hex text, under 32 bytes, unreadable file) is `bad_key`. It is never
+silently dropped.
+
+**No key, or a bad one: fail safe and visible.** The digest carries
+`"error_hmac": null` and `"error_hmac_reason": "no_key"` or `"bad_key"`, never
+an unkeyed hash. A one-time warning names the variable, never its value. The
+key never appears in a digest, a row, a log line or an error message.
+
+**Required mode.** Set `GOVERNANCE_ERROR_DIGEST_REQUIRED=1` (or stack config
+`error_digest_required: true`) in the sidecar. Then `GovernedStack(...)` and
+`MailRelay(...)` refuse to start with `ErrorDigestKeyError` when the key is
+missing or unusable; the message names the variables only.
 
 ## Who holds the key (#44 / #45)
 
@@ -51,9 +89,19 @@ agent process.
 - With #44's deployment (separate users/containers, sidecar with no agent
   access), set the key only in the sidecar's environment or mount the key file
   only into the sidecar container.
-- #45's tripwire refuses provider credentials in the agent process. When #45
-  lands, `GOVERNANCE_ERROR_DIGEST_KEY` / `_KEY_FILE` should be added to its
-  agent-forbidden list (follow-up; not changed here because #45 isn't merged).
+- #45's tripwire refuses provider credentials in the agent process, but its
+  name rules (provider prefixes such as `GMAIL_`, `SLACK_`) do **not** match
+  `GOVERNANCE_ERROR_DIGEST_KEY`. Change needed in #45 (not made here):
+  - `credential_guard.py`: add
+    `AGENT_FORBIDDEN_NAMES = frozenset({"GOVERNANCE_ERROR_DIGEST_KEY", "GOVERNANCE_ERROR_DIGEST_KEY_FILE"})`
+    and flag `name.upper() in AGENT_FORBIDDEN_NAMES` in `find_raw_credentials`
+    (non-empty value, name only in the error).
+  - `find_credential_files`: flag readable entries in `SECRET_DIRS` whose
+    normalised name starts with `GOVERNANCE_ERROR_DIGEST_KEY` (covers
+    `/run/secrets/governance_error_digest_key`), and the path named by
+    `GOVERNANCE_ERROR_DIGEST_KEY_FILE` if it is readable, by path only.
+  - Lint: `error_digest.key_status` reads `os.environ` through a variable;
+    it should go on #45's reviewed list (it reads only `GOVERNANCE_*` names).
 - In a single-process dev setup where the agent runs the stack in-process, the
   agent can read the key. That's the same limit #45 documents: the HMAC then
   protects copies of the log (backups, shared DBs, exported files), not the
