@@ -3,11 +3,13 @@
 
     # publish (anchor key from GOVERNANCE_ANCHOR_SIGNING_KEY / _FILE; witness host only)
     audit_anchor.py publish --db audit.db --rekor-receipts receipts/ --audit-pubkey audit_pub.pem
-    # verify offline from saved receipts + pinned Rekor key + an off-box reference receipt
+    # verify: saved receipts + pinned Rekor key + a FRESH Rekor query for the
+    # newest entry signed by the anchor key (the rollback reference)
     audit_anchor.py verify --db audit.db --rekor-receipts receipts/ \\
-        --anchor-pubkey anchor_pub.pem --audit-pubkey audit_pub.pem --rekor-reference latest.json
-    # ...or fetch the reference from Rekor (online lookup by anchor public key)
-    audit_anchor.py verify ... --rekor-fetch-reference
+        --anchor-pubkey anchor_pub.pem --audit-pubkey audit_pub.pem --rekor-fetch-reference
+    # offline: no query; rollback detection is reported as not performed
+    # (a --rekor-reference file is still checked but is never fresh)
+    audit_anchor.py verify ... --offline [--rekor-reference latest.json]
 
 Exit codes: 0 OK, 1 FAIL (any verifier reason, unreachable store, any
 error), 2 usage. ``--sink-file`` is a local JSONL sink for tests/demos (not
@@ -66,6 +68,9 @@ def main(argv: list[str] | None = None) -> int:
             r = sp.add_mutually_exclusive_group()
             r.add_argument("--rekor-reference", type=Path)
             r.add_argument("--rekor-fetch-reference", action="store_true")
+            sp.add_argument("--offline", action="store_true",
+                            help="no Rekor query: rollback detection is NOT performed "
+                                 "(reported in rollback_check / warnings)")
         else:
             sp.add_argument("--heartbeat", action="store_true")
     try:
@@ -91,11 +96,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "verify":
             if args.rekor_receipts:
                 ref = None
+                source = None
                 if args.rekor_reference:
                     ref = json.loads(args.rekor_reference.read_text())
                 elif args.rekor_fetch_reference:
-                    ref = RekorClient(args.rekor_url).latest_receipt_for_key(anchor_v.public_pem)
-                rekor = RekorCheck(rekor_public_pem=rekor_pem, reference_receipt=ref)
+                    source = RekorClient(args.rekor_url)
+                rekor = RekorCheck(rekor_public_pem=rekor_pem, reference_source=source,
+                                   reference_receipt=ref, offline=args.offline)
             res = verify_with_sink(
                 str(args.db), sink,
                 anchor_verifier=anchor_v, audit_verifier=audit_v, chain_id=args.chain_id,
@@ -113,7 +120,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(res, indent=2, sort_keys=True, default=str))
     else:
-        print(f"{args.cmd}: {'OK' if res['valid'] else 'FAIL'} " + " ".join(res.get("reasons", [])))
+        print(f"{args.cmd}: {'OK' if res['valid'] else 'FAIL'} " + " ".join(res.get("reasons", []))
+              + "".join(f" WARNING:{w}" for w in res.get("warnings", [])))
     return 0 if res["valid"] else 1
 
 

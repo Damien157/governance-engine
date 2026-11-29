@@ -27,10 +27,13 @@ Sinks, strongest first (see docs/AUDIT_ANCHORING.md):
 Plus ``LocalAppendOnlyFileSink`` (tests only, not WORM) and ``HttpsPostSink``
 (UNTESTED-LIVE skeleton).
 
-Rollback reference: with Rekor, the verifier needs the newest anchor's receipt
-from Rekor (``RekorClient.latest_receipt_for_key``) or handed to it from off
-the host. Local receipt files are a cache of proofs and are never trusted as
-the rollback reference.
+Rollback reference: with Rekor, the verifier queries Rekor itself at verify
+time (``RekorCheck.reference_source``, a ``RekorClient``) for the newest entry
+signed by the anchor key. Local receipt files, and any receipt handed over as
+a file, are a cache of proofs and are never trusted as the rollback reference:
+without a fresh query the result says rollback detection was not performed
+(``rollback:reference_not_fresh``). Offline mode cannot detect a rollback that
+also deleted or rolled back the stored receipts.
 """
 
 from __future__ import annotations
@@ -572,7 +575,7 @@ class RekorAnchorSink(AnchorSink):
     and saves ``{anchor record + "rekor": receipt}`` under ``receipts_dir``.
     ``read_all`` returns those saved receipts: an offline cache of proofs. It
     is NOT the rollback reference (the agent could roll the folder back); the
-    verifier gets that from Rekor itself (``RekorCheck.reference_receipt``).
+    verifier gets that from Rekor itself (``RekorCheck.reference_source``).
     """
 
     claims_worm = True
@@ -856,23 +859,41 @@ def _result(cid: str, anchor_verifier: Any) -> Dict[str, Any]:
         "unanchored_rows": None,
         "anchor_key_id": getattr(anchor_verifier, "key_id", None),
         "anchor_key_is_audit_key": None,
+        "rollback_check": None,
+        "rollback_reference_log_index": None,
+        "warnings": [],
     }
 
 
 @dataclass
 class RekorCheck:
-    """Rekor settings for the verifier (all offline).
+    """Rekor settings for the verifier.
 
-    ``reference_receipt``: the newest anchor's Rekor receipt, fetched from
-    Rekor (``RekorClient.latest_receipt_for_key``) or handed over from off the
-    host. Rekor's logIndex / tree size only grow, so this is the rollback
-    reference; local receipt files never are. Missing reference fails closed
-    unless ``require_reference=False``.
+    ``reference_source``: a ``RekorClient``. At verify time the verifier asks
+    Rekor for the newest entry signed by the anchor key
+    (``latest_receipt_for_key``) and verifies it against the pinned Rekor key.
+    That fresh query is the only rollback reference: Rekor's global logIndex
+    only grows and lives off the agent's host. A fetch failure fails closed
+    (``rollback:reference_unavailable:<Type>``).
+
+    ``reference_receipt``: a receipt handed over as data (e.g. a file). It is
+    still checked, so it can only add reasons, but it is **not fresh**: an
+    attacker who rolls back the host can roll that file back too. Without a
+    fresh query the verifier adds ``rollback:reference_not_fresh`` and fails,
+    unless ``offline=True``.
+
+    ``offline=True``: no Rekor query. The result is not failed for that, but
+    it says so: ``rollback_check="not_performed"`` (or
+    ``"stale_reference_only"``) and a ``rollback:reference_not_fresh``
+    warning. Offline mode cannot detect a rollback that also deleted or rolled
+    back the stored receipts. The other Rekor checks (every anchor has a
+    receipt that verifies offline, ordering) still run.
     """
 
     rekor_public_pem: bytes
+    reference_source: Optional[Any] = None
     reference_receipt: Optional[Dict[str, Any]] = None
-    require_reference: bool = True
+    offline: bool = False
 
 
 def _check_rekor(
@@ -880,43 +901,96 @@ def _check_rekor(
     hashes: Sequence[str],
     anchor_verifier: Any,
     rc: RekorCheck,
+    info: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
-    from .rekor_anchor import verify_receipt
+    from .rekor_anchor import RekorClient, global_log_index, verify_receipt
 
+    info = {} if info is None else info
+    warnings: List[str] = info.setdefault("warnings", [])
     try:
         akey = AnchorPublicKey(anchor_verifier.public_pem)
     except Exception:
         return ["rekor_anchor_key_not_p256"]
     reasons: List[str] = []
     last_index = -1
+    last_head: Optional[str] = None
     for i, rec in enumerate(mine):
         receipt = rec.get("rekor")
         if receipt is None:
             reasons.append(f"rekor_receipt_missing:{i}")
             continue
+        # Global logIndex (top level), never the shard-local proof index.
+        idx = global_log_index(receipt)
+        if idx is None:
+            reasons.append(f"rekor_receipt_index_unparseable:{i}")
+            continue
         bad, _ = verify_receipt(receipt, anchor_key=akey, rekor_public_pem=rc.rekor_public_pem,
                                 expected_digest=rec["chain_head_hash"])
         reasons.extend(f"rekor_receipt_invalid:{i}:{r}" for r in bad)
         if not bad:
-            idx = int(receipt["logIndex"])
             if idx <= last_index:
                 reasons.append(f"rekor_order_regressed:{i}")
-            last_index = max(last_index, idx)
-    ref = rc.reference_receipt
-    if ref is None:
-        if rc.require_reference:
-            reasons.append("rekor_reference_missing")
+            if idx > last_index:
+                last_index, last_head = idx, rec["chain_head_hash"]
+
+    # --- the rollback reference: a fresh Rekor query, never local data -------
+    fresh = False
+    ref: Optional[Dict[str, Any]] = None
+    if rc.reference_source is not None and not rc.offline:
+        if not isinstance(rc.reference_source, RekorClient):
+            reasons.append("rollback:reference_source_not_rekor_client")
+            info["rollback_check"] = "reference_unavailable"
+            return reasons
+        try:
+            ref = rc.reference_source.latest_receipt_for_key(akey.public_pem)
+        except Exception as e:
+            reasons.append(f"rollback:reference_unavailable:{type(e).__name__}")
+            info["rollback_check"] = "reference_unavailable"
+            return reasons
+        fresh = True
+        if ref is None:
+            info["rollback_check"] = "fresh_reference"
+            if last_index >= 0:
+                # We hold Rekor-signed receipts but Rekor's index shows none.
+                reasons.append("rollback:reference_empty_on_rekor")
+            return reasons
+    else:
+        ref = rc.reference_receipt
+        info["rollback_check"] = "stale_reference_only" if ref is not None else "not_performed"
+        if rc.offline:
+            warnings.append("rollback:reference_not_fresh")
+        else:
+            reasons.append("rollback:reference_not_fresh")
+            if ref is None:
+                reasons.append("rekor_reference_missing")
+        if ref is None:
+            return reasons
+
+    # Fail-closed parse first: a missing key, None, bool, str, float or a
+    # negative value is never an index.
+    ref_index = global_log_index(ref)
+    if ref_index is None:
+        reasons.append("rollback:reference_unparseable")
         return reasons
     bad, ref_head = verify_receipt(ref, anchor_key=akey, rekor_public_pem=rc.rekor_public_pem,
                                    expected_digest=None)
     if bad or ref_head is None:
         reasons.extend(f"rekor_reference_invalid:{r}" for r in bad or ["no_digest"])
         return reasons
-    ref_index = int(ref["logIndex"])
+    if fresh:
+        info["rollback_check"] = "fresh_reference"
+    info["rollback_reference_log_index"] = ref_index
     if ref_index > last_index:
         # Rekor has a newer anchor than anything the local receipts show:
         # receipts (and probably the DB) were rolled back.
         reasons.append(f"rollback:rekor_reference_ahead:{last_index}<{ref_index}")
+    if ref_index == last_index and ref_head != last_head:
+        # Same global index, different head: a fork (or a swapped receipt).
+        reasons.append(f"rollback:fork_same_index:{ref_index}")
+    if ref_index < last_index:
+        # A Rekor-signed local receipt is newer than "the latest" Rekor
+        # returned: the reference is not the newest entry, so it cannot vouch.
+        reasons.append(f"rollback:reference_behind_local:{ref_index}<{last_index}")
     if ref_head != GENESIS_HASH and ref_head not in hashes:
         reasons.append("rollback:reference_head_not_in_local_chain")
     return reasons
@@ -947,9 +1021,11 @@ def verify_against_anchors(
     rows, forks); no anchor is past the end of the chain (truncation /
     rollback); >= ``min_anchors`` anchors; at most ``max_unanchored_rows``
     rows after the last anchor; optional ``max_anchor_age_s``; and with
-    ``rekor``: every anchor has a receipt that verifies offline and the
-    off-box reference is not ahead of the local state. Any exception becomes
-    ``verifier_error:<Type>``.
+    ``rekor``: every anchor has a receipt that verifies offline and a fresh
+    Rekor query (``RekorCheck.reference_source``) shows no newer anchor, no
+    fork at the same global logIndex and a head that is in the local chain.
+    ``rollback_check`` in the result says whether that fresh check ran. Any
+    exception becomes ``verifier_error:<Type>``.
     """
     cid = chain_id or os.path.basename(str(db_path))
     out = _result(cid, anchor_verifier)
@@ -978,7 +1054,7 @@ def verify_against_anchors(
 
         reasons.extend(compare_chain_to_anchors(snap.hashes, mine))
         if rekor is not None:
-            reasons.extend(_check_rekor(mine, snap.hashes, anchor_verifier, rekor))
+            reasons.extend(_check_rekor(mine, snap.hashes, anchor_verifier, rekor, out))
 
         if mine:
             last = mine[-1]

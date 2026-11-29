@@ -3,7 +3,8 @@
 Each case undoes one fix (patches: exact (old, new) pairs, each anchor must
 occur exactly once) and names the tests that must go RED. Cases come from the
 error-digest PRs: #51 (keyed digest on every path), #52 (hardening), #53
-(class allowlist) and the sqlite3 allowlist follow-up. When a fix's code moves,
+(class allowlist), the sqlite3 allowlist follow-up, and the Rekor rollback-check
+hardening that followed #56 (Damien's review t210u). When a fix's code moves,
 update its anchor here; a stale anchor fails loudly, it is never skipped.
 """
 from __future__ import annotations
@@ -17,6 +18,9 @@ RELAY = "src/governed_stack/mail_relay_providers.py"
 T = "tests/test_error_digest.py::"
 FINAL = "tests/test_audit_final_decision.py::TestAuditFinalDecision::"
 MAIL = "tests/test_mail_relay.py::TestCraftedErrorText::"
+AA = "src/governed_stack/audit_anchor.py"
+RA = "src/governed_stack/rekor_anchor.py"
+R = "tests/test_audit_anchor_rekor.py::"
 JUDGE = "src/governed_stack/bio_semantic_judge.py"
 MAILBIO = "src/governed_stack/mail_bio.py"
 PLAINMAIL = "src/governed_stack/mail.py"
@@ -168,6 +172,54 @@ def error_digest"""),),
     dict(id="sqlite-safe-class", title="sqlite3 names dropped from safe_class", file=ED,
          patches=((" or name in STDLIB_EXCEPTION_NAMES:\n", ":  # MUTATION\n"),),
          tests=(T + "TestSqliteAllowlist::test_real_sqlite_classes_are_labelled",)),
+    # ---- Rekor rollback-check hardening (follow-up to #56) ----------------
+    dict(id="rb-parse-bool", title="logIndex parse accepts bool (int(True)==1)", file=RA,
+         patches=(("    if isinstance(value, bool):\n        return None\n", ""),),
+         tests=(R + "test_parse_log_index_rejects_bool",
+                R + "test_bool_index_that_still_verifies_is_rejected")),
+    dict(id="rb-parse-negative", title="logIndex parse accepts negatives", file=RA,
+         patches=(("    if value < 0:\n        return None\n", ""),),
+         tests=(R + "test_parse_log_index_rejects_negative",)),
+    dict(id="rb-ref-unparseable", title="reference index back to raw int(ref['logIndex'])", file=AA,
+         patches=(("    ref_index = global_log_index(ref)\n    if ref_index is None:\n",
+                   "    ref_index = int(ref[\"logIndex\"])  # MUTATION\n    if ref_index is None:\n"),),
+         tests=(R + "test_reference_index_unparseable_fails_closed",)),
+    dict(id="rb-receipt-strict", title="receipt_from_response back to int()", file=RA,
+         patches=(('"logIndex": _strict_index(e["logIndex"]),  # global',
+                   '"logIndex": int(e["logIndex"]),  # MUTATION'),),
+         tests=(R + "test_receipt_from_response_rejects_bool_or_negative_index",)),
+    dict(id="rb-not-fresh", title="handed-over/local reference accepted as fresh", file=AA,
+         patches=(("            reasons.append(\"rollback:reference_not_fresh\")\n", ""),),
+         tests=(R + "test_handed_over_reference_is_not_fresh",
+                R + "test_reference_file_rolled_back_with_the_log")),
+    dict(id="rb-fetch-failure", title="fresh fetch failure falls back to no check", file=AA,
+         patches=(("            reasons.append(f\"rollback:reference_unavailable:{type(e).__name__}\")\n", ""),),
+         tests=(R + "test_fresh_reference_fetch_failure_fails_closed",)),
+    dict(id="rb-source-type", title="any object with latest_receipt_for_key is a fresh source", file=AA,
+         patches=(("        if not isinstance(rc.reference_source, RekorClient):\n",
+                   "        if False:  # MUTATION\n"),),
+         tests=(R + "test_reference_source_must_be_a_rekor_client",)),
+    dict(id="rb-empty-on-rekor", title="Rekor showing no entries passes", file=AA,
+         patches=(("                reasons.append(\"rollback:reference_empty_on_rekor\")\n",
+                   "                pass  # MUTATION\n"),),
+         tests=(R + "test_rekor_shows_no_entries_but_receipts_exist",)),
+    dict(id="rb-behind-local", title="reference older than a local receipt passes", file=AA,
+         patches=(('        reasons.append(f"rollback:reference_behind_local:{ref_index}<{last_index}")\n',
+                   "        pass  # MUTATION\n"),),
+         tests=(R + "test_reference_behind_local_receipts_fails",)),
+    dict(id="rb-local-shard-index", title="local side uses the shard-local proof index", file=AA,
+         patches=(("        idx = global_log_index(receipt)\n",
+                   "        idx = global_log_index(receipt.get(\"inclusionProof\"))  # MUTATION\n"),),
+         tests=(R + "test_global_index_used_after_shard_rotation",)),
+    dict(id="rb-ref-shard-index", title="reference side uses the shard-local proof index", file=AA,
+         patches=(("    ref_index = global_log_index(ref)\n",
+                   "    ref_index = global_log_index(ref.get(\"inclusionProof\"))  # MUTATION\n"),),
+         tests=(R + "test_global_index_used_after_shard_rotation",
+                R + "test_rollback_across_shard_rotation_detected")),
+    dict(id="rb-fork-same-index", title="same index, different head not flagged", file=AA,
+         patches=(("    if ref_index == last_index and ref_head != last_head:\n",
+                   "    if False:  # MUTATION\n"),),
+         tests=(R + "test_fork_same_index_detected",)),
     # ---- bio pipeline (#55: combines #48 + #49) -----------------------------
     dict(id="bio-strictest-wins", title="normalised stages skipped unless raw is ALLOW (#48 bug)",
          file=JUDGE,
