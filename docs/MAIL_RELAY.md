@@ -60,7 +60,11 @@ after the call), and every completion with `outcome_unknown`
 (`why: provider_outcome_unknown`). Each one is reported as
 `status: outcome_unknown, action: check_drafts_manually`. It is **never**
 treated as "nothing happened". A completion row only clears a pre-row when
-its `attempt_id`, `pending_entry_id` and `pending_entry_hash` all match.
+its `attempt_id`, `pending_entry_id` and `pending_entry_hash` all match the
+**earliest** pre-row for that attempt. More than one pre-row for an
+`attempt_id` is flagged `duplicate_start_row` (the earliest is kept, so a
+forged later row cannot hide it), and more than one valid completion is
+flagged `duplicate_completion_row`. `why` is the first reason, `whys` all.
 
 Used by:
 - `MailRelay.run()`: never uploads a draft whose (governed entry, subject
