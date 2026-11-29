@@ -88,18 +88,64 @@ The anchor record itself is also signed with the anchor key.
 The Rekor key is pinned in `config/rekor/rekor.sigstore.dev.pub`. Its sha256(DER) is the
 Sigstore log ID `c0d23d6a…801d`. Production should take it from the Sigstore TUF trusted root.
 
-**Rollback reference: Rekor, never the local host.** Rekor `logIndex` and tree size only grow and
-live off-box. The verifier needs the newest anchor's receipt, either fetched from Rekor
-(`RekorClient.latest_receipt_for_key`, CLI `--rekor-fetch-reference`) or handed over from off the
-host (CLI `--rekor-reference`). It verifies that receipt offline and fails if:
-- local receipts stop at a lower `logIndex`: `rollback:rekor_reference_ahead`;
-- the referenced head is not in the local chain: `rollback:reference_head_not_in_local_chain`.
+**Rollback reference: a fresh Rekor query, never the local host.** Rekor's global `logIndex`
+only grows and lives off-box. At verify time the verifier asks Rekor itself for the newest entry
+signed by the anchor key (`RekorCheck(reference_source=RekorClient(...))`, which calls
+`RekorClient.latest_receipt_for_key`; CLI `--rekor-fetch-reference`). It verifies that entry
+against the pinned Rekor key and fails if:
+- local receipts stop at a lower global `logIndex`: `rollback:rekor_reference_ahead`;
+- the reference has the **same** global `logIndex` as the newest local receipt but a different
+  head (a fork): `rollback:fork_same_index`;
+- the referenced head is not in the local chain (truncated or forked):
+  `rollback:reference_head_not_in_local_chain`;
+- a Rekor-signed local receipt is newer than what Rekor returned as "the latest", so the
+  reference cannot vouch for the newest state: `rollback:reference_behind_local`;
+- Rekor shows no entries for the key although we hold Rekor-signed receipts:
+  `rollback:reference_empty_on_rekor`;
+- the query fails (network, bad response): `rollback:reference_unavailable:<Type>`;
+- the source is not a `RekorClient` (for example something reading a local file):
+  `rollback:reference_source_not_rekor_client`;
+- the reference's `logIndex` is missing, `None`, a bool (`int(True)` is 1), a string, a float or
+  negative: `rollback:reference_unparseable`. Parsing never crashes; local receipts with such an
+  index give `rekor_receipt_index_unparseable:<i>`.
 
-A missing reference fails closed (`rekor_reference_missing`). Local receipt files are only a
-proof cache. `test_rollback_old_db_and_old_receipt_cache_fails` restores an old DB, its #35
-anchor and the old receipt cache together:
-- locally, everything is consistent;
-- against Rekor, verification fails.
+**Why the source matters.** If the reference is read from a local file, an attacker who rolls
+back the log rolls back that file too, and both comparisons pass
+(`test_reference_file_rolled_back_with_the_log`). So a reference handed over as data
+(`reference_receipt`, CLI `--rekor-reference`) is still checked, but it is never fresh: the
+verifier adds `rollback:reference_not_fresh` and fails.
+
+**Offline mode** (`RekorCheck(offline=True)`, CLI `--offline`) makes no Rekor query. Receipts are
+still verified offline against the pinned Rekor key, but **offline mode cannot detect a rollback
+that also deleted or rolled back the stored receipts.** The result says so rather than passing
+quietly: `rollback_check` is `"not_performed"` (or `"stale_reference_only"` with a handed-over
+receipt) and `warnings` contains `rollback:reference_not_fresh`. Only `rollback_check ==
+"fresh_reference"` means rollback detection against Rekor ran.
+
+**Index kinds.** A Rekor entry's top-level `logIndex` is global and keeps growing across shards;
+`verification.inclusionProof.logIndex` is the index within one shard's tree and is used only for
+the Merkle proof. Receipts store both; every rollback comparison uses the global one on both sides
+(`rekor_anchor.global_log_index`). The tests use a fake Rekor whose global and shard indexes
+differ, including after a shard rotation (`test_global_index_used_after_shard_rotation`,
+`test_rollback_across_shard_rotation_detected`).
+
+Local receipt files are only a proof cache. `test_rollback_old_db_and_old_receipt_cache_fails`
+restores an old DB, its #35 anchor and the old receipt cache together:
+- locally, and in offline mode, everything is consistent (offline reports
+  `rollback_check="not_performed"`);
+- against a fresh Rekor query, verification fails.
+
+**Limits of the fresh query.** `latest_receipt_for_key` uses Rekor v1's search index
+(`POST /api/v1/index/retrieve`) and then fetches each entry. Rekor's OpenAPI spec marks that
+endpoint deprecated, "EXPERIMENTAL", "best effort only" and says results "may be incomplete"; it
+is not covered by the log's signed guarantees. Rekor v2 removed the search index entirely (Sigstore
+plans a separate verifiable-index service). Consequences:
+- a lagging or incomplete index shows up as `reference_behind_local` or
+  `reference_empty_on_rekor` and fails closed, but an index that omits only entries newer than
+  every local receipt cannot be told apart from "no newer anchor" by this query alone;
+- every returned UUID is fetched, so the cost grows with the number of anchors;
+- the live by-key lookup worked in the 2026-11-29 smoke test, but a durable reference needs an
+  index we can trust (for example a monitor that follows the log, or the planned Sigstore index).
 
 Universe's suggestion of a persisted "last verified checkpoint" file is deliberately **not**
 used. Per Damien, a rollback can roll that file back too.
@@ -140,12 +186,12 @@ pinned public key.
 | `anchor_head_mismatch`, `fork_after_anchor` | rewritten / re-signed history; a second chain from an anchored prefix |
 | `anchor_fork:*` | divergent anchors in the store |
 | `truncated_past_anchor` | tail truncated past an anchor |
-| `rollback:*` | restored older copy (locally: `local_head_is_anchor`; Rekor: `rekor_reference_ahead`, `reference_head_not_in_local_chain`) |
+| `rollback:*` | restored older copy (locally: `local_head_is_anchor`; Rekor: `rekor_reference_ahead`, `fork_same_index`, `reference_head_not_in_local_chain`, `reference_behind_local`, `reference_empty_on_rekor`); reference problems: `reference_not_fresh`, `reference_unavailable`, `reference_unparseable`, `reference_source_not_rekor_client` |
 | `local_anchor:*` | rows deleted **after the last checkpoint**, caught by the #35 head anchor |
 | `unanchored_rows:k>max` | rows after the last anchor beyond `max_unanchored_rows` (default 0) |
 | `rows_invalid`, `chain_link_broken` | row edits (incl. v2 `metadata` / `policy_reasons`), other keys |
 | `rekor_receipt_missing` / `rekor_receipt_invalid:*` / `rekor_order_regressed` | missing, swapped or forged receipts |
-| `rekor_reference_missing` / `rekor_reference_invalid:*` | no or forged off-box reference |
+| `rekor_reference_missing` / `rekor_reference_invalid:*` / `rekor_receipt_index_unparseable` | no or forged off-box reference; local receipt with a bad `logIndex` |
 | `anchor_store_unreachable:*` | store down, git timeout or missing binary, corrupt listing or receipts |
 | `missing_anchors`, `anchor_bad_signature`, `anchor_link_broken`, `anchor_stale`, `shared_key:*`, `verifier_error:*` | as named |
 

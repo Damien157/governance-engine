@@ -33,6 +33,7 @@ from governed_stack.anchor_key import (
 from governed_stack.key_providers import LocalPEMKeyProvider
 from governed_stack.rekor_anchor import (
     RekorClient,
+    parse_log_index,
     RekorError,
     build_hashedrekord,
     load_pinned_rekor_key,
@@ -86,6 +87,16 @@ class _Resp(io.BytesIO):
         return False
 
 
+class _FakeReq:
+    def __init__(self, method, path, doc):
+        self.full_url = "https://rekor.test" + path
+        self.data = json.dumps(doc).encode()
+        self._m = method
+
+    def get_method(self):
+        return self._m
+
+
 class FakeRekor:
     """Minimal Rekor v1 API: entries, index/retrieve, get entry."""
 
@@ -99,22 +110,49 @@ class FakeRekor:
         self.hint = _h(der)[:4]
         self.leaves, self.entries, self.by_key = [], {}, {}
         self.base, self.t, self.down, self.requests = base_index, 1_800_000_000, False, []
+        self.shards = []  # frozen (leaves, base) of earlier shards
+
+    def rotate_shard(self):
+        """Start a new shard (tree): shard-local indexes restart at 0 while the
+        global logIndex keeps growing, as on rekor.sigstore.dev."""
+        n = len(self.shards)
+        self.shards.append((self.leaves, self.base))
+        for u, (body, idx, it, shard) in list(self.entries.items()):
+            if shard is None:
+                self.entries[u] = (body, idx, it, n)
+        self.base, self.leaves = self.base + len(self.leaves), []
+
+    def equivocate(self, uuid, doc):
+        """Misbehaving log: put a different entry at the same index as
+        ``uuid`` (same global logIndex, validly signed) and make the by-key
+        search return it instead."""
+        _, idx, it, shard = self.entries[uuid]
+        body = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+        leaf = _h(b"\x00" + body)
+        assert shard is None
+        self.leaves[idx] = leaf
+        new = "0123456789abcdef" + leaf.hex()
+        self.entries[new] = (body, idx, it, None)
+        pk = doc["spec"]["signature"]["publicKey"]["content"]
+        self.by_key[pk] = [new if u == uuid else u for u in self.by_key[pk]]
+        return new
 
     def _sign(self, msg: bytes) -> bytes:
         return self.key.sign(msg, ec.ECDSA(hashes.SHA256()))
 
     def _entry(self, uuid):
-        body, idx, it = self.entries[uuid]
+        body, idx, it, shard = self.entries[uuid]
+        all_leaves, base = (self.leaves, self.base) if shard is None else self.shards[shard]
         size = idx + 1  # proof against the tree as of integration
-        leaves = self.leaves[:size]
+        leaves = all_leaves[:size]
         root = _mth(leaves)
         text = f"fake.rekor - 42\n{size}\n{base64.b64encode(root).decode()}\n"
         note = text + "\n\u2014 fake.rekor " + base64.b64encode(self.hint + self._sign(text.encode())).decode() + "\n"
         b64 = base64.b64encode(body).decode()
         set_payload = json.dumps({"body": b64, "integratedTime": it, "logID": self.log_id,
-                                  "logIndex": self.base + idx}, sort_keys=True, separators=(",", ":"))
+                                  "logIndex": base + idx}, sort_keys=True, separators=(",", ":"))
         return {uuid: {
-            "body": b64, "integratedTime": it, "logID": self.log_id, "logIndex": self.base + idx,
+            "body": b64, "integratedTime": it, "logID": self.log_id, "logIndex": base + idx,
             "verification": {
                 "inclusionProof": {"logIndex": idx, "rootHash": root.hex(), "treeSize": size,
                                    "hashes": [p.hex() for p in _path(idx, leaves)], "checkpoint": note},
@@ -134,7 +172,7 @@ class FakeRekor:
             self.leaves.append(leaf)
             self.t += 10
             uuid = "0123456789abcdef" + leaf.hex()
-            self.entries[uuid] = (body, idx, self.t)
+            self.entries[uuid] = (body, idx, self.t, None)
             pk = doc["spec"]["signature"]["publicKey"]["content"]
             self.by_key.setdefault(pk, []).append(uuid)
             return _Resp(json.dumps(self._entry(uuid)).encode(), 201)
@@ -198,13 +236,18 @@ def _publisher(db, sink, anchor_key, audit_key):
     return aa.AnchorPublisher(str(db), sink, anchor_key, _pub(audit_key), chain_id="c1")
 
 
-def _verify(db, sink, anchor_key, audit_key, rekor, reference="latest", **kw):
-    if reference == "latest":
-        reference = _client(rekor).latest_receipt_for_key(anchor_key.public_pem)
+def _verify(db, sink, anchor_key, audit_key, rekor, reference="fresh", offline=False, **kw):
+    """reference="fresh": the verifier queries (fake) Rekor itself. A dict is
+    a handed-over receipt (never fresh); None: no reference at all."""
+    if reference == "fresh":
+        rc = aa.RekorCheck(rekor_public_pem=rekor.pub_pem, reference_source=_client(rekor),
+                           offline=offline)
+    else:
+        rc = aa.RekorCheck(rekor_public_pem=rekor.pub_pem, reference_receipt=reference,
+                           offline=offline)
     return aa.verify_with_sink(
         str(db), sink, anchor_verifier=AnchorPublicKey(anchor_key.public_pem),
-        audit_verifier=_pub(audit_key), chain_id="c1",
-        rekor=aa.RekorCheck(rekor_public_pem=rekor.pub_pem, reference_receipt=reference), **kw)
+        audit_verifier=_pub(audit_key), chain_id="c1", rekor=rc, **kw)
 
 
 def _has(res, prefix):
@@ -314,9 +357,15 @@ def test_rekor_happy_path_and_offline(tmp_path, rekor, anchor_key, audit_key):
     assert len(files) == 2
     saved = json.loads((tmp_path / "receipts" / files[-1]).read_text())
     assert {"uuid", "logIndex", "integratedTime", "inclusionProof", "signedEntryTimestamp"} <= set(saved["rekor"])
-    rekor.down = True  # verifier is offline: no lookups
-    res = _verify(db, sink, anchor_key, audit_key, rekor, reference=ref)
+    res = _verify(db, sink, anchor_key, audit_key, rekor)
     assert res["valid"], res
+    assert res["rollback_check"] == "fresh_reference" and res["warnings"] == []
+    assert res["rollback_reference_log_index"] == ref["logIndex"]
+    rekor.down = True  # explicit offline mode: no lookups, and it says so
+    res = _verify(db, sink, anchor_key, audit_key, rekor, reference=ref, offline=True)
+    assert res["valid"], res
+    assert res["rollback_check"] == "stale_reference_only"
+    assert res["warnings"] == ["rollback:reference_not_fresh"]
 
 
 def test_rollback_old_db_and_old_receipt_cache_fails(tmp_path, rekor, anchor_key, audit_key):
@@ -346,8 +395,11 @@ def test_rollback_old_db_and_old_receipt_cache_fails(tmp_path, rekor, anchor_key
     loose = aa.verify_with_sink(
         str(db), sink, anchor_verifier=AnchorPublicKey(anchor_key.public_pem),
         audit_verifier=_pub(audit_key), chain_id="c1",
-        rekor=aa.RekorCheck(rekor_public_pem=rekor.pub_pem, require_reference=False))
-    assert loose["valid"]  # ...which is why the local cache is never the reference
+        rekor=aa.RekorCheck(rekor_public_pem=rekor.pub_pem, offline=True))
+    # ...which is why the local cache is never the reference. Offline mode
+    # cannot see this rollback, and the result says so instead of passing quietly.
+    assert loose["valid"] and loose["rollback_check"] == "not_performed"
+    assert loose["warnings"] == ["rollback:reference_not_fresh"]
     # ...but Rekor's logIndex is off-box and only grows.
     res = _verify(db, sink, anchor_key, audit_key, rekor)
     assert not res["valid"]
@@ -359,7 +411,9 @@ def test_missing_reference_fails_closed(tmp_path, rekor, anchor_key, audit_key):
     sink = _sink(tmp_path, rekor, anchor_key)
     _publisher(db, sink, anchor_key, audit_key).publish()
     res = _verify(db, sink, anchor_key, audit_key, rekor, reference=None)
-    assert not res["valid"] and res["reasons"] == ["rekor_reference_missing"]
+    assert not res["valid"]
+    assert res["reasons"] == ["rollback:reference_not_fresh", "rekor_reference_missing"]
+    assert res["rollback_check"] == "not_performed"
 
 
 def test_reference_fetch_unreachable_raises(rekor, anchor_key):
@@ -414,6 +468,238 @@ def test_publish_rejects_receipt_that_does_not_verify(tmp_path, rekor, anchor_ke
 def test_receipt_from_response_shape():
     with pytest.raises(RekorError):
         receipt_from_response({"a": 1, "b": 2})
+
+
+# --- rollback-check hardening (review points from Damien, t210u) -------------
+
+_MISSING = object()
+
+
+def _publish_n(tmp_path, rekor, anchor_key, audit_key, n=2):
+    db = _db(tmp_path, audit_key, 2)
+    sink = _sink(tmp_path, rekor, anchor_key)
+    pub = _publisher(db, sink, anchor_key, audit_key)
+    pub.publish()
+    for _ in range(n - 1):
+        _append(db, audit_key, 1)
+        pub.publish()
+    return db, sink, pub
+
+
+def _receipt_files(tmp_path, sub="receipts"):
+    return sorted((tmp_path / sub).iterdir())
+
+
+# 1. fail-closed parsing of logIndex
+
+@pytest.mark.parametrize("value", [True, False])
+def test_parse_log_index_rejects_bool(value):
+    assert parse_log_index(value) is None  # int(True) == 1
+
+
+@pytest.mark.parametrize("value", [-1, -4180435149])
+def test_parse_log_index_rejects_negative(value):
+    assert parse_log_index(value) is None
+
+
+@pytest.mark.parametrize("value", [None, "5", "abc", "", 5.0, 1.5, float("nan"), [], {}, b"1"])
+def test_parse_log_index_rejects_non_int(value):
+    assert parse_log_index(value) is None
+
+
+@pytest.mark.parametrize("value", [0, 1, 4180435149])
+def test_parse_log_index_accepts_non_negative_int(value):
+    assert parse_log_index(value) == value
+
+
+@pytest.mark.parametrize("value", [_MISSING, None, "abc", "1001", 7.5, float("nan"), True, -1])
+def test_reference_index_unparseable_fails_closed(tmp_path, rekor, anchor_key, audit_key, value):
+    db, sink, _ = _publish_n(tmp_path, rekor, anchor_key, audit_key)
+    ref = _client(rekor).latest_receipt_for_key(anchor_key.public_pem)
+    if value is _MISSING:
+        del ref["logIndex"]
+    else:
+        ref["logIndex"] = value
+    res = _verify(db, sink, anchor_key, audit_key, rekor, reference=ref, offline=True)
+    assert not res["valid"]
+    assert "rollback:reference_unparseable" in res["reasons"], res["reasons"]
+    assert not _has(res, "verifier_error")  # a reason, never a crash
+
+
+def test_bool_index_that_still_verifies_is_rejected(tmp_path, anchor_key, audit_key):
+    rekor = FakeRekor(base_index=0)  # anchors at global logIndex 0 and 1
+    db, sink, _ = _publish_n(tmp_path, rekor, anchor_key, audit_key)
+    ref = _client(rekor).latest_receipt_for_key(anchor_key.public_pem)
+    assert ref["logIndex"] == 1
+    ref["logIndex"] = True
+    # The SET covers int(logIndex), so True still verifies: only the explicit
+    # bool check stops it.
+    assert verify_receipt(ref, anchor_key=AnchorPublicKey(anchor_key.public_pem),
+                          rekor_public_pem=rekor.pub_pem, expected_digest=None)[0] == []
+    res = _verify(db, sink, anchor_key, audit_key, rekor, reference=ref, offline=True)
+    assert not res["valid"] and "rollback:reference_unparseable" in res["reasons"]
+
+
+def test_local_receipt_index_unparseable_fails_closed(tmp_path, rekor, anchor_key, audit_key):
+    db, sink, _ = _publish_n(tmp_path, rekor, anchor_key, audit_key)
+    f = _receipt_files(tmp_path)[-1]
+    doc = json.loads(f.read_text())
+    doc["rekor"]["logIndex"] = str(doc["rekor"]["logIndex"])
+    f.write_text(json.dumps(doc))
+    res = _verify(db, sink, anchor_key, audit_key, rekor)
+    assert not res["valid"] and "rekor_receipt_index_unparseable:1" in res["reasons"]
+
+
+def test_receipt_from_response_rejects_bool_or_negative_index(rekor, anchor_key):
+    resp = rekor._entry  # noqa: SLF001 - build a real response, then corrupt it
+    entry = build_hashedrekord("ab" * 32, anchor_key)
+    rekor.open(_FakeReq("POST", "/api/v1/log/entries", entry))
+    uuid = next(iter(rekor.entries))
+    for bad in (True, -1, "1000"):
+        doc = resp(uuid)
+        doc[uuid]["logIndex"] = bad
+        with pytest.raises(RekorError):
+            receipt_from_response(doc)
+    assert receipt_from_response(resp(uuid))["logIndex"] == 1000
+
+
+# 2. the reference must come from a fresh Rekor query
+
+def test_handed_over_reference_is_not_fresh(tmp_path, rekor, anchor_key, audit_key):
+    db, sink, _ = _publish_n(tmp_path, rekor, anchor_key, audit_key)
+    ref = _client(rekor).latest_receipt_for_key(anchor_key.public_pem)
+    res = _verify(db, sink, anchor_key, audit_key, rekor, reference=ref)
+    assert not res["valid"] and res["reasons"] == ["rollback:reference_not_fresh"]
+    assert res["rollback_check"] == "stale_reference_only"
+
+
+def test_reference_file_rolled_back_with_the_log(tmp_path, rekor, anchor_key, audit_key):
+    """Damien's case: an attacker who rolls back the log rolls back a local
+    reference file too, and both comparisons pass. Only the fresh query sees it."""
+    db = _db(tmp_path, audit_key, 3)
+    sink = _sink(tmp_path, rekor, anchor_key)
+    pub = _publisher(db, sink, anchor_key, audit_key)
+    pub.publish()
+    old_ref = _client(rekor).latest_receipt_for_key(anchor_key.public_pem)  # "saved" file
+    bak = tmp_path / "bak"
+    bak.mkdir()
+    shutil.copy(db, bak / "audit.db")
+    shutil.copy(str(db) + ".anchor", bak / "audit.db.anchor")
+    shutil.copytree(tmp_path / "receipts", bak / "receipts")
+    _append(db, audit_key, 2)
+    pub.publish()
+    for suf in ("", "-wal", "-shm", ".anchor"):
+        if os.path.exists(str(db) + suf):
+            os.remove(str(db) + suf)
+    shutil.copy(bak / "audit.db", db)
+    shutil.copy(bak / "audit.db.anchor", str(db) + ".anchor")
+    shutil.rmtree(tmp_path / "receipts")
+    shutil.copytree(bak / "receipts", tmp_path / "receipts")
+    stale = _verify(db, sink, anchor_key, audit_key, rekor, reference=old_ref)
+    assert not _has(stale, "rollback:rekor_reference_ahead")  # both checks pass...
+    assert not _has(stale, "rollback:reference_head_not_in_local_chain")
+    assert stale["reasons"] == ["rollback:reference_not_fresh"]  # ...so it fails as not fresh
+    fresh = _verify(db, sink, anchor_key, audit_key, rekor)
+    assert _has(fresh, "rollback:rekor_reference_ahead") and fresh["rollback_check"] == "fresh_reference"
+
+
+def test_fresh_reference_fetch_failure_fails_closed(tmp_path, rekor, anchor_key, audit_key):
+    db, sink, _ = _publish_n(tmp_path, rekor, anchor_key, audit_key)
+    rekor.down = True
+    res = _verify(db, sink, anchor_key, audit_key, rekor)
+    assert not res["valid"] and res["reasons"] == ["rollback:reference_unavailable:RekorError"]
+    assert res["rollback_check"] == "reference_unavailable"
+
+
+def test_reference_source_must_be_a_rekor_client(tmp_path, rekor, anchor_key, audit_key):
+    db, sink, _ = _publish_n(tmp_path, rekor, anchor_key, audit_key)
+    ref = _client(rekor).latest_receipt_for_key(anchor_key.public_pem)
+
+    class LocalFileSource:  # looks like a client, reads local data
+        def latest_receipt_for_key(self, pem):
+            return ref
+
+    res = aa.verify_with_sink(
+        str(db), sink, anchor_verifier=AnchorPublicKey(anchor_key.public_pem),
+        audit_verifier=_pub(audit_key), chain_id="c1",
+        rekor=aa.RekorCheck(rekor_public_pem=rekor.pub_pem, reference_source=LocalFileSource()))
+    assert not res["valid"] and res["reasons"] == ["rollback:reference_source_not_rekor_client"]
+
+
+def test_rekor_shows_no_entries_but_receipts_exist(tmp_path, rekor, anchor_key, audit_key):
+    db, sink, _ = _publish_n(tmp_path, rekor, anchor_key, audit_key)
+    rekor.by_key.clear()
+    res = _verify(db, sink, anchor_key, audit_key, rekor)
+    assert not res["valid"] and res["reasons"] == ["rollback:reference_empty_on_rekor"]
+
+
+def test_reference_behind_local_receipts_fails(tmp_path, rekor, anchor_key, audit_key):
+    db, sink, _ = _publish_n(tmp_path, rekor, anchor_key, audit_key)
+    for pk, uuids in rekor.by_key.items():
+        rekor.by_key[pk] = uuids[:1]  # search index lags / hides the newest entry
+    res = _verify(db, sink, anchor_key, audit_key, rekor)
+    assert not res["valid"] and res["reasons"] == ["rollback:reference_behind_local:1000<1001"]
+
+
+# 3. global logIndex on both sides, also after a shard rotation
+
+def _rotated(tmp_path, rekor, anchor_key, audit_key):
+    """A (global 1000, shard idx 0), A2 (1001, 1) | rotate | B (1002, shard idx 0)."""
+    db = _db(tmp_path, audit_key, 2)
+    sink = _sink(tmp_path, rekor, anchor_key)
+    pub = _publisher(db, sink, anchor_key, audit_key)
+    pub.publish()
+    _append(db, audit_key, 1)
+    pub.publish()
+    bak = tmp_path / "bak"
+    bak.mkdir()
+    shutil.copy(db, bak / "audit.db")
+    shutil.copy(str(db) + ".anchor", bak / "audit.db.anchor")
+    shutil.copytree(tmp_path / "receipts", bak / "receipts")
+    rekor.rotate_shard()
+    _append(db, audit_key, 1)
+    pub.publish()
+    return db, sink, bak
+
+
+def test_global_index_used_after_shard_rotation(tmp_path, rekor, anchor_key, audit_key):
+    db, sink, _ = _rotated(tmp_path, rekor, anchor_key, audit_key)
+    got = [(r["logIndex"], r["inclusionProof"]["logIndex"])
+           for r in (json.loads(f.read_text())["rekor"] for f in _receipt_files(tmp_path))]
+    assert got == [(1000, 0), (1001, 1), (1002, 0)]  # global vs shard-local differ
+    res = _verify(db, sink, anchor_key, audit_key, rekor)
+    assert res["valid"], res
+    assert res["rollback_reference_log_index"] == 1002
+
+
+def test_rollback_across_shard_rotation_detected(tmp_path, rekor, anchor_key, audit_key):
+    db, sink, bak = _rotated(tmp_path, rekor, anchor_key, audit_key)
+    for suf in ("", "-wal", "-shm", ".anchor"):
+        if os.path.exists(str(db) + suf):
+            os.remove(str(db) + suf)
+    shutil.copy(bak / "audit.db", db)
+    shutil.copy(bak / "audit.db.anchor", str(db) + ".anchor")
+    shutil.rmtree(tmp_path / "receipts")
+    shutil.copytree(bak / "receipts", tmp_path / "receipts")
+    # local newest: global 1001 (shard idx 1); Rekor newest: global 1002 (shard idx 0)
+    res = _verify(db, sink, anchor_key, audit_key, rekor)
+    assert "rollback:rekor_reference_ahead:1001<1002" in res["reasons"], res["reasons"]
+
+
+# 4. same global index, different head: a fork
+
+def test_fork_same_index_detected(tmp_path, rekor, anchor_key, audit_key):
+    db = _db(tmp_path, audit_key, 3)
+    sink = _sink(tmp_path, rekor, anchor_key)
+    _publisher(db, sink, anchor_key, audit_key).publish()  # global 1000, head = row 3
+    hashes = aa.snapshot_chain(str(db), _pub(audit_key)).hashes
+    (uuid,) = rekor.entries
+    # Rekor now shows a different head at the SAME global index, and that head
+    # is in the local chain (row 1), so only the explicit fork check sees it.
+    rekor.equivocate(uuid, build_hashedrekord(hashes[0], anchor_key))
+    res = _verify(db, sink, anchor_key, audit_key, rekor)
+    assert not res["valid"]
+    assert res["reasons"] == ["rollback:fork_same_index:1000"], res["reasons"]
 
 
 # --- unanchored tail / deletion after the last checkpoint --------------------
