@@ -10,7 +10,9 @@ from pathlib import Path
 
 import pytest
 
+from governed_stack import credential_guard as cg
 from governed_stack.credential_guard import (
+    AGENT_FORBIDDEN_NAMES,
     ROLE_ENV,
     RawCredentialError,
     assert_agent_environment,
@@ -193,9 +195,146 @@ def test_token_arriving_after_startup_blocks_side_effect(monkeypatch, tmp_path):
 
 
 def test_stack_builds_in_sidecar_role(monkeypatch, tmp_path):
-    monkeypatch.setenv("GMAIL_TOKEN", SECRET)
+    # The role is cached at import: a sidecar is a process that STARTED as one.
+    monkeypatch.setattr(cg, "_STARTUP_ROLE", "sidecar")
     monkeypatch.setenv(ROLE_ENV, "sidecar")
+    monkeypatch.setenv("GMAIL_TOKEN", SECRET)
     _stack(tmp_path)
+
+
+# --- governance secrets the agent must not hold (error-digest key) ------------
+
+DIGEST_KEY = "d1" * 32  # 64 hex chars = 32 bytes; must never be echoed
+
+
+def test_forbidden_names_are_the_digest_key_vars():
+    assert AGENT_FORBIDDEN_NAMES == {
+        "GOVERNANCE_ERROR_DIGEST_KEY", "GOVERNANCE_ERROR_DIGEST_KEY_FILE"
+    }
+
+
+@pytest.mark.parametrize("name", sorted(AGENT_FORBIDDEN_NAMES))
+def test_digest_key_var_in_agent_role_trips_name_only(name, caplog, empty_fs):
+    env = {"PATH": "/usr/bin", name: DIGEST_KEY}
+    assert find_raw_credentials(env) == [name]
+    with caplog.at_level(logging.ERROR), pytest.raises(RawCredentialError) as ei:
+        assert_agent_environment(env, **empty_fs)
+    assert name in ei.value.names
+    assert name in str(ei.value)
+    _assert_no_leak(ei.value, caplog, DIGEST_KEY)
+
+
+def test_digest_key_var_empty_is_ignored(empty_fs):
+    env = {"GOVERNANCE_ERROR_DIGEST_KEY": "", "GOVERNANCE_ERROR_DIGEST_KEY_FILE": " "}
+    assert assert_agent_environment(env, **empty_fs) == "agent"
+
+
+def test_other_governance_vars_not_flagged(empty_fs):
+    env = {"GOVERNANCE_DB_PATH": "/tmp/a.db", "GOVERNANCE_ERROR_DIGEST_REQUIRED": "1"}
+    assert assert_agent_environment(env, **empty_fs) == "agent"
+
+
+@pytest.mark.parametrize(
+    "entry", ["governance_error_digest_key", "GOVERNANCE-ERROR-DIGEST-KEY.hex",
+              "governance_error_digest_key_v2"],
+)
+def test_digest_key_secret_file_trips_path_only(entry, caplog, empty_fs):
+    secret_file = empty_fs["secret_dirs"][0] / entry
+    secret_file.write_text(DIGEST_KEY, encoding="utf-8")
+    assert find_credential_files(**empty_fs, environ={}) == [str(secret_file)]
+    with caplog.at_level(logging.ERROR), pytest.raises(RawCredentialError) as ei:
+        assert_agent_environment({}, **empty_fs)
+    assert ei.value.names == [str(secret_file)]
+    _assert_no_leak(ei.value, caplog, DIGEST_KEY)
+
+
+def test_unrelated_secret_dir_entry_not_flagged(empty_fs):
+    (empty_fs["secret_dirs"][0] / "governance_db_path").write_text("x", encoding="utf-8")
+    assert find_credential_files(**empty_fs, environ={}) == []
+
+
+def test_digest_key_file_var_target_trips_path_only(tmp_path, caplog, empty_fs):
+    key_file = tmp_path / "elsewhere" / "k.bin"
+    key_file.parent.mkdir()
+    key_file.write_text(DIGEST_KEY, encoding="utf-8")
+    # The path alone (environ passed to the file scan only) is reported by path.
+    assert find_credential_files(**empty_fs, environ={
+        "GOVERNANCE_ERROR_DIGEST_KEY_FILE": str(key_file)}) == [str(key_file)]
+    # A missing target is not a file hit (the var name itself still trips).
+    assert find_credential_files(**empty_fs, environ={
+        "GOVERNANCE_ERROR_DIGEST_KEY_FILE": str(tmp_path / "missing")}) == []
+    env = {"GOVERNANCE_ERROR_DIGEST_KEY_FILE": str(key_file)}
+    with caplog.at_level(logging.ERROR), pytest.raises(RawCredentialError) as ei:
+        assert_agent_environment(env, **empty_fs)
+    assert ei.value.names == ["GOVERNANCE_ERROR_DIGEST_KEY_FILE", str(key_file)]
+    _assert_no_leak(ei.value, caplog, DIGEST_KEY)
+
+
+def test_digest_key_allowed_in_sidecar_role(empty_fs):
+    (empty_fs["secret_dirs"][0] / "governance_error_digest_key").write_text(DIGEST_KEY)
+    env = {ROLE_ENV: "sidecar", "GOVERNANCE_ERROR_DIGEST_KEY": DIGEST_KEY}
+    assert assert_agent_environment(env, **empty_fs) == "sidecar"
+
+
+def test_stack_refuses_digest_key_in_agent_env(monkeypatch, caplog, tmp_path):
+    monkeypatch.setenv("GOVERNANCE_ERROR_DIGEST_KEY", DIGEST_KEY)
+    with caplog.at_level(logging.ERROR), pytest.raises(RawCredentialError) as ei:
+        _stack(tmp_path)
+    assert "GOVERNANCE_ERROR_DIGEST_KEY" in ei.value.names
+    _assert_no_leak(ei.value, caplog, DIGEST_KEY)
+
+
+# --- role cached at startup (env change can't switch the tripwire off) -------
+
+
+def test_role_is_cached_at_import():
+    assert cg._STARTUP_ROLE == "agent"  # conftest clears the var before import
+    assert cg.process_role() == "agent"
+
+
+def test_env_role_flip_after_startup_does_not_disable(monkeypatch, caplog, tmp_path):
+    monkeypatch.setenv("GMAIL_TOKEN", SECRET)
+    monkeypatch.setenv(ROLE_ENV, "sidecar")  # the old one-line bypass
+    assert cg.process_role() == "agent"
+    with caplog.at_level(logging.ERROR), pytest.raises(RawCredentialError) as ei:
+        assert_agent_environment()
+    assert ei.value.names == [ROLE_ENV]
+    _assert_no_leak(ei.value, caplog, SECRET)
+    with pytest.raises(RawCredentialError):
+        _stack(tmp_path)
+
+
+def test_env_role_flip_alone_is_refused(monkeypatch, empty_fs):
+    monkeypatch.setenv(ROLE_ENV, "sidecar")
+    with pytest.raises(RawCredentialError) as ei:
+        assert_agent_environment(**empty_fs)
+    assert ei.value.names == [ROLE_ENV]
+
+
+def test_explicit_environ_does_not_change_cache(empty_fs):
+    assert assert_agent_environment({ROLE_ENV: "sidecar"}, **empty_fs) == "sidecar"
+    assert cg._STARTUP_ROLE == "agent"
+
+
+def test_lint_rejects_role_writes_in_src(tmp_path):
+    lint = _lint()
+    bad = [
+        "import os\nos.environ['HAVEN_PROCESS_ROLE'] = 'sidecar'\n",
+        "import os\nfrom governed_stack.credential_guard import ROLE_ENV\nos.environ[ROLE_ENV] = 'x'\n",
+        "import os\nos.environ.update({'HAVEN_PROCESS_ROLE': 'sidecar'})\n",
+        "import os\nos.putenv('HAVEN_PROCESS_ROLE', 'sidecar')\n",
+        "from governed_stack import credential_guard as g\ng._STARTUP_ROLE = 'sidecar'\n",
+    ]
+    for text in bad:
+        assert lint.scan_role_writes("src/governed_stack/evil.py", text), text
+    planted = tmp_path / "src" / "governed_stack" / "evil_role.py"
+    planted.parent.mkdir(parents=True)
+    planted.write_text(bad[0], encoding="utf-8")
+    hits = [h for h in lint.lint_paths([planted]) if "role flag ban" in h]
+    assert hits, "planted role write not reported"
+    assert lint.scan_role_writes(
+        "src/governed_stack/ok.py", "import os\nr = os.environ.get('HAVEN_PROCESS_ROLE')\n"
+    ) == []
 
 
 # --- lint ------------------------------------------------------------------

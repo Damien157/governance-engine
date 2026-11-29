@@ -19,15 +19,26 @@ variable NAMES / file PATHS only (never values, never file contents). It checks:
   provider-named entries in mounted secret dirs (/run/secrets,
   /var/run/secrets). Existence + readability only; contents are never opened.
 
+Governance secrets: ``AGENT_FORBIDDEN_NAMES`` (the error-digest HMAC key,
+see docs/ERROR_DIGEST.md) are not provider tokens, but the agent must not hold
+them either. They trip the same check by name (env var) or path (the file the
+``*_KEY_FILE`` var names, or a ``governance_error_digest_key*`` entry in a
+mounted secret dir).
+
 Sidecar allowlist: a process that is meant to hold tokens declares
 ``HAVEN_PROCESS_ROLE=sidecar`` in its own launch environment. Any other role
-value is refused (fail closed); unset means ``agent``.
+value is refused (fail closed); unset means ``agent``. The role is read ONCE,
+when this module is first imported, and cached: a later ``os.environ`` change
+cannot switch the tripwire off. If the live value no longer matches an
+``agent`` startup role, the check refuses (tamper signal).
 
 Honest scope: this inspects the agent's own process environment and a fixed
 list of paths. It raises the bar against misconfiguration and casual bypass;
 it does not stop an agent with shell access from finding tokens elsewhere
 (other paths, keychains, odd encodings), reading them between checks, or
-setting the role flag in a process it launches itself. The real boundary is
+setting the role flag in a process it launches itself (or in its own env
+before ``governed_stack`` is first imported, or by patching the cached value
+from code; the lint rejects the obvious forms in src). The real boundary is
 that the agent process holds no credentials and has no network route to
 providers (separate OS user / container + egress block), so only the sidecar
 can reach them. See docs/NO_RAW_CREDENTIALS.md.
@@ -94,6 +105,14 @@ HOME_CREDENTIAL_FILES: tuple[str, ...] = (
 CWD_CREDENTIAL_FILES: tuple[str, ...] = ("token.json", "credentials.json", "client_secret.json")
 SECRET_DIRS: tuple[str, ...] = ("/run/secrets", "/var/run/secrets")
 
+# Governance secrets the agent must never see (not provider tokens, so the
+# provider name rules miss them). Reported by name / path only.
+ERROR_DIGEST_KEY_ENV = "GOVERNANCE_ERROR_DIGEST_KEY"
+ERROR_DIGEST_KEY_FILE_ENV = "GOVERNANCE_ERROR_DIGEST_KEY_FILE"
+AGENT_FORBIDDEN_NAMES = frozenset({ERROR_DIGEST_KEY_ENV, ERROR_DIGEST_KEY_FILE_ENV})
+# Mounted-secret entry names (normalised: lower case, "-"/"." -> "_").
+AGENT_FORBIDDEN_SECRET_PREFIXES: tuple[str, ...] = ("governance_error_digest_key",)
+
 
 class RawCredentialError(RuntimeError):
     """Agent process can see raw provider credentials (names/paths only, never values)."""
@@ -129,7 +148,11 @@ def find_raw_credentials(environ: Optional[Mapping[str, str]] = None) -> List[st
     for name, value in env.items():
         if name == ROLE_ENV or not value or not str(value).strip():
             continue
-        if is_provider_credential_name(name) or _value_looks_like_token(str(value)):
+        if (
+            is_provider_credential_name(name)
+            or name.strip().upper() in AGENT_FORBIDDEN_NAMES
+            or _value_looks_like_token(str(value))
+        ):
             names.append(name)
     return sorted(names)
 
@@ -146,13 +169,23 @@ def find_credential_files(
     home: Optional[Path] = None,
     cwd: Optional[Path] = None,
     secret_dirs: Optional[Iterable[Path]] = None,
+    environ: Optional[Mapping[str, str]] = None,
 ) -> List[str]:
-    """Sorted PATHS of readable provider credential files (contents never read)."""
+    """Sorted PATHS of readable provider credential files (contents never read).
+
+    Also flags governance secrets the agent must not see: the file named by
+    ``GOVERNANCE_ERROR_DIGEST_KEY_FILE`` (in ``environ``, default the process
+    env) and ``governance_error_digest_key*`` entries in the secret dirs.
+    """
+    env = os.environ if environ is None else environ
     home = Path.home() if home is None else Path(home)
     cwd = Path.cwd() if cwd is None else Path(cwd)
     dirs = [Path(d) for d in (SECRET_DIRS if secret_dirs is None else secret_dirs)]
     candidates = [home / rel for rel in HOME_CREDENTIAL_FILES]
     candidates += [cwd / rel for rel in CWD_CREDENTIAL_FILES]
+    key_file = env.get(ERROR_DIGEST_KEY_FILE_ENV)
+    if isinstance(key_file, str) and key_file.strip():
+        candidates.append(Path(key_file))
     hits = [str(p) for p in candidates if _readable(p)]
     for d in dirs:
         try:
@@ -161,14 +194,25 @@ def find_credential_files(
             continue
         for entry in entries:
             name = entry.name.upper().replace("-", "_").replace(".", "_")
-            if is_provider_credential_name(name) and _readable(entry):
+            forbidden = name.lower().startswith(AGENT_FORBIDDEN_SECRET_PREFIXES)
+            if (is_provider_credential_name(name) or forbidden) and _readable(entry):
                 hits.append(str(entry))
     return sorted(set(hits))
 
 
-def process_role(environ: Optional[Mapping[str, str]] = None) -> str:
-    env = os.environ if environ is None else environ
+def _read_role(env: Mapping[str, str]) -> str:
     return (env.get(ROLE_ENV) or ROLE_AGENT).strip().lower()
+
+
+# Read once at import (process startup) and cached, so a later
+# os.environ[ROLE_ENV] = "sidecar" cannot switch the tripwire off.
+_STARTUP_ROLE: str = _read_role(os.environ)
+
+
+def process_role(environ: Optional[Mapping[str, str]] = None) -> str:
+    """The cached startup role; an explicit ``environ`` mapping is read instead
+    (test / launcher seam: it never changes the cached value)."""
+    return _STARTUP_ROLE if environ is None else _read_role(environ)
 
 
 def assert_agent_environment(
@@ -185,6 +229,14 @@ def assert_agent_environment(
     process where tokens are meant to live. Unknown roles are refused.
     """
     role = process_role(environ)
+    if environ is None and role == ROLE_AGENT and _read_role(os.environ) != ROLE_AGENT:
+        # Started as agent, env now claims otherwise: tampering, fail closed.
+        _log.error("refusing to run: %s changed after startup", ROLE_ENV)
+        raise RawCredentialError(
+            f"{ROLE_ENV} changed after process startup; the startup role "
+            "(agent) stays in force and the change is refused (fail closed)",
+            [ROLE_ENV],
+        )
     if role not in KNOWN_ROLES:
         _log.error("refusing to start: unknown %s value (expected agent|sidecar)", ROLE_ENV)
         raise RawCredentialError(
@@ -194,7 +246,7 @@ def assert_agent_environment(
     if role == ROLE_SIDECAR:
         return role
     names = find_raw_credentials(environ)
-    names += find_credential_files(home=home, cwd=cwd, secret_dirs=secret_dirs)
+    names += find_credential_files(home=home, cwd=cwd, secret_dirs=secret_dirs, environ=environ)
     if names:
         listed = ", ".join(names)
         _log.error("refusing to run: raw provider credentials visible to agent: %s", listed)
@@ -210,6 +262,8 @@ def assert_agent_environment(
 
 
 __all__ = [
+    "AGENT_FORBIDDEN_NAMES",
+    "AGENT_FORBIDDEN_SECRET_PREFIXES",
     "ROLE_ENV",
     "ROLE_AGENT",
     "ROLE_SIDECAR",

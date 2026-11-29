@@ -26,6 +26,12 @@ sealed connector modules (SEALED_CONNECTOR_PREFIXES), code must not:
   - import a provider SDK, construct a provider client, or name a provider
     API host in a (non-docstring) string.
 Static lint is dodgeable (getattr, exec, subprocess); it is a tripwire.
+
+Role flag (every ``src/**/*.py``, sealed connectors included): no write to
+``HAVEN_PROCESS_ROLE`` (os.environ[...] = / del, setdefault/pop/update,
+putenv/unsetenv; by literal or the ``ROLE_ENV`` constant), and no assignment
+to credential_guard's cached ``_STARTUP_ROLE`` outside that module.
+
 Draft-only relay ban (``src/governed_stack/mail_relay*.py``): those modules
 must never name a mail-transmit endpoint or scope, or an inbox-read method.
 Scanned over the whole file, comments and docstrings included, so the ban
@@ -360,6 +366,66 @@ class _CredentialVisitor(ast.NodeVisitor):
                     self._hit(node, f"names provider API host {host!r}")
 
 
+ROLE_ENV_NAME = "HAVEN_PROCESS_ROLE"
+ROLE_CACHE_ATTR = "_STARTUP_ROLE"
+ROLE_CACHE_OWNER = "src/governed_stack/credential_guard.py"
+_ENV_WRITE_METHODS = frozenset({"setdefault", "pop", "update", "__setitem__", "__delitem__"})
+
+
+def _is_role_key(node: ast.AST | None) -> bool:
+    if isinstance(node, ast.Constant):
+        return node.value == ROLE_ENV_NAME
+    if isinstance(node, ast.Name):
+        return node.id == "ROLE_ENV"
+    if isinstance(node, ast.Attribute):
+        return node.attr == "ROLE_ENV"
+    return False
+
+
+def scan_role_writes(rel: str, text: str) -> List[str]:
+    """No code in src may set/unset HAVEN_PROCESS_ROLE or the cached role."""
+    in_src = rel.startswith("src/") or "/src/" in rel  # repo-relative or outside-repo path
+    if not (in_src and rel.endswith(".py")):
+        return []
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    hits: List[str] = []
+
+    def hit(node: ast.AST, why: str) -> None:
+        hits.append(f"{rel}:{getattr(node, 'lineno', '?')}: role flag ban: {why}")
+
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Subscript) and _is_environ(node.value)
+                and isinstance(node.ctx, (ast.Store, ast.Del)) and _is_role_key(node.slice)):
+            hit(node, f"writes os.environ[{ROLE_ENV_NAME!r}]")
+        elif isinstance(node, ast.Call):
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else None
+            first = node.args[0] if node.args else None
+            on_environ = isinstance(func, ast.Attribute) and _is_environ(func.value)
+            if on_environ and name in _ENV_WRITE_METHODS and (
+                _is_role_key(first)
+                or (isinstance(first, ast.Dict) and any(_is_role_key(k) for k in first.keys))
+                or any(kw.arg == ROLE_ENV_NAME for kw in node.keywords)
+            ):
+                hit(node, f"os.environ.{name}({ROLE_ENV_NAME!r}, ...)")
+            elif name in {"putenv", "unsetenv"} and _is_role_key(first):
+                hit(node, f"{name}({ROLE_ENV_NAME!r})")
+            elif (name == "setattr" and len(node.args) >= 2 and rel != ROLE_CACHE_OWNER
+                  and _str_literal(node.args[1]) == ROLE_CACHE_ATTR):
+                hit(node, f"setattr(..., {ROLE_CACHE_ATTR!r})")
+        elif isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)) and rel != ROLE_CACHE_OWNER:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for t in targets:
+                if (isinstance(t, ast.Attribute) and t.attr == ROLE_CACHE_ATTR) or (
+                    isinstance(t, ast.Name) and t.id == ROLE_CACHE_ATTR
+                ):
+                    hit(node, f"assigns cached role {ROLE_CACHE_ATTR}")
+    return hits
+
+
 def scan_credentials(rel: str, text: str) -> List[str]:
     """Agent-side tripwire: token env reads (literal + dynamic), SDKs, clients, hosts."""
     try:
@@ -414,6 +480,7 @@ def lint_paths(paths: Iterable[Path]) -> List[str]:
             violations.extend(_scan_ast(rel, text))
             if not is_sealed_connector(rel):
                 violations.extend(scan_credentials(rel, text))
+            violations.extend(scan_role_writes(rel, text))
         if is_relay_module(rel):
             violations.extend(scan_relay(rel, text))
     return violations
@@ -465,6 +532,25 @@ def self_check() -> int:
     ) == []
     assert is_sealed_connector("src/governed_stack/sealed_mail_mcp.py")
     assert not is_sealed_connector("src/governed_stack/mail.py")
+
+    # 5) Role flag: no writes to HAVEN_PROCESS_ROLE / the cached role in src.
+    for snippet in (
+        "import os\nos.environ['HAVEN_PROCESS_ROLE'] = 'sidecar'\n",
+        "import os\nfrom governed_stack.credential_guard import ROLE_ENV\nos.environ[ROLE_ENV] = 'sidecar'\n",
+        "import os\ndel os.environ['HAVEN_PROCESS_ROLE']\n",
+        "import os\nos.environ.setdefault('HAVEN_PROCESS_ROLE', 'sidecar')\n",
+        "import os\nos.environ.update({'HAVEN_PROCESS_ROLE': 'sidecar'})\n",
+        "import os\nos.environ.update(HAVEN_PROCESS_ROLE='sidecar')\n",
+        "import os\nos.putenv('HAVEN_PROCESS_ROLE', 'sidecar')\n",
+        "from governed_stack import credential_guard as g\ng._STARTUP_ROLE = 'sidecar'\n",
+        "from governed_stack import credential_guard as g\nsetattr(g, '_STARTUP_ROLE', 'sidecar')\n",
+    ):
+        assert scan_role_writes("src/governed_stack/evil.py", snippet), snippet
+    assert scan_role_writes(
+        "src/governed_stack/clean.py",
+        "import os\nR = os.environ.get('HAVEN_PROCESS_ROLE')\n",
+    ) == []
+    assert scan_role_writes("tests/test_x.py", "import os\nos.environ['HAVEN_PROCESS_ROLE'] = 'x'\n") == []
     # 4) Relay draft-only ban catches transmit endpoints/scopes, even in comments.
     for snippet in (
         "URL = 'https://gmail.googleapis.com/gmail/v1/users/me/drafts/send'\n",
