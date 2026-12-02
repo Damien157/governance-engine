@@ -19,7 +19,8 @@
 # mail-outbox volume, not in group 10011) and no signing key is mounted into
 # its container.
 #
-# Proven on every push/PR by .github/workflows/agent-boundary.yml:
+# Proven by this sequence (CI job held back as a patch pending review, so
+# green CI does not yet cover it; see docs/NO_RAW_CREDENTIALS.md):
 #   deploy/no-creds/make-dev-secrets.sh
 #   docker compose -f deploy/no-creds/docker-compose.yml up -d --build --wait
 #   docker compose -f deploy/no-creds/docker-compose.yml exec -T agent \

@@ -31,11 +31,15 @@ reopened only for the same content after `retry_later`) before any upload.
 The agent cannot write the spool (no volume, not in group 10011), and no
 signing key is mounted into its container. The relay never holds the gate key.
 
-**Status: executed.** `.github/workflows/agent-boundary.yml` runs
-`docker compose up` and `tests/boundary/check_agent_boundary.py` inside the
-agent container on every push and PR (credential scan + TCP/TLS to provider
+**Status: run by hand; the CI job is NOT in this repo yet.**
+`tests/boundary/check_agent_boundary.py` (credential scan + TCP/TLS to provider
 hosts, direct and via the proxy, plus raw IPs, must fail; the gate socket must
-answer), and requires the same check to FAIL in the relay container.
+answer) was run inside the agent container after `docker compose up` on a dev
+box, and fails when run in the relay container (control). The workflow that
+would run both on every push/PR (`agent-boundary.yml`) is held back as a patch
+pending Damien's review (pushing a workflow needs the GitHub `workflow` scope,
+deliberately not granted). Until it is pushed from his login, green CI does not
+cover the boundary.
 
 ## Tripwires (detect only)
 

@@ -388,8 +388,9 @@ def test_unix_server_refuses_to_replace_non_socket(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Deployment invariants (the enforcing part). Parsed here; EXECUTED by
-# .github/workflows/agent-boundary.yml (compose up + in-container check).
+# Deployment invariants (the enforcing part). Parsed here only. The compose
+# up + in-container check (tests/boundary/) is not run by CI until the held-back
+# workflow patch is pushed.
 # ---------------------------------------------------------------------------
 
 DEPLOY = ROOT / "deploy" / "no-creds"
