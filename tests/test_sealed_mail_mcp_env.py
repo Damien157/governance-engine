@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+
 import pytest
 
 from governed_stack import sealed_mail_mcp as smm
@@ -22,7 +24,10 @@ def test_tool_name_is_draft_only():
 
 
 def test_server_exposes_only_propose_draft_and_gates(tmp_path, monkeypatch):
-    pytest.importorskip("mcp.server.mcpserver")
+    if os.environ.get("GE_REQUIRE_OPTIONAL_DEPS") == "1":
+        import mcp.server.mcpserver  # noqa: F401  (CI: fail loudly, never skip)
+    else:
+        pytest.importorskip("mcp.server.mcpserver")
     out = tmp_path / "out"
     monkeypatch.setenv("SEALED_MAIL_OUTBOX", str(out))
     monkeypatch.setenv("SEALED_MAIL_ALLOWLIST", "me@example.com")
