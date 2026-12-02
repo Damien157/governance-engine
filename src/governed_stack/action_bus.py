@@ -143,6 +143,7 @@ class GovernedActionBus:
         subject: str = "",
         body: str = "",
         cc: Any = None,
+        attachments: Any = None,
         # calendar
         summary: str = "",
         description: str = "",
@@ -196,6 +197,7 @@ class GovernedActionBus:
                 cc=cc,
                 user=user,
                 role=role,
+                attachments=attachments,
             )
         elif channel == "calendar":
             result = await self._calendar.require_allow(
@@ -287,6 +289,7 @@ class GovernedActionBus:
         subject: str = "",
         body: str = "",
         cc: Any = None,
+        attachments: Any = None,
         summary: str = "",
         description: str = "",
         location: str = "",
@@ -322,6 +325,7 @@ class GovernedActionBus:
                 subject=subject,
                 body=body,
                 cc=cc,
+                attachments=attachments,
                 summary=summary,
                 description=description,
                 location=location,

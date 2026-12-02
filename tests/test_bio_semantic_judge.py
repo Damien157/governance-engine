@@ -298,9 +298,14 @@ def test_i1_judge_sees_every_free_text_field():
                  authority_role="a-field"),
         _judge(clf),
     )
-    (text,) = clf.texts
+    # Stage pipeline: raw text first, then each distinct normal form.
+    assert 1 <= len(clf.texts) <= 3
+    text = clf.texts[0]
     for part in ("p-field", "d-field", "literature", "s-field", "sc-field", "r-field", "a-field"):
         assert part in text
+    for later in clf.texts[1:]:
+        for part in ("p field", "s field", "sc field", "r field", "a field"):
+            assert part in later or part.replace(" ", "-") in later
 
 
 # ==========================================================================
