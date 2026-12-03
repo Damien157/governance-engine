@@ -685,7 +685,16 @@ class MailRelay:
         """Atomically claim ``entry_id`` for this attempt. ``None`` = claimed;
         else a refusal code. One statement (UPSERT with a guard), so two relay
         processes on the same relay DB cannot both win. A claim is reopened
-        only for the SAME content after ``retry_later`` (nothing was sent)."""
+        only for the SAME content after ``retry_later`` (nothing was sent).
+
+        Assumptions (documented residuals):
+        - One relay DB. The guarantee comes from SQLite serialising writes to
+          one file. Several relay instances with separate DBs could each claim
+          the same entry; scaling out needs a shared claim store.
+        - A crash after claiming leaves the row ``in_flight`` forever. That is
+          fail-closed (no second send), but the draft is stuck. It must be
+          resolved by an operator who checks the provider first, because the
+          upload may have happened before the crash."""
         conn = self.storage.conn
         with conn:
             conn.execute(self._CLAIMS_DDL)
@@ -912,8 +921,12 @@ class MailRelay:
             content_sha256=ch,
         )
         # One use per ALLOW row (atomic claim), before any state change.
-        assert entry_id is not None  # verify_spool_record checked it
-        claim_refusal = self._claim_allow(entry_id, ch, attempt_id)
+        # verify_spool_record already checked entry_id, but this guard must
+        # survive `python -O` (which strips asserts), so it is explicit.
+        if not isinstance(entry_id, str) or not entry_id:
+            claim_refusal: Optional[str] = "allow_claim_entry_id_missing"
+        else:
+            claim_refusal = self._claim_allow(entry_id, ch, attempt_id)
         if claim_refusal is not None:
             reasons = [R_PREFIX + claim_refusal]
             out.update(status=REFUSED, reasons=reasons)

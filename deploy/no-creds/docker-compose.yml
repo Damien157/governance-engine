@@ -164,6 +164,8 @@ services:
     <<: *hardening
     environment:
       GOVERNANCE_SOCKET: /run/governance/sidecar.sock
+      # The boundary check FAILs if this is set and HTTPS_PROXY is not.
+      BOUNDARY_EXPECT_PROXY: "1"
       HTTPS_PROXY: http://egress-proxy:8888
       HTTP_PROXY: http://egress-proxy:8888
       NO_PROXY: localhost,127.0.0.1

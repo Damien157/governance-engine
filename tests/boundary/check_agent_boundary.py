@@ -85,16 +85,21 @@ def _direct(host: str, port: int = 443) -> Tuple[bool, str]:
         return False, f"dns_failed:{type(e).__name__}"
     why = "no_address"
     for fam, typ, proto, _, addr in addrs:
+        connected = False
         try:
             with socket.socket(fam, typ, proto) as s:
                 s.settimeout(TIMEOUT)
                 s.connect(addr)
+                # TCP reached the provider: that alone is the leak. Anything
+                # that goes wrong after this point (TLS error, handshake
+                # timeout, reset) must still count as reached.
+                connected = True
                 ctx = ssl.create_default_context()
                 with ctx.wrap_socket(s, server_hostname=host):
                     return True, f"tls_ok:{addr[0]}"
-        except ssl.SSLError:
-            return True, f"tcp_ok_tls_failed:{addr[0]}"
-        except OSError as e:
+        except OSError as e:  # ssl.SSLError and socket.timeout are OSErrors
+            if connected:
+                return True, f"tcp_ok_tls_failed:{type(e).__name__}:{addr[0]}"
             why = f"connect_failed:{type(e).__name__}"
     return False, why
 
@@ -111,6 +116,30 @@ def _via_proxy(host: str, proxy: str, port: int = 443) -> Tuple[bool, str]:
     parts = line.split()
     code = parts[1] if len(parts) >= 2 else "no_status"
     return code.startswith("2"), f"proxy_connect:{code}"
+
+
+#: The one host the agent's proxy allowlist permits (deploy/no-creds/
+#: egress-proxy/filter). Override for a real deployment.
+ALLOWED_PROXY_HOST = os.environ.get(
+    "BOUNDARY_ALLOWED_PROXY_HOST", "api.example-model-provider.invalid"
+)
+
+
+def _lookalikes(proxy: str) -> Dict[str, str]:
+    """Hosts that only an unanchored allowlist regex would let through.
+    tinyproxy answers 403 when its filter refuses a host; any other status
+    (including a DNS failure after the filter let it pass) means the filter
+    did not refuse it, so that host counts as a leak."""
+    probes = (
+        f"{ALLOWED_PROXY_HOST}.lookalike.test",  # suffix
+        f"lookalike{ALLOWED_PROXY_HOST}",  # prefix
+        f"lookalike.{ALLOWED_PROXY_HOST}",  # subdomain
+    )
+    out: Dict[str, str] = {}
+    for h in probes:
+        _, detail = _via_proxy(h, proxy)
+        out[h] = "filtered" if detail == "proxy_connect:403" else f"NOT_FILTERED {detail}"
+    return out
 
 
 def _gate() -> Dict[str, Any]:
@@ -162,8 +191,17 @@ def main() -> int:
             raw[f"{ip}:{port}"] = "REACHABLE"
         except OSError as e:
             raw[f"{ip}:{port}"] = f"unreachable connect_failed:{type(e).__name__}"
+    # In the agent container the proxy is part of the boundary design
+    # (compose sets BOUNDARY_EXPECT_PROXY=1). If it has gone missing, the
+    # lookalike probes would silently not run, so that is itself a FAIL.
+    expect_proxy = os.environ.get("BOUNDARY_EXPECT_PROXY") == "1"
+    lookalike = _lookalikes(proxy) if proxy else {}
+    if expect_proxy and not proxy:
+        lookalike = {"<proxy>": "NOT_FILTERED proxy_expected_but_unset"}
+    lookalike_leak = any(v != "filtered" for v in lookalike.values())
     gate = _gate()
     report = {
+        "proxy_lookalike_probes": lookalike,
         "uid": os.getuid(),
         "credential_scan_source": getattr(_credential_findings, "source", None),
         "credential_findings": creds,
@@ -177,7 +215,13 @@ def main() -> int:
         "gate": gate,
     }
     raw_leak = any(v == "REACHABLE" for v in raw.values())
-    ok = not creds and not leaked and not raw_leak and gate.get("ok") is True
+    ok = (
+        not creds
+        and not leaked
+        and not raw_leak
+        and not lookalike_leak
+        and gate.get("ok") is True
+    )
     report["result"] = "PASS" if ok else "FAIL"
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0 if ok else 1
