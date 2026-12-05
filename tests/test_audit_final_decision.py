@@ -185,7 +185,10 @@ class TestAuditFinalDecision(unittest.IsolatedAsyncioTestCase):
         from unittest import mock
 
         env_patch = {"GOVERNANCE_ERROR_DIGEST_KEY": key_hex} if key_hex else {}
-        with mock.patch.dict(os.environ, env_patch, clear=False):
+        # Plays the stack/sidecar process holding the digest key (#45 tripwire).
+        with mock.patch.dict(os.environ, env_patch, clear=False), mock.patch(
+            "governed_stack.credential_guard._STARTUP_ROLE", "sidecar"
+        ):
             if not key_hex:
                 os.environ.pop("GOVERNANCE_ERROR_DIGEST_KEY", None)
                 os.environ.pop("GOVERNANCE_ERROR_DIGEST_KEY_FILE", None)

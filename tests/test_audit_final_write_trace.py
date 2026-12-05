@@ -64,6 +64,11 @@ class TestAuditFinalWriteTrace(unittest.IsolatedAsyncioTestCase):
         patcher = mock.patch.dict(os.environ, {"GOVERNANCE_ERROR_DIGEST_KEY": TEST_DIGEST_KEY_HEX})
         patcher.start()
         self.addCleanup(patcher.stop)
+        # This test plays the stack/sidecar process that holds the digest key;
+        # an agent-role process holding it trips the #45 credential tripwire.
+        role = mock.patch("governed_stack.credential_guard._STARTUP_ROLE", "sidecar")
+        role.start()
+        self.addCleanup(role.stop)
 
     def make_stack(self, extra_config=None) -> GovernedStack:
         d = tempfile.mkdtemp()
