@@ -47,7 +47,7 @@ AREAS: list[tuple[str, str]] = [
     ("social_posts", r"social"),
     ("tool_agent_0.7", r"governed_tool|action_bus|connectors|lint_no_bypass"),
     # No-raw-credentials boundary: agent self-test (tripwire), unix-socket sidecar, relay, deploy invariants.
-    ("credential_boundary", r"credential_boundary|boundary_check"),
+    ("credential_boundary", r"credential_boundary|boundary_check|log_leak_check"),
     ("bio_judge_kernel_overlay", r"bio_"),
     ("audit", r"audit|spectral|observability|review|error_digest|mutation_check"),  # incl. test_audit_sign_metadata, test_error_digest, test_mutation_check
     ("control_loop_qp", r"osqp|clf_cbf|control_logic|math_cores|lie_and|safety_sim|qp_controller|invariant"),
