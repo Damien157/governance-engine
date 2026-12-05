@@ -49,7 +49,12 @@ from governed_stack.mail_relay_providers import (  # noqa: E402
     GMAIL_DRAFTS_CREATE_URL,
     ProviderError,
 )
-from governed_stack.sealed_mail import SealedMailAdapter, content_digest, recipients_digest  # noqa: E402
+from governed_stack.sealed_mail import (  # noqa: E402
+    SealedMailAdapter,
+    content_digest,
+    record_draft_seal,
+    recipients_digest,
+)  # noqa: E402
 from tests.test_governed_mail import _close_stack_storage, tmp_db  # noqa: E402
 
 ME = "me@partner.example"
@@ -141,9 +146,17 @@ class SinkCase(unittest.TestCase):
                 self.assertEqual((c["method"], c["url"]), ("POST", GMAIL_DRAFTS_CREATE_URL))
 
     # helpers
-    def allow(self, to=(ME,), subject=SUBJECT, body=BODY, cc=None):
+    def allow(self, to=(ME,), subject=SUBJECT, body=BODY, cc=None, seal=True):
         env = self.mail.check_sync(to=list(to), subject=subject, body=body, cc=list(cc) if cc else None)
         self.assertEqual(env["decision"], "ALLOW", env)
+        if seal:
+            # Since #59 the relay path needs the signed draft-seal row that
+            # SealedMailAdapter writes after its ALLOW; simulate exactly that.
+            record_draft_seal(
+                self.stack.engine, entry_id=env["entry_id"],
+                content_sha256=content_digest(list(to), subject, body, list(cc) if cc else []),
+                recipient_count=len(list(to)) + len(list(cc) if cc else []),
+            )
         return env
 
     def sink(self, transport=None, allow=(ME, YOU), token=TOKEN, **kw):
@@ -315,6 +328,22 @@ class TestNonAllowCreatesNothing(SinkCase):
         s, t = self.sink()
         self.assertEqual(s.deliver(a)["reasons"], ["mail_relay:governed_final_not_allow"])
         self.assert_nothing(t)
+
+    def test_no_draft_seal_row_refused(self):
+        env = self.allow(seal=False)
+        a, reasons = self.seal(env)
+        self.assertIsNone(a)
+        self.assertIn("mail_relay:draft_seal_missing", reasons)
+
+    def test_draft_seal_for_other_recipients_refused(self):
+        env = self.allow(seal=False)
+        record_draft_seal(
+            self.stack.engine, entry_id=env["entry_id"],
+            content_sha256=content_digest([YOU], SUBJECT, BODY, []), recipient_count=1,
+        )
+        a, reasons = self.seal(env)
+        self.assertIsNone(a)
+        self.assertIn("mail_relay:approved_hash_mismatch", reasons)
 
     def test_garbage_input_refused(self):
         s, t = self.sink()
