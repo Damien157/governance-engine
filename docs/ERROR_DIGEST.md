@@ -98,19 +98,14 @@ agent process.
 - With #44's deployment (separate users/containers, sidecar with no agent
   access), set the key only in the sidecar's environment or mount the key file
   only into the sidecar container.
-- #45's tripwire refuses provider credentials in the agent process, but its
-  name rules (provider prefixes such as `GMAIL_`, `SLACK_`) do **not** match
-  `GOVERNANCE_ERROR_DIGEST_KEY`. Change needed in #45 (not made here):
-  - `credential_guard.py`: add
-    `AGENT_FORBIDDEN_NAMES = frozenset({"GOVERNANCE_ERROR_DIGEST_KEY", "GOVERNANCE_ERROR_DIGEST_KEY_FILE"})`
-    and flag `name.upper() in AGENT_FORBIDDEN_NAMES` in `find_raw_credentials`
-    (non-empty value, name only in the error).
-  - `find_credential_files`: flag readable entries in `SECRET_DIRS` whose
-    normalised name starts with `GOVERNANCE_ERROR_DIGEST_KEY` (covers
-    `/run/secrets/governance_error_digest_key`), and the path named by
-    `GOVERNANCE_ERROR_DIGEST_KEY_FILE` if it is readable, by path only.
-  - Lint: `error_digest.key_status` reads `os.environ` through a variable;
-    it should go on #45's reviewed list (it reads only `GOVERNANCE_*` names).
+- #45's tripwire also refuses this key in the agent process:
+  `AGENT_FORBIDDEN_NAMES` (`GOVERNANCE_ERROR_DIGEST_KEY`,
+  `GOVERNANCE_ERROR_DIGEST_KEY_FILE`, non-empty, reported by name), readable
+  `governance_error_digest_key*` entries in `/run/secrets` /
+  `/var/run/secrets`, and the readable file the `_FILE` var points to (by
+  path). It is a tripwire; #44's container split is the boundary.
+  `error_digest.key_status` is not flagged by the lint (it reads through a
+  local `env` alias), so it needs no reviewed-list entry.
 - In a single-process dev setup where the agent runs the stack in-process, the
   agent can read the key. That's the same limit #45 documents: the HMAC then
   protects copies of the log (backups, shared DBs, exported files), not the

@@ -249,7 +249,9 @@ class TestHardening(unittest.TestCase):
             os.environ.pop(ed.ENV_KEY_FILE, None)
             with self.assertRaises(ed.ErrorDigestKeyError):
                 GovernedStack(config={**cfg, "error_digest_required": True}, crypto=crypto)
-        with mock.patch.dict(os.environ, {ed.ENV_REQUIRED: "1", ed.ENV_KEY: KEY_HEX}, clear=False):
+        # The key-holding stack is the sidecar; in agent role it trips #45's tripwire.
+        with mock.patch.dict(os.environ, {ed.ENV_REQUIRED: "1", ed.ENV_KEY: KEY_HEX}, clear=False), \
+                mock.patch("governed_stack.credential_guard._STARTUP_ROLE", "sidecar"):
             s = GovernedStack(config=cfg, crypto=crypto)
             s.engine.storage.close()
 
@@ -412,6 +414,11 @@ class TestPaths(unittest.IsolatedAsyncioTestCase):
         patcher = mock.patch.dict(os.environ, {ed.ENV_KEY: KEY_HEX})
         patcher.start()
         self.addCleanup(patcher.stop)
+        # This test plays the stack/sidecar process that holds the digest key;
+        # an agent-role process holding it trips the #45 credential tripwire.
+        role = mock.patch("governed_stack.credential_guard._STARTUP_ROLE", "sidecar")
+        role.start()
+        self.addCleanup(role.stop)
 
     def make_stack(self):
         d = tempfile.mkdtemp()

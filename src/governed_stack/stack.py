@@ -82,6 +82,7 @@ from .contracts import (  # noqa: E402
     intent_to_govern_dict,
     map_error_code,
 )
+from .credential_guard import assert_agent_environment  # noqa: E402
 from .observability import (  # noqa: E402
     DecisionMetrics,
     decision_label_from_envelope,
@@ -105,6 +106,9 @@ class GovernedStack:
         crypto: Any = None,
         anchor_write_guard: Any = None,
     ) -> None:
+        # Tripwire (not a seal): refuse to build if raw provider tokens are
+        # visible; they belong only in the sidecar (HAVEN_PROCESS_ROLE=sidecar).
+        assert_agent_environment()
         ensure_import_paths()
         # Optional audit_anchor.AnchorWriteGuard: tighten-only BLOCK once too
         # many audit rows are unanchored or the anchor store is unreadable.
