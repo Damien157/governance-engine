@@ -23,6 +23,7 @@ This is **not** a theory of everything, AGI, a formal certificate authority prod
 | **live** | `GovernedStack` | `src/governed_stack/stack.py` | **Yes** — ops → HAIS → Haven2 → optional QP/3DM |
 | **live** | `GovernedActionBus` | `src/governed_stack/action_bus.py` | **Yes** — mutation facade: require_allow before side_effect |
 | **live** | `GovernedMail` | `src/governed_stack/mail.py` | **Yes** — outbound mail gate |
+| **live** | `GmailDraftSink` (partner drafts) | `src/governed_stack/mail_relay_gmail_sink.py` | **No** — runs only after a mail ALLOW; turns a signed, recipient-bound, expiring approval into ONE draft in the partner's Gmail Drafts (`users.drafts.create` only). Can only refuse; no transmit call exists. See [`docs/PILOT_PARTNER_DRAFTS.md`](docs/PILOT_PARTNER_DRAFTS.md) |
 | **live** | `GovernedCalendar` | `src/governed_stack/calendar.py` | **Yes** — calendar write gate |
 | **live** | `GovernedPost` | `src/governed_stack/social.py` | **Yes** — outbound social/post gate |
 | **live** | `GovernedAlgorithm` | `src/governed_stack/algorithm.py` | **Yes** — algorithm run/deploy gate (Purpose→Cost→Risk) |

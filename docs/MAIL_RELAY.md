@@ -210,3 +210,17 @@ Does **not** protect against:
 - If the pre-row write fails, nothing is uploaded and the draft stays
   `in_flight` in the state file (not retried automatically).
 - Tested only against fakes. No live Gmail or Graph call has been made.
+
+## In-process Gmail sink (`mail_relay_gmail_sink.py`)
+
+`GmailDraftSink.deliver(approval)` is the in-process path for the pilot: the
+gate's ALLOW is sealed into a signed `DraftApproval` (`seal_approval`) that
+binds the recipients and expires (default 15 min after the govern() row), and
+the sink creates ONE Gmail draft from it. It reuses this module's
+re-verification, allowlist, error digests and pre/post row format, so
+`find_unfinished_uploads`, `relay_status` and `scripts/audit_verify.py` flag
+its unfinished creates too, and the spool relay never re-uploads a draft the
+sink already made (and vice versa). It closes two spool-path gaps: recipients
+are not bound to anything signed here (an edit to another allowlisted address
+with a recomputed `content_sha256` is uploaded), and there is no approval
+expiry. See [`PILOT_PARTNER_DRAFTS.md`](PILOT_PARTNER_DRAFTS.md).
