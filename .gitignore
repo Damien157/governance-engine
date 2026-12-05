@@ -21,3 +21,5 @@ sim_summary.txt
 
 # CDCL solver: never track a prebuilt binary; build from solvers/cdcl.c
 solvers/cdcl
+# deploy/no-creds provider secret (never commit)
+deploy/no-creds/secrets/

@@ -17,8 +17,12 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import hmac
+import http.client
 import json
 import os
+import socket
+import socketserver
+import stat
 import threading
 import time
 from collections import defaultdict, deque
@@ -117,6 +121,11 @@ def load_sidecar_config(
         "require_persisted_key": require_persisted,
         "rate_limit_per_min": rl,
         "master_api_key": _env("GOVERNANCE_MASTER_API_KEY"),
+        # deploy/no-creds: the sidecar (not the agent) runs the sealed draft
+        # adapter and writes the spool, so the audit signing key never needs
+        # to be in the agent's container. Unset = POST /v1/mail/draft disabled.
+        "draft_spool_dir": _env("GOVERNANCE_DRAFT_SPOOL_DIR"),
+        "draft_allowlist": _env("GOVERNANCE_DRAFT_ALLOWLIST"),
     }
 
 
@@ -577,6 +586,50 @@ class SidecarService:
     # ------------------------------------------------------------------
     # Check (never send)
     # ------------------------------------------------------------------
+
+    # ------------------------------------------------------------------
+    # Sealed drafts (spool only; never sends)
+    # ------------------------------------------------------------------
+
+    def propose_draft(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        """Gate + seal + spool one draft via ``SealedMailAdapter`` in THIS
+        process (it holds the audit key). Returns ``(http_status, payload)``.
+        The payload never echoes subject/body/recipients."""
+        spool_dir = self.config.get("draft_spool_dir")
+        if not spool_dir:
+            return 404, {"error": "drafts_disabled"}
+        if not isinstance(body, dict):
+            return 400, {"error": "bad_request"}
+        to, subject, text, cc = body.get("to"), body.get("subject"), body.get("body"), body.get("cc")
+        if not isinstance(subject, str) or not isinstance(text, str) or not to:
+            return 400, {"error": "bad_request", "reason": "to, subject, body required"}
+        from .mail import GovernedMail
+        from .sealed_mail import SealedMailAdapter, spool_backend
+
+        raw_allow = self.config.get("draft_allowlist")
+        allow = [a.strip() for a in str(raw_allow).split(",") if a.strip()] if raw_allow else None
+        adapter = SealedMailAdapter(
+            spool_backend(str(spool_dir)),
+            mail=GovernedMail(stack=self.stack),
+            recipient_allowlist=allow,
+            bio_judge=self.bio_semantic_judge,
+        )
+        try:
+            out = adapter.propose_draft_sync(to=to, subject=subject, body=text, cc=cc)
+        except Exception as exc:  # content-binding refusal or bad input: fail closed
+            return 200, {"ok": False, "decision": "BLOCK", "written": False,
+                         "reasons": [f"sidecar_draft:{type(exc).__name__}"]}
+        draft = out.get("draft") or {}
+        return 200, {
+            "ok": bool(out.get("ok")),
+            "decision": out.get("decision"),
+            "written": bool(out.get("written")),
+            "stage": out.get("stage"),
+            "reasons": list(out.get("reasons") or []),
+            "entry_id": out.get("entry_id"),
+            "seal_entry_id": out.get("seal_entry_id"),
+            "content_sha256": draft.get("content_sha256"),
+        }
 
     async def check_async(self, body: Dict[str, Any]) -> Dict[str, Any]:
         channel = str(body.get("channel") or "").strip().lower()
@@ -1140,6 +1193,15 @@ def make_handler(service: SidecarService) -> type:
                     result["tenant_id"] = tenant_id
                 self._send(200, result)
                 return
+            if path == "/v1/mail/draft":
+                body, err = self._read_json()
+                if err:
+                    self._send(400, {"error": "bad_request", "reason": err})
+                    return
+                assert body is not None
+                status, draft_out = tenant_svc.propose_draft(body)
+                self._send(status, draft_out)
+                return
             if path == "/v1/review/list":
                 length = int(self.headers.get("Content-Length") or "0")
                 qs = parse_qs(urlparse(self.path).query)
@@ -1236,21 +1298,103 @@ def create_server(
     return httpd, svc
 
 
+class UnixSidecarServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    """HTTP/1.1 sidecar over an ``AF_UNIX`` stream socket.
+
+    Lets the agent reach the sidecar with **no network interface at all**
+    (e.g. ``network_mode: none``): access is by filesystem permission on the
+    socket (owner + group, mode ``0o660`` by default). Serving over a socket
+    is a transport choice; the isolation itself comes from the deployment
+    (separate users, no shared network) — see ``deploy/no-creds/``.
+    """
+
+    daemon_threads = True
+    allow_reuse_address = False
+
+    def server_bind(self) -> None:
+        socketserver.UnixStreamServer.server_bind(self)
+        self.server_name = "localhost"
+        self.server_port = 0
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    """``http.client`` connection to a sidecar on a Unix socket (agent side).
+
+    Example::
+
+        conn = UnixHTTPConnection(os.environ["GOVERNANCE_SOCKET"])
+        conn.request("POST", "/v1/check", body=json.dumps(intent),
+                     headers={"Content-Type": "application/json"})
+    """
+
+    def __init__(self, socket_path: str, timeout: float = 10.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
+def create_unix_server(
+    path: str,
+    service: Optional[SidecarService] = None,
+    *,
+    mode: int = 0o660,
+    config: Optional[Dict[str, Any]] = None,
+) -> Tuple[UnixSidecarServer, SidecarService]:
+    """Construct the sidecar bound to a Unix socket at ``path``.
+
+    A stale *socket* at ``path`` is replaced; any other existing file is a
+    refusal (never unlink something that is not ours). The socket is
+    ``chmod``-ed to ``mode`` after bind; put it in a directory only the
+    sidecar and agent groups can traverse so the brief pre-chmod window is
+    not reachable by other users.
+    """
+    svc = service or SidecarService(config=config)
+    sock_path = Path(path)
+    if sock_path.exists() or sock_path.is_symlink():
+        if not stat.S_ISSOCK(sock_path.lstat().st_mode):
+            raise FileExistsError(f"refusing to replace non-socket path {sock_path}")
+        sock_path.unlink()
+    base = make_handler(svc)
+
+    class _UnixHandler(base):  # type: ignore[misc, valid-type]
+        def address_string(self) -> str:
+            return "unix"
+
+    httpd = UnixSidecarServer(str(sock_path), _UnixHandler)
+    os.chmod(sock_path, mode)
+    return httpd, svc
+
+
 def serve_forever(
     *,
     host: Optional[str] = None,
     port: Optional[int] = None,
     config: Optional[Dict[str, Any]] = None,
     service: Optional[SidecarService] = None,
+    unix_socket: Optional[str] = None,
 ) -> None:
-    """Block serving the sidecar (used by ``scripts/run_sidecar.py``)."""
-    httpd, svc = create_server(service=service, host=host, port=port, config=config)
-    addr = httpd.server_address
+    """Block serving the sidecar (used by ``scripts/run_sidecar.py``).
+
+    With ``unix_socket`` the sidecar listens on that path only (no TCP port).
+    """
+    httpd: Any
+    if unix_socket:
+        httpd, svc = create_unix_server(unix_socket, service=service, config=config)
+        where = f"unix:{unix_socket}"
+    else:
+        httpd, svc = create_server(service=service, host=host, port=port, config=config)
+        addr = httpd.server_address
+        where = f"http://{addr[0]!s}:{addr[1]}"
     tenants = ""
     if svc.registry is not None:
         tenants = f" tenants={svc.registry.tenant_ids()}"
     print(
-        f"governed sidecar listening on http://{addr[0]!s}:{addr[1]} "
+        f"governed sidecar listening on {where} "
         f"(version={_PKG_VERSION} db={svc.config.get('db_path')}{tenants})"
     )
     try:
@@ -1269,6 +1413,9 @@ __all__ = [
     "load_sidecar_config",
     "make_handler",
     "create_server",
+    "create_unix_server",
+    "UnixHTTPConnection",
+    "UnixSidecarServer",
     "serve_forever",
     "DEFAULT_HOST",
     "DEFAULT_PORT",

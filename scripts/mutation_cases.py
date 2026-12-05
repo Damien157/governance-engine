@@ -18,6 +18,11 @@ RELAY = "src/governed_stack/mail_relay_providers.py"
 T = "tests/test_error_digest.py::"
 FINAL = "tests/test_audit_final_decision.py::TestAuditFinalDecision::"
 MAIL = "tests/test_mail_relay.py::TestCraftedErrorText::"
+MR = "src/governed_stack/mail_relay.py"
+SM = "src/governed_stack/sealed_mail.py"
+COMPOSE = "deploy/no-creds/docker-compose.yml"
+RB = "tests/test_mail_relay_boundary.py::"
+CB = "tests/test_credential_boundary.py::"
 AA = "src/governed_stack/audit_anchor.py"
 RA = "src/governed_stack/rekor_anchor.py"
 R = "tests/test_audit_anchor_rekor.py::"
@@ -172,6 +177,38 @@ def error_digest"""),),
     dict(id="sqlite-safe-class", title="sqlite3 names dropped from safe_class", file=ED,
          patches=((" or name in STDLIB_EXCEPTION_NAMES:\n", ":  # MUTATION\n"),),
          tests=(T + "TestSqliteAllowlist::test_real_sqlite_classes_are_labelled",)),
+    # ---- feat/agent-boundary: spool binding, one-use ALLOW, compose ------
+    dict(id="boundary-seal-check", title="relay skips the signed draft-seal check", file=MR,
+         patches=(("        seals = _draft_seal_hashes(storage, entry_id)\n        if not seals:\n",
+                   "        seals = [claimed]  # MUTATION\n        if not seals:\n"),),
+         tests=(RB + "TestReplay::test_different_recipients_under_valid_allow_refused",
+                RB + "TestReplay::test_forged_spool_pointing_at_unsealed_allow_row_refused")),
+    dict(id="boundary-claim-always", title="ALLOW claim always granted (replay)", file=MR,
+         patches=(("        if cur.rowcount == 1:\n            return None\n",
+                   "        return None  # MUTATION\n"),),
+         tests=(RB + "TestReplay::test_same_allow_sent_twice_second_refused",
+                RB + "TestReplay::test_claim_is_atomic_across_relay_instances",
+                RB + "TestReplay::test_allow_consumed_then_other_content_refused_by_claim")),
+    dict(id="boundary-claim-reopen", title="consumed claim reopened for any content", file=MR,
+         patches=(("                \"WHERE mail_relay_allow_claims.content_sha256 = excluded.content_sha256 \"\n"
+                   "                \"AND mail_relay_allow_claims.status = ?\",\n",
+                   "                \"WHERE 1 = 1 OR ? IS NULL\",  # MUTATION\n"),),
+         tests=(RB + "TestReplay::test_same_allow_sent_twice_second_refused",
+                RB + "TestReplay::test_allow_consumed_then_other_content_refused_by_claim")),
+    dict(id="boundary-seal-optional", title="adapter spools when the seal write fails", file=SM,
+         patches=(("        except Exception:\n            return self._denied(STAGE_DRAFT_SEAL, \"BLOCK\", [REASON_DRAFT_SEAL_FAILED],\n"
+                   "                                error_code=\"GOV_AUDIT_UNAVAILABLE\", entry_id=payload.entry_id)\n",
+                   "        except Exception:  # MUTATION\n            seal_id = None\n"),),
+         tests=(RB + "TestSealRequired::test_no_spool_when_seal_write_fails",)),
+    dict(id="boundary-agent-spool", title="agent mounts the draft spool", file=COMPOSE,
+         patches=(("    volumes:\n      - gov-socket:/run/governance\n\nnetworks:",
+                   "    volumes:\n      - gov-socket:/run/governance\n      - mail-outbox:/outbox\n\nnetworks:"),),
+         tests=(CB + "test_compose_agent_has_no_secrets_and_no_provider_route",)),
+    dict(id="boundary-anchor-key-in-agent", title="anchor key also mounted into the agent", file=COMPOSE,
+         patches=(("    group_add: [\"10010\"]\n",
+                   "    group_add: [\"10010\"]\n    secrets: [governance_anchor_signing_key]\n"),),
+         tests=(CB + "test_compose_agent_has_no_secrets_and_no_provider_route",
+                CB + "test_compose_each_secret_mounted_only_into_its_owner")),
     # ---- Rekor rollback-check hardening (follow-up to #56) ----------------
     dict(id="rb-parse-bool", title="logIndex parse accepts bool (int(True)==1)", file=RA,
          patches=(("    if isinstance(value, bool):\n        return None\n", ""),),
