@@ -95,24 +95,52 @@ _NON_ALNUM = re.compile(r"[^0-9a-z]+")
 _WS_RE = re.compile(r"\s+")
 _PUNCT_RE = re.compile(r"[^\w\s]|_")
 
-# Small, explicit Latin lookalike map (Cyrillic / Greek letters that render like
-# ASCII). NOT the full Unicode confusables table (UTS #39). From #48 (Universe).
+# Explicit lookalike map: letters outside ASCII that render like an ASCII
+# letter and that Unicode normalisation does NOT fold (Cyrillic, Greek, Latin
+# extended, IPA, small capitals). NOT the full UTS #39 confusables table.
+# Accented Latin letters are handled by stripping combining marks in ``_fold``,
+# not by this map. First part from #48 (Universe); the rest added in the
+# mail-bio binding follow-up.
 _LOOKALIKES = str.maketrans(
     {
+        # Cyrillic
         "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c",
         "\u0443": "y", "\u0445": "x", "\u0456": "i", "\u0455": "s", "\u0458": "j",
         "\u04bb": "h", "\u0501": "d", "\u051b": "q", "\u051d": "w",
+        "\u043a": "k", "\u043c": "m", "\u043d": "h", "\u0442": "t", "\u0432": "b",
+        "\u0475": "v", "\u04cf": "l", "\u0491": "r",
+        # Greek
         "\u03b1": "a", "\u03bf": "o", "\u03b9": "i", "\u03ba": "k", "\u03c1": "p",
         "\u03bd": "v", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+        "\u03b5": "e", "\u03b7": "n", "\u03b2": "b", "\u03c9": "w",
+        # Latin extended / IPA that look like a plain letter
+        "\u0131": "i", "\u0269": "i", "\u0261": "g", "\u0251": "a", "\u0237": "j",
+        "\u0142": "l", "\u0111": "d", "\u0127": "h", "\u0167": "t", "\u00f8": "o",
+        "\u0180": "b", "\u01b6": "z", "\u0268": "i", "\u0289": "u",
+        # Small capitals
+        "\u1d00": "a", "\u0299": "b", "\u1d04": "c", "\u1d05": "d", "\u1d07": "e",
+        "\u0262": "g", "\u029c": "h", "\u026a": "i", "\u1d0a": "j", "\u1d0b": "k",
+        "\u029f": "l", "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o", "\u1d18": "p",
+        "\u0280": "r", "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v", "\u1d21": "w",
+        "\u028f": "y", "\u1d22": "z",
     }
 )
 
 
 def _fold(s: str) -> str:
-    """NFKC, drop format chars (Cf: zero-width, soft hyphen, bidi), casefold,
-    map Latin lookalikes, every dash (Pd) -> ``-``."""
+    """NFKC, drop format chars (Cf: zero-width, soft hyphen, bidi) and combining
+    marks (Mn/Me: accents, so ``café`` -> ``cafe``), casefold, map lookalikes,
+    every dash (Pd) -> ``-``.
+
+    Only used to build extra normal forms that are judged IN ADDITION to the
+    raw text (strictest wins), so folding can only tighten a decision.
+    """
     t = unicodedata.normalize("NFKC", s or "")
-    t = "".join(ch for ch in t if unicodedata.category(ch) != "Cf")
+    # Decompose so precomposed accented letters expose their combining mark,
+    # drop Cf/Mn/Me, then recompose.
+    t = unicodedata.normalize("NFKD", t)
+    t = "".join(ch for ch in t if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
+    t = unicodedata.normalize("NFKC", t)
     t = t.casefold().translate(_LOOKALIKES)
     return "".join("-" if unicodedata.category(ch) == "Pd" else ch for ch in t)
 
