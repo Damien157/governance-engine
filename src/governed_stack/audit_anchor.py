@@ -27,6 +27,12 @@ Sinks, strongest first (see docs/AUDIT_ANCHORING.md):
 Plus ``LocalAppendOnlyFileSink`` (tests only, not WORM) and ``HttpsPostSink``
 (UNTESTED-LIVE skeleton).
 
+Verifier-side state (``anchor_state``): optional monotonic high-water mark
+kept on the verifier's host. It catches a rolled-back anchor store (git
+force-push, old JSONL or receipt cache) and rollbacks in ``--offline`` mode. It
+is defence in depth, never the rollback reference, and is worthless if the
+agent can write it.
+
 Rollback reference: with Rekor, the verifier queries Rekor itself at verify
 time (``RekorCheck.reference_source``, a ``RekorClient``) for the newest entry
 signed by the anchor key. Local receipt files, and any receipt handed over as
@@ -55,6 +61,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .anchor_key import AnchorPublicKey, assert_key_separation, key_separation_problems
+from .anchor_state import AnchorStateError, AnchorStateStore, make_checkpoint
 from .key_providers import SigningKeyProvider
 
 GENESIS_HASH = "0" * 64
@@ -861,6 +868,7 @@ def _result(cid: str, anchor_verifier: Any) -> Dict[str, Any]:
         "anchor_key_is_audit_key": None,
         "rollback_check": None,
         "rollback_reference_log_index": None,
+        "state_check": "not_configured",
         "warnings": [],
     }
 
@@ -996,6 +1004,51 @@ def _check_rekor(
     return reasons
 
 
+def _check_state(
+    state: AnchorStateStore,
+    cid: str,
+    hashes: Sequence[str],
+    mine: Sequence[Dict[str, Any]],
+    with_rekor: bool,
+    out: Dict[str, Any],
+) -> None:
+    """Monotonic check against the verifier's saved high-water mark, then
+    advance it, but only if this whole run is valid (no reasons so far)."""
+    from .rekor_anchor import global_log_index
+
+    reasons: List[str] = out["reasons"]
+    clean_before = not reasons
+    digests = [anchor_digest(a) for a in mine]
+    idx: Optional[int] = None
+    if with_rekor:
+        found = [global_log_index(a.get("rekor")) for a in mine if isinstance(a.get("rekor"), dict)]
+        known = [i for i in found if i is not None]
+        idx = max(known) if known else None
+    try:
+        saved = state.load()
+    except AnchorStateError as e:
+        reasons.append(f"state_corrupt:{e}")
+        out["state_check"] = "failed"
+        return
+    found_problems = state.problems(saved, chain_id=cid, hashes=hashes,
+                                    anchor_digests=digests, rekor_log_index=idx)
+    reasons.extend(found_problems)
+    if found_problems:
+        out["state_check"] = "failed"
+        return
+    if not clean_before:
+        out["state_check"] = "not_updated"  # consistent, but the run failed elsewhere
+        return
+    try:
+        state.commit(make_checkpoint(chain_id=cid, hashes=hashes, anchor_digests=digests,
+                                     rekor_log_index=idx))
+    except Exception as e:
+        reasons.append(f"state_write_failed:{type(e).__name__}")
+        out["state_check"] = "failed"
+        return
+    out["state_check"] = "initialised" if saved is None else "ok"
+
+
 def verify_against_anchors(
     db_path: str,
     anchors: Sequence[Dict[str, Any]],
@@ -1009,6 +1062,7 @@ def verify_against_anchors(
     now: Optional[float] = None,
     rekor: Optional[RekorCheck] = None,
     check_local_anchor: bool = True,
+    state: Optional[AnchorStateStore] = None,
 ) -> Dict[str, Any]:
     """Compare the local audit chain against published anchors. Fail closed.
 
@@ -1024,8 +1078,18 @@ def verify_against_anchors(
     ``rekor``: every anchor has a receipt that verifies offline and a fresh
     Rekor query (``RekorCheck.reference_source``) shows no newer anchor, no
     fork at the same global logIndex and a head that is in the local chain.
-    ``rollback_check`` in the result says whether that fresh check ran. Any
-    exception becomes ``verifier_error:<Type>``.
+    ``rollback_check`` in the result says whether that fresh check ran.
+
+    ``state`` (``anchor_state.AnchorStateStore``, kept on the *verifier's*
+    host): a monotonic high-water mark. The run also fails if the chain, the
+    anchor list or the newest Rekor index went backwards from, or forked off,
+    the last fully valid run (``state_rollback:*`` / ``state_fork:*``), or if
+    the file is missing (unless ``allow_create``), corrupt or insecure. Only a
+    fully valid run advances it. ``state_check`` in the result reports
+    ``"ok"`` / ``"initialised"`` / ``"not_updated"`` (state consistent, run
+    failed elsewhere) / ``"failed"`` / ``"not_configured"``; it
+    never changes ``rollback_check``. Any exception becomes
+    ``verifier_error:<Type>``.
     """
     cid = chain_id or os.path.basename(str(db_path))
     out = _result(cid, anchor_verifier)
@@ -1068,6 +1132,8 @@ def verify_against_anchors(
                 age = t - float(last["timestamp"])
                 if age > max_anchor_age_s:
                     reasons.append(f"anchor_stale:{int(age)}s>{int(max_anchor_age_s)}s")
+        if state is not None:
+            _check_state(state, cid, snap.hashes, mine, rekor is not None, out)
     except Exception as e:
         reasons.append(f"verifier_error:{type(e).__name__}")
     out["reasons"] = list(dict.fromkeys(reasons))
@@ -1086,6 +1152,8 @@ def verify_with_sink(db_path: str, sink: AnchorSink, **kwargs: Any) -> Dict[str,
         out = _result(cid, kwargs.get("anchor_verifier"))
         detail = str(e) if isinstance(e, AnchorUnavailable) else type(e).__name__
         out["reasons"].append(f"anchor_store_unreachable:{detail}")
+        if kwargs.get("state") is not None:
+            out["state_check"] = "not_updated"  # nothing was compared, nothing is saved
         return out
     return verify_against_anchors(db_path, anchors, **kwargs)
 

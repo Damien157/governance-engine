@@ -171,8 +171,9 @@ def self_test(verbose: bool = True) -> bool:
 def load_cases() -> List[Case]:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from mutation_cases import CASES  # noqa: E402
+    from mutation_cases_anchor_state import CASES as ANCHOR_STATE_CASES  # noqa: E402
 
-    return [Case(**c) for c in CASES]
+    return [Case(**c) for c in [*CASES, *ANCHOR_STATE_CASES]]
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
