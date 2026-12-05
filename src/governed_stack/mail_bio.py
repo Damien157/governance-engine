@@ -23,14 +23,21 @@ Tighten-only:
     mechanical normal form (``bio_policy.canonical_forms``) and keeps the
     strictest stage. A denial from a normal form adds
     ``<prefix>:bio_seal_normalized``.
+  * Binding to the send: an ALLOW envelope from ``GovernedMail`` carries
+    ``scanned_content_sha256`` (``scanned_content_digest`` over the subject,
+    body and attachments as scanned, taken from one read of the attachments).
+    ``connectors.bus_mail_side_effect`` recomputes it
+    (``assert_scanned_content``) and refuses on any mismatch. Integrity, not
+    a signature. Draft/relay paths carry no attachments (see sealed_mail).
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .bio_policy import canonical_forms  # one normaliser, shared with GovernedBio
 from .bio_semantic_judge import (
@@ -44,6 +51,7 @@ from .bio_semantic_judge import (
     judge_bio_request,
     semantic_audit_dict,
 )
+from .connectors import ContentBindingError
 
 # Mail text -> bio request mapping. Mail has no structural bio fields, so it is
 # judged as a low-risk literature request: only the free text can tighten it.
@@ -105,6 +113,43 @@ def _as_text(value: Any, what: str) -> str:
     raise AttachmentNotScannable(f"attachment {what} is not text")
 
 
+def _attachment_parts(attachments: Optional[Iterable[Attachment]]) -> List[tuple]:
+    """``(scanned_text, raw_sha256_or_None)`` for each attachment, in order.
+
+    ``scanned_text`` is exactly what the bio scan reads. ``raw_sha256`` is the
+    SHA-256 of the attachment's raw bytes when its content is bytes-like
+    (``None`` for text), so two byte strings that decode to the same text but
+    are different bytes (BOM, UTF-16 vs UTF-8) still get different digests.
+    """
+    if attachments is None:
+        return []
+    if isinstance(attachments, (str, bytes, bytearray, memoryview, Mapping)):
+        attachments = [attachments]  # type: ignore[list-item]
+    out: List[tuple] = []
+    for att in attachments:
+        if isinstance(att, Mapping):
+            text = att.get("text", att.get("content"))
+            if text is None:
+                raise AttachmentNotScannable("attachment has no text")
+            body_text = _as_text(text, "text")
+            name = att.get("name") or att.get("filename") or ""
+            name = _as_text(name, "name")
+            raw = (
+                hashlib.sha256(bytes(text)).hexdigest()
+                if isinstance(text, (bytes, bytearray, memoryview))
+                else None
+            )
+            out.append((f"{name}\n{body_text}" if name else body_text, raw))
+            continue
+        raw = (
+            hashlib.sha256(bytes(att)).hexdigest()
+            if isinstance(att, (bytes, bytearray, memoryview))
+            else None
+        )
+        out.append((_as_text(att, "value"), raw))
+    return out
+
+
 def attachment_texts(attachments: Optional[Iterable[Attachment]]) -> List[str]:
     """Text of each attachment, in order.
 
@@ -114,23 +159,95 @@ def attachment_texts(attachments: Optional[Iterable[Attachment]]) -> List[str]:
     ``AttachmentNotScannable``: content the check cannot read must never pass
     as clean (callers turn it into REVIEW, never a TypeError to the caller).
     """
-    if attachments is None:
-        return []
-    if isinstance(attachments, (str, bytes, bytearray, memoryview, Mapping)):
-        attachments = [attachments]  # type: ignore[list-item]
-    out: List[str] = []
-    for att in attachments:
-        if isinstance(att, Mapping):
-            text = att.get("text", att.get("content"))
-            if text is None:
-                raise AttachmentNotScannable("attachment has no text")
-            body_text = _as_text(text, "text")
-            name = att.get("name") or att.get("filename") or ""
-            name = _as_text(name, "name")
-            out.append(f"{name}\n{body_text}" if name else body_text)
-            continue
-        out.append(_as_text(att, "value"))
-    return out
+    return [text for text, _raw in _attachment_parts(attachments)]
+
+
+# --- Binding the scan to the send -------------------------------------------
+#
+# The ALLOW envelope carries ``scanned_content_sha256``: a digest over exactly
+# the subject, body and attachment text that the bio check scanned. The send
+# side (``connectors.bus_mail_side_effect``) recomputes it from what it is about
+# to send and refuses on any mismatch. It is an integrity check against a
+# swapped or mutated message after the gate (not a signature: anyone who can
+# forge the whole envelope can forge the digest too).
+
+SCANNED_DIGEST_KEY = "scanned_content_sha256"
+SCANNED_DIGEST_VERSION = 1
+
+
+def _digest_of_parts(subject: Any, body: Any, parts: List[tuple]) -> str:
+    blob = json.dumps(
+        {
+            "v": SCANNED_DIGEST_VERSION,
+            "subject": subject if isinstance(subject, str) else None,
+            "body": body if isinstance(body, str) else None,
+            "attachments": [{"scan": t, "raw_sha256": r} for t, r in parts],
+        },
+        sort_keys=True,
+        ensure_ascii=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(blob.encode("ascii")).hexdigest()
+
+
+def scanned_content_digest(
+    subject: Any,
+    body: Any,
+    attachments: Optional[Iterable[Attachment]] = None,
+) -> str:
+    """SHA-256 over the subject, body and attachments as the bio check reads them.
+
+    Raises ``AttachmentNotScannable`` if an attachment cannot be read: the
+    caller must treat that as "cannot bind" and refuse. Canonical JSON, so the
+    digest does not depend on how the caller built the dict.
+    """
+    return _digest_of_parts(subject, body, _attachment_parts(attachments))
+
+
+def scan_snapshot(
+    subject: str,
+    body: str,
+    attachments: Optional[Iterable[Attachment]] = None,
+) -> Tuple[List[str], str]:
+    """Read the attachments ONCE; return ``(texts_to_scan, digest)``.
+
+    Both come from the same single read, so the text the bio check scans is
+    exactly the text the digest covers, even if the caller mutates an
+    attachment (dict, bytearray) while the scan runs. Raises
+    ``AttachmentNotScannable`` for an unreadable attachment.
+    """
+    parts = _attachment_parts(attachments)
+    return [t for t, _r in parts], _digest_of_parts(subject, body, parts)
+
+
+def assert_scanned_content(result: Mapping[str, Any]) -> None:
+    """Refuse (``ContentBindingError``) unless ``result`` is the message that was scanned.
+
+    Recomputes ``scanned_content_digest`` from the envelope's own ``subject``,
+    ``body`` and ``attachments`` and compares it, in constant time, with the
+    ``scanned_content_sha256`` the gate put there. Fails closed on a missing
+    or malformed digest, an unreadable attachment, or any difference. Call it
+    on the exact object the send is built from.
+    """
+    claimed = result.get(SCANNED_DIGEST_KEY) if isinstance(result, Mapping) else None
+    if not (isinstance(claimed, str) and len(claimed) == 64):
+        raise ContentBindingError(
+            f"mail envelope has no {SCANNED_DIGEST_KEY}: the message is not bound to a bio scan; "
+            "refusing to send"
+        )
+    try:
+        actual = scanned_content_digest(
+            result.get("subject"), result.get("body"), result.get("attachments")
+        )
+    except Exception:
+        raise ContentBindingError(
+            "mail envelope attachments cannot be re-read; refusing to send"
+        ) from None
+    if not hmac.compare_digest(actual, claimed):
+        raise ContentBindingError(
+            "mail content differs from what the bio check scanned "
+            "(subject, body or attachments changed after the gate); refusing to send"
+        )
 
 
 def mail_bio_request(
@@ -385,6 +502,9 @@ __all__ = [
     "MAIL_BIO_INTERVENTION_CLASS",
     "MAIL_BIO_TIMEOUT_MARGIN_S",
     "REASON_NORMALIZED",
+    "SCANNED_DIGEST_KEY",
+    "SCANNED_DIGEST_VERSION",
+    "assert_scanned_content",
     "attachment_texts",
     "canonical_forms",
     "fail_closed_review",
@@ -393,4 +513,6 @@ __all__ = [
     "mail_bio_request",
     "reason_codes",
     "record_mail_bio_denial",
+    "scan_snapshot",
+    "scanned_content_digest",
 ]
