@@ -116,11 +116,18 @@ class SinkCase(unittest.TestCase):
 
     def setUp(self):
         RecordingTransport.instances = []
-        patcher = mock.patch.dict(os.environ, {"GOVERNANCE_ERROR_DIGEST_KEY": TEST_DIGEST_KEY_HEX})
-        patcher.start()
-        self.addCleanup(patcher.stop)
         # This test plays the stack/sidecar process that holds the digest key;
         # an agent-role process holding it trips the #45 credential tripwire.
+        # HAVEN_PROCESS_ROLE belongs in the same patch.dict as the key, but
+        # the role is cached at import (_STARTUP_ROLE). A live env change
+        # after startup is refused, so the cache is patched too (same as
+        # test_error_digest and test_mail_relay).
+        patcher = mock.patch.dict(os.environ, {
+            "GOVERNANCE_ERROR_DIGEST_KEY": TEST_DIGEST_KEY_HEX,
+            "HAVEN_PROCESS_ROLE": "sidecar",
+        })
+        patcher.start()
+        self.addCleanup(patcher.stop)
         role = mock.patch("governed_stack.credential_guard._STARTUP_ROLE", "sidecar")
         role.start()
         self.addCleanup(role.stop)
