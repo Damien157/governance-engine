@@ -1,5 +1,6 @@
 """Unit tests for tests/boundary/check_agent_boundary.py logic that can run
-without Docker: the TCP-reached rule and the proxy lookalike probes."""
+without Docker: the TCP-reached rule, the proxy lookalike probes, and the
+rule that a missing credential_guard FAILs rather than skipping."""
 import importlib.util
 import socket
 import ssl
@@ -110,7 +111,9 @@ def _no_creds():
     return []
 
 
-_no_creds.source = "test"  # type: ignore[attr-defined]
+# Stands in for a working credential_guard scan: the check now FAILs if
+# the source is missing or not "credential_guard".
+_no_creds.source = "credential_guard"  # type: ignore[attr-defined]
 
 
 class TestExpectProxy(unittest.TestCase):
@@ -137,6 +140,112 @@ class TestExpectProxy(unittest.TestCase):
     def test_no_proxy_expected_none_set_passes(self):
         # The relay case: no proxy and none expected; probes simply do not run.
         self.assertEqual(self._main({}), 0)
+
+
+
+class _Guard:
+    """Stand-in for a loaded credential_guard module: no findings."""
+
+    @staticmethod
+    def find_raw_credentials(environ):
+        return []
+
+    @staticmethod
+    def find_credential_files():
+        return []
+
+
+def _old_findings_on_missing_guard(found):
+    """Replicate the pre-#45-merge skip: ImportError only set the source
+    string, added no finding, and the check could still PASS."""
+    return [f for f in found if f != "credential_guard:not_installed"]
+
+
+class TestCredentialGuardRequired(unittest.TestCase):
+    """A missing credential_guard must FAIL, not skip the tripwire."""
+
+    def _clean_other_scanners(self):
+        return mock.patch.multiple(
+            cab,
+            SECRET_DIRS=(),
+            HOME_DOTFILES=(),
+            KEYCHAIN_DIRS=(),
+        )
+
+    def _clean_boundary(self):
+        # Local import inside _credential_findings; patch the module attrs.
+        import governed_stack.credential_boundary as cb
+        return mock.patch.multiple(
+            cb,
+            scan_environment=mock.Mock(return_value=[]),
+            scan_secret_files=mock.Mock(return_value=[]),
+        )
+
+    def test_missing_guard_is_a_finding_old_rule_would_have_passed(self):
+        # The red test: under the old skip, source was
+        # "credential_guard:not_installed" and no finding was added, so a
+        # clean boundary scan still PASSed. The new rule must fail.
+        with mock.patch.object(cab, "_import_credential_guard",
+                               side_effect=ImportError("missing")),              self._clean_other_scanners(), self._clean_boundary():
+            findings = cab._credential_findings()
+        self.assertIn("credential_guard:not_installed", findings)
+        self.assertEqual(getattr(cab._credential_findings, "source"),
+                         "credential_guard:not_installed")
+        old = _old_findings_on_missing_guard(findings)
+        self.assertEqual(old, [], "old skip would have reported no findings")
+
+    def test_missing_guard_makes_main_fail_when_the_rest_is_clean(self):
+        clean = {}
+        with mock.patch.dict(cab.os.environ, clean, clear=True),              mock.patch.object(cab, "_import_credential_guard",
+                               side_effect=ImportError("missing")),              self._clean_other_scanners(), self._clean_boundary(),              mock.patch.object(cab, "_direct", return_value=(False, "dns_failed:x")),              mock.patch.object(cab.socket, "create_connection", side_effect=OSError()),              mock.patch.object(cab, "_gate", return_value={"ok": True}),              mock.patch("builtins.print"):
+            rc = cab.main()
+        self.assertEqual(rc, 1)
+
+    def test_present_guard_with_clean_scanners_passes(self):
+        clean = {}
+        with mock.patch.dict(cab.os.environ, clean, clear=True),              mock.patch.object(cab, "_import_credential_guard",
+                               return_value=_Guard()),              self._clean_other_scanners(), self._clean_boundary(),              mock.patch.object(cab, "_direct", return_value=(False, "dns_failed:x")),              mock.patch.object(cab.socket, "create_connection", side_effect=OSError()),              mock.patch.object(cab, "_gate", return_value={"ok": True}),              mock.patch("builtins.print"):
+            rc = cab.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(getattr(cab._credential_findings, "source"),
+                         "credential_guard")
+
+
+
+def _findings_with_source(source, findings=None):
+    def _fn():
+        return list(findings or [])
+
+    _fn.source = source  # type: ignore[attr-defined]
+    return _fn
+
+
+class TestCredentialScanSourceRequired(unittest.TestCase):
+    """main() must require credential_scan_source == "credential_guard".
+
+    This is a separate clause from the not_installed finding: a findings
+    function that returns nothing but a non-guard source would PASS if
+    that clause were removed.
+    """
+
+    def _main(self, source):
+        fn = _findings_with_source(source)
+        with mock.patch.dict(cab.os.environ, {}, clear=True), \
+             mock.patch.object(cab, "_credential_findings", fn), \
+             mock.patch.object(cab, "_direct", return_value=(False, "dns_failed:x")), \
+             mock.patch.object(cab.socket, "create_connection", side_effect=OSError()), \
+             mock.patch.object(cab, "_gate", return_value={"ok": True}), \
+             mock.patch("builtins.print"):
+            return cab.main()
+
+    def test_empty_findings_with_non_guard_source_fails(self):
+        # Goes red if ``and report["credential_scan_source"] == "credential_guard"``
+        # is removed from main(): findings are empty and every other check
+        # is clean, so only that clause makes this a FAIL.
+        self.assertEqual(self._main("credential_guard:not_installed"), 1)
+
+    def test_empty_findings_with_guard_source_passes(self):
+        self.assertEqual(self._main("credential_guard"), 0)
 
 
 if __name__ == "__main__":
