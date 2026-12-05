@@ -26,7 +26,14 @@ from typing import Any, Dict, Iterable, List, Optional, Union
 
 from .bio_semantic_judge import DEFAULT_JUDGE, BioSemanticJudge
 from .contracts import validate_mail_scan
-from .mail_bio import Attachment, mail_bio_check_async, record_mail_bio_denial
+from .mail_bio import (
+    SCANNED_DIGEST_KEY,
+    Attachment,
+    fail_closed_review,
+    mail_bio_check_async,
+    record_mail_bio_denial,
+    scan_snapshot,
+)
 from .stack import GovernedStack, ensure_import_paths
 
 ensure_import_paths()
@@ -179,18 +186,36 @@ class GovernedMail:
         cc_list = _normalize_recipients(cc) if cc is not None else []
         intent = intent_for_scan(subject, body)
         att_list = _normalize_attachments(attachments)
+        # Read the attachments ONCE, here, before the scan thread runs. The scan
+        # text and the ALLOW envelope's ``scanned_content_sha256`` both come
+        # from that one read, so mutating an attachment (dict, bytearray) while
+        # the scan is in flight cannot make the scanned text differ from the
+        # digested text. An unreadable attachment is left to the scan itself,
+        # which turns it into REVIEW (fail closed); there is then no digest.
+        scan_atts: Any
+        digest: Optional[str]
+        try:
+            scan_atts, digest = scan_snapshot(subject, body, att_list)
+        except Exception:
+            scan_atts, digest = att_list, None
         # Bio check first (shared with sealed mail / sidecar / GovernedBio).
         # Recipient addresses are never passed in; only display names (free
         # text) are. BLOCK is terminal: govern() is not called.
         sealed = await mail_bio_check_async(
             subject,
             body,
-            attachments=att_list,
+            attachments=scan_atts,
             judge=self.bio_judge,
             reason_prefix=MAIL_BIO_REASON_PREFIX,
             timeout_s=self.bio_timeout_s,
             display_names=recipient_display_names(recipients + cc_list),
         )
+        if sealed is None and digest is None:
+            # No digest means the content could not be read as one snapshot, so
+            # nothing can be bound to the send. Never ALLOW on that.
+            sealed = fail_closed_review(
+                MAIL_BIO_REASON_PREFIX, self.bio_judge, "attachment_not_scannable"
+            )
         if sealed is not None and sealed.get("decision") == "REVIEW":
             # Strictest wins across gates too: a bio REVIEW must not soften a
             # govern() BLOCK. govern() runs only to floor the decision; its
@@ -233,6 +258,9 @@ class GovernedMail:
             "body": body,
             "cc": cc_list,
             "attachments": list(att_list or []),
+            # Binds the scan to the send: only present on an ALLOW built from
+            # one read of the content that was scanned (see mail_bio).
+            SCANNED_DIGEST_KEY: digest if ok else None,
             "blocked_send": not ok,
         }
 

@@ -21,6 +21,7 @@ body/text than the one that was gated.
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional, Protocol, runtime_checkable
 
@@ -84,6 +85,7 @@ class MailSender(Protocol):
         body: str,
         cc: Any = None,
         gate_result: Optional[dict] = None,
+        attachments: Any = None,
     ) -> dict: ...
 
 
@@ -133,6 +135,7 @@ class MockMailSender:
         body: str,
         cc: Any = None,
         gate_result: Optional[dict] = None,
+        attachments: Any = None,
     ) -> dict:
         record = {
             "mock": True,
@@ -140,6 +143,7 @@ class MockMailSender:
             "subject": subject,
             "body": body,
             "cc": cc,
+            "attachments": attachments,
             "entry_id": (gate_result or {}).get("entry_id"),
         }
         self.sent.append(record)
@@ -224,23 +228,56 @@ class MockBioTicketLogger:
         return record
 
 
+def _sender_accepts_attachments(sender: Any) -> bool:
+    try:
+        params = inspect.signature(sender.send).parameters
+    except (TypeError, ValueError):
+        return False
+    return "attachments" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
 def bus_mail_side_effect(sender: MailSender) -> Callable[[dict], Any]:
     """Return a bus ``side_effect`` that sends mail via ``sender`` after ALLOW.
 
     Reads **only** from the gate ``result`` envelope (``to``, ``subject``,
-    ``body``, optional ``cc``). Closed-over content kwargs are rejected by
-    signature — passing ``body=`` / ``subject=`` raises ``TypeError``.
-    Real Gmail/SDK calls belong *only* inside ``sender.send`` (invoked here).
+    ``body``, optional ``cc`` and ``attachments``). Closed-over content kwargs
+    are rejected by signature — passing ``body=`` / ``subject=`` raises
+    ``TypeError``. Real Gmail/SDK calls belong *only* inside ``sender.send``
+    (invoked here).
+
+    Before sending it recomputes the digest of the subject, body and
+    attachments in the envelope and compares it with
+    ``scanned_content_sha256`` (the digest of what the bio check scanned);
+    a missing digest or any difference raises ``ContentBindingError`` and
+    nothing is sent. Attachments that were scanned are passed to
+    ``sender.send(attachments=...)``; a sender that cannot take them is refused
+    rather than having them silently dropped.
     """
 
     def _side_effect(result: dict) -> Any:
         assert_bound_content(result, "mail")
+        # Lazy import: mail_bio pulls in the bio judge; connectors stays light.
+        from .mail_bio import assert_scanned_content
+
+        assert_scanned_content(result)
+        attachments = result.get("attachments") or None
+        kwargs: dict = {}
+        if attachments:
+            if not _sender_accepts_attachments(sender):
+                raise ContentBindingError(
+                    "mail side_effect: the envelope carries attachments but the sender "
+                    "cannot take them; refusing to drop scanned attachments silently"
+                )
+            kwargs["attachments"] = attachments
         return sender.send(
             to=_require_envelope_field(result, "to", channel="mail"),
             subject=_require_envelope_field(result, "subject", channel="mail"),
             body=_require_envelope_field(result, "body", channel="mail"),
             cc=result.get("cc"),
             gate_result=result,
+            **kwargs,
         )
 
     return _side_effect
