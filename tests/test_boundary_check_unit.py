@@ -211,5 +211,42 @@ class TestCredentialGuardRequired(unittest.TestCase):
                          "credential_guard")
 
 
+
+def _findings_with_source(source, findings=None):
+    def _fn():
+        return list(findings or [])
+
+    _fn.source = source  # type: ignore[attr-defined]
+    return _fn
+
+
+class TestCredentialScanSourceRequired(unittest.TestCase):
+    """main() must require credential_scan_source == "credential_guard".
+
+    This is a separate clause from the not_installed finding: a findings
+    function that returns nothing but a non-guard source would PASS if
+    that clause were removed.
+    """
+
+    def _main(self, source):
+        fn = _findings_with_source(source)
+        with mock.patch.dict(cab.os.environ, {}, clear=True), \
+             mock.patch.object(cab, "_credential_findings", fn), \
+             mock.patch.object(cab, "_direct", return_value=(False, "dns_failed:x")), \
+             mock.patch.object(cab.socket, "create_connection", side_effect=OSError()), \
+             mock.patch.object(cab, "_gate", return_value={"ok": True}), \
+             mock.patch("builtins.print"):
+            return cab.main()
+
+    def test_empty_findings_with_non_guard_source_fails(self):
+        # Goes red if ``and report["credential_scan_source"] == "credential_guard"``
+        # is removed from main(): findings are empty and every other check
+        # is clean, so only that clause makes this a FAIL.
+        self.assertEqual(self._main("credential_guard:not_installed"), 1)
+
+    def test_empty_findings_with_guard_source_passes(self):
+        self.assertEqual(self._main("credential_guard"), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
