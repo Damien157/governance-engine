@@ -27,12 +27,14 @@ Mail is the fastest way to hit content-binding, intent hashing, and human REVIEW
   only mail tool. If it also holds a raw Gmail/Outlook tool (`create_draft`,
   `send_message`, ...), it can skip the gate; the seal is not enforced in that
   setup.
-- **Draft backend:** the repo ships a spool backend (`spool_backend`, local JSON
-  handoff files with `content_sha256`, no credentials). Turning a spooled draft
-  into a draft in the partner's mailbox (Gmail, Outlook or other) is done by a
-  host process that holds the partner's credentials; that piece is not in this
-  repo and must be named and agreed per partner before kickoff, along with the
-  mail provider and the recipient allowlist (`SEALED_MAIL_ALLOWLIST`).
+- **Draft backend:** drafts land in the partner's own Gmail Drafts folder
+  through `GmailDraftSink` (`src/governed_stack/mail_relay_gmail_sink.py`,
+  plugged into the adapter with `partner_drafts_backend`), or through the #41
+  spool relay (`mail_relay`, Gmail or Outlook). Both create drafts only; the
+  partner presses Send in their own mail client. The Gmail token
+  (`gmail.compose`) is held by the relay/sidecar process only, never by the
+  assistant. Agree the mail provider and the recipient allowlist per partner
+  before kickoff. See [`PILOT_PARTNER_DRAFTS.md`](PILOT_PARTNER_DRAFTS.md).
 
 **In scope**
 
