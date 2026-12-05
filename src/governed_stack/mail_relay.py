@@ -16,8 +16,18 @@ Per relay run (``MailRelay.run``), under an exclusive ``flock`` on the spool:
        * ``connectors.assert_bound_content(..., "mail")`` on the record;
        * the govern() row named by ``entry_id`` exists in the chain, says
          ALLOW, and its scanned intent is exactly this subject and body;
-       * no sealed-mail denial row refers to that entry.
+       * no sealed-mail denial row refers to that entry;
+       * exactly one signed ``sealed_draft:allow`` row (written by
+         ``SealedMailAdapter`` before it spooled) names that entry, and its
+         ``content_sha256`` (to/cc/subject/body) equals the spooled draft's:
+         a forged or re-addressed spool entry has no matching signed row.
      Any failure: refused, nothing uploaded, reason codes recorded.
+  2b. Each ALLOW row is used at most once: before the provider call the relay
+     claims the entry_id in ``mail_relay_allow_claims`` (UNIQUE entry_id,
+     compare-and-set in one SQLite statement, so two relay processes on the
+     same relay DB cannot both claim it). A claim is reopened only for the
+     same content after an outcome that certainly reached nobody
+     (``retry_later``); anything else is refused ``allow_row_already_consumed``.
   3. Partner recipient allowlist: every to/cc/bcc address must be on it.
      An empty allowlist refuses everything.
   4. Idempotency by ``content_sha256`` in ``.mail_relay_state.json`` beside
@@ -236,6 +246,24 @@ def _entry_tightened(storage: Any, entry_id: str) -> bool:
     return False
 
 
+DRAFT_SEAL_RESULT = "sealed_draft:allow"
+DRAFT_SEAL_ACTION = "sealed_mail_draft"
+
+
+def _draft_seal_hashes(storage: Any, entry_id: str) -> List[Any]:
+    """``content_sha256`` of every signed draft-seal row naming ``entry_id``
+    (read from the signed intent; an unreadable seal row yields ``None``)."""
+    out: List[Any] = []
+    for r in _decoded_rows(storage, "result = ?", (DRAFT_SEAL_RESULT,)):
+        intent = r["intent"]
+        if not isinstance(intent, dict):
+            out.append(None)
+            continue
+        if intent.get("action") == DRAFT_SEAL_ACTION and intent.get("governed_entry_id") == entry_id:
+            out.append(intent.get("content_sha256") if r["decision"] == "ALLOW" else None)
+    return out
+
+
 def verify_spool_record(record: Any, storage: Any) -> Tuple[Optional[RelayDraft], List[str]]:
     """Re-verify one spooled draft against its seal and the signed audit chain.
 
@@ -300,6 +328,18 @@ def verify_spool_record(record: Any, storage: Any) -> Tuple[Optional[RelayDraft]
             return None, [R_PREFIX + "governed_entry_denied"]
         if _entry_tightened(storage, entry_id):
             return None, [R_PREFIX + "governed_final_not_allow"]
+        # Approved hash: a signed seal row for this ALLOW must carry exactly
+        # this content hash (covers to/cc too, which the govern() row does
+        # not). govern() may return a cached entry for repeated text, so an
+        # entry can have several seals; any unreadable one fails closed, and
+        # the allow claim still lets the entry be used once.
+        seals = _draft_seal_hashes(storage, entry_id)
+        if not seals:
+            return None, [R_PREFIX + "draft_seal_missing"]
+        if not all(isinstance(h, str) and SHA256_RE.match(h) for h in seals):
+            return None, [R_PREFIX + "draft_seal_unreadable"]
+        if not any(hmac.compare_digest(h, claimed) for h in seals):
+            return None, [R_PREFIX + "approved_hash_mismatch"]
     except Exception:
         return None, [R_PREFIX + "governed_row_unreadable"]
 
@@ -534,7 +574,18 @@ class _StopRun(Exception):
 class MailRelay:
     """Draft-only relay from a sealed spool to one partner mailbox."""
 
-    def __init__(self, *, config: PartnerConfig, provider: DraftProvider, storage: Any) -> None:
+    def __init__(
+        self,
+        *,
+        config: PartnerConfig,
+        provider: DraftProvider,
+        storage: Any,
+        gate_storage: Any = None,
+    ) -> None:
+        """``storage``: the relay's own audit chain (relay rows, allow claims).
+        ``gate_storage``: the gate's chain that holds the govern() ALLOW and
+        draft-seal rows (read only; default ``storage``). Split them when the
+        relay runs in its own process/container, so each DB keeps one writer."""
         # The relay stores provider error digests: same start-up key check as the stack.
         require_key_at_startup()
         for attr in ("log_decision", "verify_chain", "conn"):
@@ -542,9 +593,14 @@ class MailRelay:
                 raise TypeError(f"storage must provide {attr} (AuditStorage)")
         if not callable(getattr(provider, "upload_draft", None)):
             raise TypeError("provider must implement upload_draft(RelayDraft)")
+        if gate_storage is not None:
+            for attr in ("verify_chain", "conn"):
+                if not hasattr(gate_storage, attr):
+                    raise TypeError(f"gate_storage must provide {attr} (AuditStorage)")
         self.config = config
         self.provider = provider
         self.storage = storage
+        self.gate_storage = storage if gate_storage is None else gate_storage
         self._thread_lock = threading.Lock()
         self._unknown_keys: set = set()
         self._uploaded_keys: set = set()
@@ -565,6 +621,7 @@ class MailRelay:
         phase: str = "single",
         attempt_id: Optional[str] = None,
         pending: Optional[Tuple[str, str]] = None,
+        content_sha256: Optional[str] = None,
     ) -> str:
         """One signed relay row. Everything that matters is in the *intent*
         (inside the entry hash); ``metadata`` only mirrors it. ``phase`` is
@@ -591,6 +648,7 @@ class MailRelay:
             "pending_entry_hash": None if pending is None else pending[1],
             "recipient_count": recipient_count,
             "error": error,
+            "content_sha256": content_sha256,
             "provider_ref_sha256": None if provider_ref is None else _sha256(provider_ref),
             "subject_sha256": None if subject is None else _sha256(subject),
             "body_sha256": None if body is None else _sha256(body),
@@ -615,6 +673,55 @@ class MailRelay:
         if r is None or not r["entry_hash"]:
             raise LookupError("pending row not found")
         return str(r["entry_hash"])
+
+    # ---- one use per ALLOW row ----
+    _CLAIMS_DDL = (
+        "CREATE TABLE IF NOT EXISTS mail_relay_allow_claims ("
+        "entry_id TEXT PRIMARY KEY, content_sha256 TEXT NOT NULL, "
+        "attempt_id TEXT NOT NULL, status TEXT NOT NULL)"
+    )
+
+    def _claim_allow(self, entry_id: str, content_sha: str, attempt_id: str) -> Optional[str]:
+        """Atomically claim ``entry_id`` for this attempt. ``None`` = claimed;
+        else a refusal code. One statement (UPSERT with a guard), so two relay
+        processes on the same relay DB cannot both win. A claim is reopened
+        only for the SAME content after ``retry_later`` (nothing was sent).
+
+        Assumptions (documented residuals):
+        - One relay DB. The guarantee comes from SQLite serialising writes to
+          one file. Several relay instances with separate DBs could each claim
+          the same entry; scaling out needs a shared claim store.
+        - A crash after claiming leaves the row ``in_flight`` forever. That is
+          fail-closed (no second send), but the draft is stuck. It must be
+          resolved by an operator who checks the provider first, because the
+          upload may have happened before the crash."""
+        conn = self.storage.conn
+        with conn:
+            conn.execute(self._CLAIMS_DDL)
+            cur = conn.execute(
+                "INSERT INTO mail_relay_allow_claims (entry_id, content_sha256, attempt_id, status) "
+                "VALUES (?, ?, ?, 'in_flight') ON CONFLICT(entry_id) DO UPDATE SET "
+                "attempt_id = excluded.attempt_id, status = 'in_flight' "
+                "WHERE mail_relay_allow_claims.content_sha256 = excluded.content_sha256 "
+                "AND mail_relay_allow_claims.status = ?",
+                (entry_id, content_sha, attempt_id, RETRY_LATER),
+            )
+        if cur.rowcount == 1:
+            return None
+        row = conn.execute(
+            "SELECT content_sha256 FROM mail_relay_allow_claims WHERE entry_id = ?", (entry_id,)
+        ).fetchone()
+        if row is not None and row[0] != content_sha:
+            return "allow_row_consumed_by_other_content"
+        return "allow_row_already_consumed"
+
+    def _settle_claim(self, entry_id: Optional[str], attempt_id: str, status: str) -> None:
+        conn = self.storage.conn
+        with conn:
+            conn.execute(
+                "UPDATE mail_relay_allow_claims SET status = ? WHERE entry_id = ? AND attempt_id = ?",
+                (status, entry_id, attempt_id),
+            )
 
     def _audit_or_stop(self, out: Dict[str, Any], **kw: Any) -> None:
         try:
@@ -672,6 +779,8 @@ class MailRelay:
             try:
                 chain = self.storage.verify_chain()
                 chain_ok = bool(chain.get("valid"))
+                if chain_ok and self.gate_storage is not self.storage:
+                    chain_ok = bool(self.gate_storage.verify_chain().get("valid"))
             except Exception as exc:
                 summary["error"] = error_digest(exc)
                 chain_ok = False
@@ -747,7 +856,7 @@ class MailRelay:
             draft, reasons = None, [R_PREFIX + "spool_unparseable"]
             out["error"] = error_digest(exc)
         else:
-            draft, reasons = verify_spool_record(record, self.storage)
+            draft, reasons = verify_spool_record(record, self.gate_storage)
             if isinstance(record, dict):
                 s, b, e = record.get("subject"), record.get("body"), record.get("entry_id")
                 subject = s if isinstance(s, str) else None
@@ -809,7 +918,22 @@ class MailRelay:
             recipient_count=len(draft.to) + len(draft.cc),
             attempt=attempt,
             attempt_id=attempt_id,
+            content_sha256=ch,
         )
+        # One use per ALLOW row (atomic claim), before any state change.
+        # verify_spool_record already checked entry_id, but this guard must
+        # survive `python -O` (which strips asserts), so it is explicit.
+        if not isinstance(entry_id, str) or not entry_id:
+            claim_refusal: Optional[str] = "allow_claim_entry_id_missing"
+        else:
+            claim_refusal = self._claim_allow(entry_id, ch, attempt_id)
+        if claim_refusal is not None:
+            reasons = [R_PREFIX + claim_refusal]
+            out.update(status=REFUSED, reasons=reasons)
+            self._audit_or_stop(out, status=REFUSED, reasons=reasons, **{
+                k: v for k, v in common.items() if k not in ("attempt", "attempt_id")})
+            log.warning("mail_relay refused content=%s reasons=%s", ch[:12], reasons)
+            return None
         # Pre-call: state in_flight (fsynced), then the signed upload_started
         # row. No pre-row -> no provider call.
         state.set_draft(ch, status="in_flight", attempts=attempt, file=path.name, attempt_id=attempt_id)
@@ -842,6 +966,7 @@ class MailRelay:
                 new_status = FAILED_PERMANENT
             reasons = [f"{R_PREFIX}provider_{kind}"]
             state.set_draft(ch, status=new_status, attempts=attempt, error=err)
+            self._settle_claim(entry_id, attempt_id, new_status)
             out.update(status=new_status, reasons=reasons, error=err)
             self._audit_or_stop(
                 out, status=new_status, reasons=reasons, error=err, phase="post", pending=pending, **common
@@ -852,6 +977,7 @@ class MailRelay:
         state.set_draft(
             ch, status=UPLOADED, attempts=attempt, provider_ref_sha256=_sha256(ref)
         )
+        self._settle_claim(entry_id, attempt_id, UPLOADED)
         out.update(status=UPLOADED, provider_ref=ref)
         self._audit_or_stop(
             out, status=UPLOADED, reasons=[], provider_ref=ref, phase="post", pending=pending, **common
@@ -872,6 +998,59 @@ def provider_from_env(provider: str) -> DraftProvider:
     raise ValueError("provider must be 'gmail' or 'outlook'")
 
 
+def provider_from_token_file(provider: str, token_file: str) -> DraftProvider:
+    """deploy/no-creds construction: token from a mounted secret file."""
+    from .mail_relay_providers import GmailDraftsClient, GraphDraftsClient, file_token
+
+    if provider == "gmail":
+        return GmailDraftsClient(file_token(token_file))
+    if provider == "outlook":
+        return GraphDraftsClient(file_token(token_file))
+    raise ValueError("provider must be 'gmail' or 'outlook'")
+
+
+def open_gate_snapshot(gate_db: str, gate_public_key: str) -> Tuple[Any, Any]:
+    """Read-only snapshot of the gate's audit DB, verified with the gate's
+    PUBLIC key only (the relay never holds the gate's signing key).
+
+    Copies the live DB through a ``mode=ro`` SQLite connection (SQLite backup
+    API) into a private temp dir; returns ``(storage, cleanup)``. The local
+    truncation anchor (#35) is not checked on the copy; off-box anchoring is
+    the tail guard."""
+    import shutil
+    import sqlite3
+    import tempfile
+
+    from certified_governance_unified import AuditStorage, CryptoEngine
+
+    from .key_providers import PublicKeyOnlyProvider
+
+    with open(gate_public_key, "rb") as fh:
+        verifier = PublicKeyOnlyProvider(fh.read())
+    tmpdir = tempfile.mkdtemp(prefix="relay-gate-")
+    copy = os.path.join(tmpdir, "gate.db")
+    try:
+        src = sqlite3.connect(f"file:{os.path.abspath(gate_db)}?mode=ro", uri=True)
+        dst = sqlite3.connect(copy)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        storage = AuditStorage(copy, CryptoEngine(provider=verifier), anchor_path="")
+    except Exception:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise
+
+    def cleanup() -> None:
+        try:
+            storage.close()
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    return storage, cleanup
+
+
 def main(argv: Optional[List[str]] = None) -> int:  # pragma: no cover - entrypoint
     import argparse
 
@@ -881,21 +1060,52 @@ def main(argv: Optional[List[str]] = None) -> int:  # pragma: no cover - entrypo
     p.add_argument("--provider", choices=("gmail", "outlook"), required=True)
     p.add_argument("--allowlist", default=os.environ.get("HAVEN_RELAY_ALLOWLIST", ""))
     p.add_argument("--status", action="store_true", help="Only report unfinished uploads")
+    # Split mode (deploy/no-creds): relay in its own container.
+    p.add_argument("--gate-db", help="gate audit DB (read-only snapshot)")
+    p.add_argument("--gate-public-key", help="gate audit public key PEM (verify only)")
+    p.add_argument("--relay-db", help="relay's own audit DB (relay rows, allow claims)")
+    p.add_argument("--relay-key", help="relay's own signing key PEM (must exist)")
+    p.add_argument("--token-file", help="provider token file (mounted secret)")
     args = p.parse_args(argv)
-    from .mail import GovernedMail
+    split = [args.gate_db, args.gate_public_key, args.relay_db, args.relay_key, args.token_file]
+    if any(split) and not all(split):
+        p.error("split mode needs --gate-db --gate-public-key --relay-db --relay-key --token-file")
+    cleanup = None
+    if all(split):
+        from certified_governance_unified import AuditStorage, CryptoEngine
 
-    stack = GovernedMail._build_default_stack()  # same audit DB as sealed_mail_mcp
+        storage = AuditStorage(
+            args.relay_db, CryptoEngine(private_key_path=args.relay_key, require_persisted_key=True)
+        )
+        provider = provider_from_token_file(args.provider, args.token_file)
+    else:
+        from .mail import GovernedMail
+
+        stack = GovernedMail._build_default_stack()  # same audit DB as sealed_mail_mcp
+        storage = stack.engine.storage
+        provider = provider_from_env(args.provider)
     if args.status:
-        rep = relay_status(stack.engine.storage, args.partner)
+        rep = relay_status(storage, args.partner)
         print(json.dumps(rep, indent=2, sort_keys=True))
         return 0 if rep["ok"] else 3
-    cfg = PartnerConfig.build(
-        partner_id=args.partner,
-        spool_dir=args.spool,
-        recipient_allowlist=[a for a in (s.strip() for s in args.allowlist.split(",")) if a],
-    )
-    relay = MailRelay(config=cfg, provider=provider_from_env(args.provider), storage=stack.engine.storage)
-    out = relay.run()
+    gate_storage = None
+    if all(split):
+        try:
+            gate_storage, cleanup = open_gate_snapshot(args.gate_db, args.gate_public_key)
+        except Exception as exc:
+            print(json.dumps({"status": "gate_snapshot_failed", "error": error_digest(exc)}))
+            return 1
+    try:
+        cfg = PartnerConfig.build(
+            partner_id=args.partner,
+            spool_dir=args.spool,
+            recipient_allowlist=[a for a in (s.strip() for s in args.allowlist.split(",")) if a],
+        )
+        relay = MailRelay(config=cfg, provider=provider, storage=storage, gate_storage=gate_storage)
+        out = relay.run()
+    finally:
+        if cleanup is not None:
+            cleanup()
     for r in out["results"]:
         r.pop("provider_ref", None)
     print(json.dumps(out, indent=2, sort_keys=True))
@@ -916,6 +1126,8 @@ __all__ = [
     "check_allowlist",
     "find_unfinished_uploads",
     "relay_status",
+    "open_gate_snapshot",
     "provider_from_env",
+    "provider_from_token_file",
     "verify_spool_record",
 ]

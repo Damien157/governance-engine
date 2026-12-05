@@ -8,7 +8,9 @@ Env (see config/customer.env.example / docs/CUSTOMER_OPS.md):
   GOVERNANCE_API_KEYS / GOVERNANCE_TENANTS_JSON (multi-tenant lite),
   GOVERNANCE_MASTER_API_KEY (optional + X-Tenant-Id),
   GOVERNANCE_RATE_LIMIT_PER_MIN (default 60; /v1/* only),
-  GOVERNANCE_REQUIRE_PERSISTED_KEY=1 (production posture).
+  GOVERNANCE_REQUIRE_PERSISTED_KEY=1 (production posture),
+  GOVERNANCE_UNIX_SOCKET (listen on this Unix socket instead of TCP; used by
+  deploy/no-creds/ so the agent needs no network route to the sidecar).
 
 Never sends mail/calendar/social.
 """
@@ -16,6 +18,7 @@ Never sends mail/calendar/social.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -43,6 +46,11 @@ def main() -> int:
         default=None,
         help="signing key PEM path (env GOVERNANCE_SIGNING_KEY_PATH)",
     )
+    parser.add_argument(
+        "--unix-socket",
+        default=None,
+        help="listen on this Unix socket path instead of TCP (env GOVERNANCE_UNIX_SOCKET)",
+    )
     args = parser.parse_args()
     cfg = load_sidecar_config(
         db_path=args.db,
@@ -55,7 +63,8 @@ def main() -> int:
         cfg["host"] = DEFAULT_HOST
     if args.port is None and cfg.get("port") is None:
         cfg["port"] = DEFAULT_PORT
-    serve_forever(config=cfg)
+    unix_socket = args.unix_socket or os.environ.get("GOVERNANCE_UNIX_SOCKET") or None
+    serve_forever(config=cfg, unix_socket=unix_socket)
     return 0
 
 

@@ -35,6 +35,7 @@ Package context: **0.5.x** — action bus + hosted check + integrity fixes (`REQ
 | **REVIEW voucher replay** | Single-use jti revoke after durable ALLOW+log; hard gates still apply | Stolen unused voucher still works until use/expiry |
 | **Sketch confusion** | Catalog/README mark sketches off-path; soak/tests exercise live `govern()` only | Operators wiring sketches into production themselves |
 | **Concurrent audit corruption** | `AuditStorage` WAL + **single-writer** `_chain_lock` held across tip→ts→hash→INSERT; monotonic timestamps under lock; soak `tests/test_audit_soak.py` (threads in one process) | Identical intents may cache-hit (TTL) and skip a new row — expected. |
+| **Agent holds provider credentials / route** (bypasses every gate) | Deployment boundary in `deploy/no-creds/` (agent: own UID, no secrets, internal-only network, allowlist proxy; only `relay` holds the provider secret). Tripwires: `credential_boundary` self-test + `lint_no_bypass.py`. See [`NO_RAW_CREDENTIALS.md`](NO_RAW_CREDENTIALS.md). | Compose file is parsed in CI, **not executed**; self-test and lint detect only (agent code can skip them); spool forgery by an agent with outbox write — **accepted residual** (draft only). |
 | **Multi-process audit writers** | In-process lock + soak only | Multiple processes writing one audit DB are **not** supported for hash-chain integrity — **accepted residual**; one writer process per DB. |
 
 ## Explicit non-claims

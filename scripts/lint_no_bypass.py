@@ -6,6 +6,14 @@ Fails (exit 1) if forbidden patterns appear in scanned sources. Real Gmail /
 Calendar / social SDK writes must only run inside bus side_effects
 (``connectors.py`` factories / mocks) or tests/docs.
 
+TRIPWIRE, NOT A SEAL: this is a static text/AST scan of this repo. It is
+dodged by dynamic access (``getattr(client, name)()``, ``os.environ[name]``,
+``importlib``), by code outside the scanned globs, and by any process that
+holds its own provider credentials. It catches honest mistakes in-tree; the
+boundary that stops an agent reaching providers is the deployment (agent has
+no credentials and no network route to providers; see ``deploy/no-creds/``
+and ``governed_stack.credential_boundary``).
+
 Allowlist (relative to repo root):
   - tests/
   - src/governed_stack/connectors.py
