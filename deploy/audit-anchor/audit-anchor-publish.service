@@ -1,0 +1,12 @@
+[Unit]
+Description=Publish the audit chain head to the off-box anchor store
+OnFailure=audit-anchor-alert@%n.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/audit-anchor/publish.env
+# Rekor primary. Swap --rekor-receipts for: --sink-git REMOTE --git-ref refs/heads/audit-anchor/prod
+ExecStart=/usr/bin/python3 /opt/governance-engine/scripts/audit_anchor.py publish \
+  --db /var/lib/governance/audit.db \
+  --rekor-receipts /var/lib/audit-anchor/receipts \
+  --audit-pubkey /etc/audit-anchor/audit_pub.pem

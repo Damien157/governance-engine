@@ -1,0 +1,6 @@
+[Unit]
+Description=Alert: %i failed (replace ExecStart with your pager or mail command)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/logger -p user.crit "audit anchor unit %i FAILED: treat the audit chain as unverified"

@@ -10,9 +10,16 @@
     # offline: no query; rollback detection is reported as not performed
     # (a --rekor-reference file is still checked but is never fresh)
     audit_anchor.py verify ... --offline [--rekor-reference latest.json]
+    # git branch sink (weakest sink; needs a protected branch in another account)
+    audit_anchor.py publish --db audit.db --sink-git git@host:org/anchors.git \\
+        --git-ref refs/heads/audit-anchor/prod --audit-pubkey audit_pub.pem
+    # verifier host only: remember the newest fully verified state and refuse to go
+    # backwards (first run: add --init-state). Defence in depth, NOT the rollback
+    # reference; useless if the agent can write the file.
+    audit_anchor.py verify ... --state-file /var/lib/audit-anchor/state.json [--init-state]
 
-Exit codes: 0 OK, 1 FAIL (any verifier reason, unreachable store, any
-error), 2 usage. ``--sink-file`` is a local JSONL sink for tests/demos (not
+Exit codes: 0 OK, 1 FAIL (any verifier reason, unreachable store or Rekor,
+any error), 2 usage. Unreachable remotes always fail closed, never "OK". ``--sink-file`` is a local JSONL sink for tests/demos (not
 WORM). See docs/AUDIT_ANCHORING.md.
 """
 
@@ -30,9 +37,11 @@ for p in (ROOT / "src", ROOT, ROOT / "hais"):
         sys.path.insert(0, s)
 
 from governed_stack.anchor_key import AnchorPublicKey, AnchorSigningKey  # noqa: E402
+from governed_stack.anchor_state import AnchorStateStore  # noqa: E402
 from governed_stack.audit_anchor import (  # noqa: E402
     AnchorPublisher,
     AnchorSink,
+    GitRefAnchorSink,
     LocalAppendOnlyFileSink,
     RekorAnchorSink,
     RekorCheck,
@@ -55,6 +64,12 @@ def main(argv: list[str] | None = None) -> int:
         g = sp.add_mutually_exclusive_group(required=True)
         g.add_argument("--sink-file", type=Path)
         g.add_argument("--rekor-receipts", type=Path)
+        g.add_argument("--sink-git", metavar="REMOTE",
+                       help="git remote URL/path holding the anchor branch (--git-ref)")
+        sp.add_argument("--git-ref", help="branch ref for --sink-git, e.g. refs/heads/audit-anchor/prod")
+        sp.add_argument("--git-read-remote", default=None,
+                        help="read-only remote for verify (default: --sink-git)")
+        sp.add_argument("--git-timeout", type=float, default=20.0)
         sp.add_argument("--rekor-url", default=REKOR_PUBLIC_URL)
         sp.add_argument("--rekor-pubkey", type=Path, default=None)
         sp.add_argument("--audit-pubkey", type=Path, required=True)
@@ -68,6 +83,11 @@ def main(argv: list[str] | None = None) -> int:
             r = sp.add_mutually_exclusive_group()
             r.add_argument("--rekor-reference", type=Path)
             r.add_argument("--rekor-fetch-reference", action="store_true")
+            sp.add_argument("--state-file", type=Path, default=None,
+                            help="verifier-side monotonic state (verifier host only)")
+            sp.add_argument("--init-state", action="store_true",
+                            help="allow creating --state-file on the first run; without it a "
+                                 "missing file is a FAIL")
             sp.add_argument("--offline", action="store_true",
                             help="no Rekor query: rollback detection is NOT performed "
                                  "(reported in rollback_check / warnings)")
@@ -77,6 +97,12 @@ def main(argv: list[str] | None = None) -> int:
         args = ap.parse_args(argv)
     except SystemExit as e:
         return 2 if e.code else 0
+    if args.sink_git and not args.git_ref:
+        print("error: --sink-git needs --git-ref", file=sys.stderr)
+        return 2
+    if args.cmd == "verify" and args.init_state and not args.state_file:
+        print("error: --init-state needs --state-file", file=sys.stderr)
+        return 2
 
     try:
         audit_v = PublicKeyOnlyProvider(args.audit_pubkey.read_bytes())
@@ -90,6 +116,12 @@ def main(argv: list[str] | None = None) -> int:
         rekor = None
         if args.sink_file:
             sink = LocalAppendOnlyFileSink(str(args.sink_file))
+        elif args.sink_git:
+            sink = GitRefAnchorSink(
+                args.sink_git, args.git_ref,
+                read_remote=args.git_read_remote if args.cmd == "verify" else None,
+                timeout=args.git_timeout,
+            )
         else:
             sink = RekorAnchorSink(RekorClient(args.rekor_url), str(args.rekor_receipts),
                                    anchor_v, rekor_pem)
@@ -109,6 +141,8 @@ def main(argv: list[str] | None = None) -> int:
                 max_unanchored_rows=args.max_unanchored_rows,
                 max_anchor_age_s=args.max_anchor_age_s, min_anchors=args.min_anchors,
                 rekor=rekor,
+                state=(AnchorStateStore(str(args.state_file), allow_create=args.init_state)
+                       if args.state_file else None),
             )
         else:
             rec = AnchorPublisher(str(args.db), sink, anchor_v, audit_v,

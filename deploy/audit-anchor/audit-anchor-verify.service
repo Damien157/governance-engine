@@ -1,0 +1,15 @@
+[Unit]
+Description=Verify the audit chain against the off-box anchors (fresh Rekor reference, monotonic state)
+OnFailure=audit-anchor-alert@%n.service
+
+[Service]
+Type=oneshot
+# First run on this host: add --init-state once, by hand.
+ExecStart=/usr/bin/python3 /opt/governance-engine/scripts/audit_anchor.py verify \
+  --db /var/lib/governance-copy/audit.db \
+  --rekor-receipts /var/lib/audit-anchor/receipts \
+  --rekor-fetch-reference \
+  --anchor-pubkey /etc/audit-anchor/anchor_pub.pem \
+  --audit-pubkey /etc/audit-anchor/audit_pub.pem \
+  --max-unanchored-rows 50 --max-anchor-age-s 900 \
+  --state-file /var/lib/audit-anchor/state.json --json
