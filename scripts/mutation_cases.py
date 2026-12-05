@@ -18,6 +18,11 @@ RELAY = "src/governed_stack/mail_relay_providers.py"
 T = "tests/test_error_digest.py::"
 FINAL = "tests/test_audit_final_decision.py::TestAuditFinalDecision::"
 MAIL = "tests/test_mail_relay.py::TestCraftedErrorText::"
+MR = "src/governed_stack/mail_relay.py"
+SM = "src/governed_stack/sealed_mail.py"
+COMPOSE = "deploy/no-creds/docker-compose.yml"
+RB = "tests/test_mail_relay_boundary.py::"
+CB = "tests/test_credential_boundary.py::"
 AA = "src/governed_stack/audit_anchor.py"
 RA = "src/governed_stack/rekor_anchor.py"
 R = "tests/test_audit_anchor_rekor.py::"
@@ -172,6 +177,38 @@ def error_digest"""),),
     dict(id="sqlite-safe-class", title="sqlite3 names dropped from safe_class", file=ED,
          patches=((" or name in STDLIB_EXCEPTION_NAMES:\n", ":  # MUTATION\n"),),
          tests=(T + "TestSqliteAllowlist::test_real_sqlite_classes_are_labelled",)),
+    # ---- feat/agent-boundary: spool binding, one-use ALLOW, compose ------
+    dict(id="boundary-seal-check", title="relay skips the signed draft-seal check", file=MR,
+         patches=(("        seals = _draft_seal_hashes(storage, entry_id)\n        if not seals:\n",
+                   "        seals = [claimed]  # MUTATION\n        if not seals:\n"),),
+         tests=(RB + "TestReplay::test_different_recipients_under_valid_allow_refused",
+                RB + "TestReplay::test_forged_spool_pointing_at_unsealed_allow_row_refused")),
+    dict(id="boundary-claim-always", title="ALLOW claim always granted (replay)", file=MR,
+         patches=(("        if cur.rowcount == 1:\n            return None\n",
+                   "        return None  # MUTATION\n"),),
+         tests=(RB + "TestReplay::test_same_allow_sent_twice_second_refused",
+                RB + "TestReplay::test_claim_is_atomic_across_relay_instances",
+                RB + "TestReplay::test_allow_consumed_then_other_content_refused_by_claim")),
+    dict(id="boundary-claim-reopen", title="consumed claim reopened for any content", file=MR,
+         patches=(("                \"WHERE mail_relay_allow_claims.content_sha256 = excluded.content_sha256 \"\n"
+                   "                \"AND mail_relay_allow_claims.status = ?\",\n",
+                   "                \"WHERE 1 = 1 OR ? IS NULL\",  # MUTATION\n"),),
+         tests=(RB + "TestReplay::test_same_allow_sent_twice_second_refused",
+                RB + "TestReplay::test_allow_consumed_then_other_content_refused_by_claim")),
+    dict(id="boundary-seal-optional", title="adapter spools when the seal write fails", file=SM,
+         patches=(("        except Exception:\n            return self._denied(STAGE_DRAFT_SEAL, \"BLOCK\", [REASON_DRAFT_SEAL_FAILED],\n"
+                   "                                error_code=\"GOV_AUDIT_UNAVAILABLE\", entry_id=payload.entry_id)\n",
+                   "        except Exception:  # MUTATION\n            seal_id = None\n"),),
+         tests=(RB + "TestSealRequired::test_no_spool_when_seal_write_fails",)),
+    dict(id="boundary-agent-spool", title="agent mounts the draft spool", file=COMPOSE,
+         patches=(("    volumes:\n      - gov-socket:/run/governance\n\nnetworks:",
+                   "    volumes:\n      - gov-socket:/run/governance\n      - mail-outbox:/outbox\n\nnetworks:"),),
+         tests=(CB + "test_compose_agent_has_no_secrets_and_no_provider_route",)),
+    dict(id="boundary-anchor-key-in-agent", title="anchor key also mounted into the agent", file=COMPOSE,
+         patches=(("    group_add: [\"10010\"]\n",
+                   "    group_add: [\"10010\"]\n    secrets: [governance_anchor_signing_key]\n"),),
+         tests=(CB + "test_compose_agent_has_no_secrets_and_no_provider_route",
+                CB + "test_compose_each_secret_mounted_only_into_its_owner")),
     # ---- Rekor rollback-check hardening (follow-up to #56) ----------------
     dict(id="rb-parse-bool", title="logIndex parse accepts bool (int(True)==1)", file=RA,
          patches=(("    if isinstance(value, bool):\n        return None\n", ""),),
@@ -274,4 +311,60 @@ def error_digest"""),),
          patches=(('            return cur if cur in rank else "BLOCK"\n',
                    '            return floor  # MUTATION\n'),),
          tests=(TDM + "test_tighten_never_loosens_exhaustive",)),
+]
+
+# ---- Partner-mailbox Gmail drafts sink (feat/partner-mailbox-drafts) ------
+PD = "src/governed_stack/mail_relay_gmail_sink.py"
+PDT = "tests/test_mail_relay_gmail_sink.py::"
+CASES += [
+    dict(id="pd-endpoint-guard", title="drafts_create_only lets any endpoint through", file=PD,
+         patches=(("        if method != ALLOWED_METHOD or url != GMAIL_DRAFTS_CREATE_URL:\n            raise ProviderError(KIND_REFUSED_ENDPOINT)\n",
+                   "        if False:  # MUTATION\n            raise ProviderError(KIND_REFUSED_ENDPOINT)\n"),),
+         tests=(PDT + "TestNoSendPath::test_guard_refuses_every_other_endpoint_before_transport",)),
+    dict(id="pd-recipient-binding", title="approval row content/recipients not compared", file=PD,
+         patches=(("        if any(i.get(k) != v for k, v in expected.items()):\n",
+                   "        if False:  # MUTATION\n"),
+                  ('        if i.get("recipients_sha256") != rdigest or i.get("recipient_count") != len(a.to) + len(a.cc):\n',
+                   "        if False:  # MUTATION\n")),
+         tests=(PDT + "TestRecipients::test_recipient_tamper_with_recomputed_hash_refused",
+                PDT + "TestRecipients::test_added_cc_refused")),
+    dict(id="pd-expiry", title="expired approval accepted", file=PD,
+         patches=(("        if not isinstance(exp, (int, float)) or float(self.clock()) >= float(exp):\n",
+                   "        if False:  # MUTATION\n"),),
+         tests=(PDT + "TestExpiryAndReuse::test_expired_approval_refused_no_call",)),
+    dict(id="pd-reuse", title="second approval for one ALLOW accepted", file=PD,
+         patches=(("                elif _approval_rows(storage, entry_id):\n",
+                   "                elif False:  # MUTATION\n"),),
+         tests=(PDT + "TestExpiryAndReuse::test_second_approval_for_same_allow_refused",)),
+    dict(id="pd-idempotency", title="completed upload not detected", file=PD,
+         patches=(('        if hist["uploaded"]:\n', "        if False:  # MUTATION\n"),),
+         tests=(PDT + "TestIdempotency::test_retrying_same_approval_creates_one_draft",)),
+    dict(id="pd-pending", title="unfinished/unknown upload retried", file=PD,
+         patches=(('        if hist["unknown"]:\n', "        if False:  # MUTATION\n"),),
+         tests=(PDT + "TestPendingRowFlagged::test_crash_mid_create_leaves_flagged_pending_row",
+                PDT + "TestFailuresFailClosed::test_5xx_is_block_outcome_unknown_audited_and_never_retried")),
+    dict(id="pd-pre-row", title="API call made without a pre-row", file=PD,
+         patches=(("            return None  # no pre-row, no API call\n",
+                   "            pending = (\"none\", \"none\")  # MUTATION\n"),),
+         tests=(PDT + "TestFailuresFailClosed::test_pre_row_failure_means_no_call",)),
+    dict(id="pd-post-row", title="success reported without completion row", file=PD,
+         patches=(("            out.update(ok=False, decision=\"BLOCK\", status=AUDIT_FAILED, audit_entry_id=None,\n",
+                   "            out.update(audit_entry_id=None,  # MUTATION\n"),),
+         tests=(PDT + "TestFailuresFailClosed::test_post_row_failure_is_not_success_and_is_flagged",)),
+    dict(id="pd-error-digest", title="raw exception text stored", file=PD,
+         patches=(("                kind, err = KIND_TIMEOUT, error_digest(exc)\n",
+                   "                kind, err = KIND_TIMEOUT, {\"raw\": str(exc)}  # MUTATION\n"),),
+         tests=(PDT + "TestFailuresFailClosed::test_crafted_exception_text_never_stored",)),
+    dict(id="pd-chain", title="broken audit chain ignored", file=PD,
+         patches=(("        if not chain_ok:\n            return self._refuse(out, [R_PREFIX + \"audit_chain_invalid\"], a)\n",
+                   "        if False:  # MUTATION\n            return self._refuse(out, [R_PREFIX + \"audit_chain_invalid\"], a)\n"),),
+         tests=(PDT + "TestFailuresFailClosed::test_broken_chain_refused",)),
+    dict(id="pd-allowlist", title="partner allowlist skipped", file=PD,
+         patches=(("            reasons = check_allowlist(draft, self.allowlist)\n",
+                   "            reasons = []  # MUTATION\n"),),
+         tests=(PDT + "TestRecipients::test_recipient_outside_partner_allowlist_refused",)),
+    dict(id="pd-decision", title="non-ALLOW input accepted by deliver", file=PD,
+         patches=(("        if not isinstance(a, DraftApproval):\n",
+                   "        if a is None:  # MUTATION\n"),),
+         tests=(PDT + "TestNonAllowCreatesNothing::test_review_envelope_refused_at_seal_and_at_deliver",)),
 ]
