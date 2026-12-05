@@ -1,0 +1,5 @@
+# Witness host: publish every 5 minutes. A non-zero exit must reach a human (MAILTO or a pager wrapper).
+MAILTO=security@example.invalid
+*/5 * * * * . /etc/audit-anchor/publish.env; /usr/bin/python3 /opt/governance-engine/scripts/audit_anchor.py publish --db /var/lib/governance/audit.db --rekor-receipts /var/lib/audit-anchor/receipts --audit-pubkey /etc/audit-anchor/audit_pub.pem
+# Verifier host: verify every 10 minutes. First run by hand with --init-state.
+*/10 * * * * /usr/bin/python3 /opt/governance-engine/scripts/audit_anchor.py verify --db /var/lib/governance-copy/audit.db --rekor-receipts /var/lib/audit-anchor/receipts --rekor-fetch-reference --anchor-pubkey /etc/audit-anchor/anchor_pub.pem --audit-pubkey /etc/audit-anchor/audit_pub.pem --max-unanchored-rows 50 --state-file /var/lib/audit-anchor/state.json

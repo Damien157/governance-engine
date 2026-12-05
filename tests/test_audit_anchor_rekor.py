@@ -418,6 +418,46 @@ def test_rollback_old_db_and_old_receipt_cache_fails(tmp_path, rekor, anchor_key
     assert _has(res, "rollback:rekor_reference_ahead") and _has(res, "rollback:reference_head_not_in_local_chain")
 
 
+def test_offline_rollback_is_caught_by_verifier_state(tmp_path, rekor, anchor_key, audit_key):
+    """--offline cannot see a rollback of DB + receipt cache; the verifier's own
+    monotonic state (kept on the verifier host) can. rollback_check is NOT upgraded."""
+    from governed_stack.anchor_state import AnchorStateStore
+
+    db = _db(tmp_path, audit_key, 3)
+    sink = _sink(tmp_path, rekor, anchor_key)
+    pub = _publisher(db, sink, anchor_key, audit_key)
+    pub.publish()
+    bak = tmp_path / "bak"
+    bak.mkdir()
+    shutil.copy(db, bak / "audit.db")
+    shutil.copy(str(db) + ".anchor", bak / "audit.db.anchor")
+    shutil.copytree(tmp_path / "receipts", bak / "receipts")
+    _append(db, audit_key, 2)
+    pub.publish()
+    state = AnchorStateStore(str(tmp_path / "vstate.json"), allow_create=True)
+
+    def offline(st):
+        return aa.verify_with_sink(
+            str(db), sink, anchor_verifier=AnchorPublicKey(anchor_key.public_pem),
+            audit_verifier=_pub(audit_key), chain_id="c1", state=st,
+            rekor=aa.RekorCheck(rekor_public_pem=rekor.pub_pem, offline=True))
+
+    first = offline(state)
+    assert first["valid"] and first["state_check"] == "initialised"
+    for suf in ("", "-wal", "-shm", ".anchor"):
+        if os.path.exists(str(db) + suf):
+            os.remove(str(db) + suf)
+    shutil.copy(bak / "audit.db", db)
+    shutil.copy(bak / "audit.db.anchor", str(db) + ".anchor")
+    shutil.rmtree(tmp_path / "receipts")
+    shutil.copytree(bak / "receipts", tmp_path / "receipts")
+    assert offline(None)["valid"]  # old and self-consistent: invisible without state
+    res = offline(AnchorStateStore(str(tmp_path / "vstate.json")))
+    assert not res["valid"] and res["state_check"] == "failed"
+    assert _has(res, "state_rollback:rows_fewer") and _has(res, "state_rollback:rekor_index_lower")
+    assert res["rollback_check"] == "not_performed"  # state is not the Rekor reference
+
+
 def test_missing_reference_fails_closed(tmp_path, rekor, anchor_key, audit_key):
     db = _db(tmp_path, audit_key, 2)
     sink = _sink(tmp_path, rekor, anchor_key)
