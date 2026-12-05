@@ -67,7 +67,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import logging
 import threading
 import time
@@ -80,9 +79,9 @@ from .error_digest import require_key_at_startup
 from .mail_relay import (
     OUTCOME_UNKNOWN,
     R_PREFIX,
+    REJECTED,
     RELAY_AUDIT_ACTION,
     RELAY_STAGE_MARKER,
-    REJECTED,
     RETRY_LATER,
     RETRY_POLICY,
     UPLOAD_STARTED,
@@ -182,6 +181,9 @@ def _governed_ts(storage: Any, entry_id: str) -> Optional[float]:
 
 def _source_fields(source: Any) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     """(record, reasons). ``record`` is the spool-shaped dict #41 re-verifies."""
+    subject: Any
+    body: Any
+    entry_id: Any
     if isinstance(source, DraftPayload):
         if source.decision != "ALLOW" or source.kind != "draft":
             return None, [P_PREFIX + "decision_not_allow"]
