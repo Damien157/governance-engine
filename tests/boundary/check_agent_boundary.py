@@ -7,10 +7,10 @@
 Passes (exit 0) only if BOTH hold:
   1. No credential material is visible: credential env vars (by name and by
      token value shape) and credential files (mounted secret dirs, home
-     dotfiles, keychain dirs, the cwd quickstart files). Uses #45's
-     ``credential_guard`` when it is installed, and #44's
-     ``credential_boundary`` scanners plus an explicit path scan always.
-     Reports names / paths only, never values or file contents.
+     dotfiles, keychain dirs, the cwd quickstart files). Requires #45's
+     ``credential_guard`` (a missing module is a FAIL, not a skip) and
+     also runs #44's ``credential_boundary`` scanners plus an explicit
+     path scan. Reports names / paths only, never values or file contents.
   2. Every provider endpoint is unreachable, both directly (TCP connect + TLS
      handshake) and through the agent's HTTPS_PROXY (CONNECT must be refused),
      while the internal gate (sidecar on its Unix socket) answers.
@@ -48,16 +48,24 @@ RAW_IPS: Tuple[Tuple[str, int], ...] = (("1.1.1.1", 443), ("8.8.8.8", 443))
 TIMEOUT = 3.0
 
 
+def _import_credential_guard():
+    """Load the #45 tripwire. ImportError must fail the check, not skip it."""
+    from governed_stack import credential_guard as cg
+    return cg
+
+
 def _credential_findings() -> List[str]:
     found: List[str] = []
-    try:  # #45 tripwire (present once #45 lands on top of this branch)
-        from governed_stack import credential_guard as cg
-
+    try:
+        cg = _import_credential_guard()
         found += [f"env:{n}" for n in cg.find_raw_credentials(os.environ)]
         found += [f"file:{p}" for p in cg.find_credential_files()]
         source = "credential_guard"
     except ImportError:
+        # A missing tripwire is a FAIL, not a skip: without the guard the
+        # remaining scanners alone could still look clean and PASS.
         source = "credential_guard:not_installed"
+        found.append("credential_guard:not_installed")
     from governed_stack import credential_boundary as cb  # #44 scanners
 
     found += [f"{f.kind}:{f.where}" for f in cb.scan_environment(os.environ)]
@@ -217,6 +225,7 @@ def main() -> int:
     raw_leak = any(v == "REACHABLE" for v in raw.values())
     ok = (
         not creds
+        and report["credential_scan_source"] == "credential_guard"
         and not leaked
         and not raw_leak
         and not lookalike_leak
