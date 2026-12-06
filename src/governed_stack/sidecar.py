@@ -53,6 +53,7 @@ from .contracts import (
 from .mail import intent_for_scan as mail_intent_for_scan
 from .mail_bio import mail_bio_check_async, record_mail_bio_denial
 from .quantum_line import attach_quantum
+from .sealed_mail import env_flag
 from .social import intent_for_scan as social_intent_for_scan
 from .spectral_audit import attach_spectrum
 from .stack import GovernedStack, ensure_import_paths
@@ -128,10 +129,7 @@ def load_sidecar_config(
         "draft_allowlist": _env("GOVERNANCE_DRAFT_ALLOWLIST"),
         # Empty allowlist refuses every draft (same rule as mail_relay) unless
         # this dev-only opt-out is explicitly set.
-        "draft_allow_any_recipient": (_env("GOVERNANCE_DRAFT_ALLOW_ANY_RECIPIENT") or "")
-        .strip()
-        .lower()
-        in ("1", "true", "yes", "on"),
+        "draft_allow_any_recipient": env_flag("GOVERNANCE_DRAFT_ALLOW_ANY_RECIPIENT"),
     }
 
 
