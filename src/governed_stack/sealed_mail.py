@@ -60,6 +60,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -181,6 +182,54 @@ def bio_seal(
     (audit view: hashes and scores only). Any unexpected error gives REVIEW.
     """
     return mail_bio_check(subject, body, judge=judge, reason_prefix=SEAL_REASON_PREFIX)
+
+
+# Same plain-address shape the relay (mail_relay._ADDR_RE) accepts, so the gate
+# and the relay agree on what an allowlist entry is.
+_PLAIN_ADDR_RE = re.compile(r"^[^\s@<>,;:\"()\[\]\\]+@[^\s@<>,;:\"()\[\]\\]+$")
+_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
+
+
+class RecipientPolicyError(ValueError):
+    """The operator recipient policy is missing or malformed (fail closed)."""
+
+
+def env_flag(name: str) -> bool:
+    """True only for an explicit 1/true/yes/on (case-insensitive)."""
+    return (os.environ.get(name) or "").strip().lower() in _TRUE_FLAGS
+
+
+def parse_recipient_allowlist(
+    raw: Optional[str], *, allow_any: bool = False, source: str = "recipient allowlist"
+) -> Optional[List[str]]:
+    """Parse a comma-separated operator allowlist for a deployed entrypoint.
+
+    Fail-closed contract (matches ``mail_relay``, where empty = refuse all):
+
+    * non-empty → list of plain addresses (``Name <a@b>`` and junk are rejected
+      with ``RecipientPolicyError`` instead of silently never matching);
+    * empty and ``allow_any`` → ``None`` (no recipient restriction; dev only);
+    * empty otherwise → ``RecipientPolicyError``.
+
+    Entries win over ``allow_any``: setting both keeps the stricter policy.
+    The library default (``SealedMailAdapter(recipient_allowlist=None)``) is
+    unchanged; this is for process entrypoints that read operator config.
+    """
+    entries = [s.strip() for s in str(raw or "").split(",") if s.strip()]
+    bad = [e for e in entries if not _PLAIN_ADDR_RE.match(e)]
+    if bad:
+        raise RecipientPolicyError(
+            f"{source}: {len(bad)} entr{'y is' if len(bad) == 1 else 'ies are'} not a "
+            "plain address (use alice@example.com, no display names)"
+        )
+    if entries:
+        return entries
+    if allow_any:
+        return None
+    raise RecipientPolicyError(
+        f"{source} is empty: list the partner's recipient addresses "
+        "(comma-separated), or explicitly opt out of recipient restriction for dev"
+    )
 
 
 def recipients_digest(recipients: Iterable[str]) -> str:
@@ -594,10 +643,13 @@ def spool_backend(outbox_dir: Union[str, Path]) -> DraftBackend:
 __all__ = [
     "DraftBackend",
     "DraftPayload",
+    "RecipientPolicyError",
     "SealedMailAdapter",
     "bio_seal",
     "content_digest",
+    "env_flag",
     "mail_bio_request",
+    "parse_recipient_allowlist",
     "recipients_digest",
     "record_denial",
     "spool_backend",

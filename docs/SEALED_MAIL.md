@@ -12,8 +12,17 @@ There is no send, reply or forward operation.
 
 Every call goes through, in order:
 
-1. **Recipient allowlist** (optional, set by the operator). Recipients outside it → `BLOCK`,
-   audited (see "Denial audit").
+1. **Recipient allowlist** (set by the operator). Recipients outside it → `BLOCK`,
+   audited (see "Denial audit"). The library argument is optional, but the deployed
+   entrypoints fail closed, matching `mail_relay` (empty = refuse all):
+   - `sealed_mail_mcp` refuses to start when `SEALED_MAIL_ALLOWLIST` is empty or holds
+     anything other than plain addresses (`Name <a@b>` is rejected, not silently unmatched).
+   - The sidecar's `POST /v1/mail/draft` returns `503 drafts_misconfigured` (nothing written)
+     and `/ready` reports the problem when `GOVERNANCE_DRAFT_ALLOWLIST` is empty or malformed.
+   - Dev-only opt-out: `SEALED_MAIL_ALLOW_ANY_RECIPIENT=1` /
+     `GOVERNANCE_DRAFT_ALLOW_ANY_RECIPIENT=1`. A non-empty allowlist always wins.
+   - `SEALED_MAIL_USER` / `SEALED_MAIL_ROLE` set the identity on MCP audit rows
+     (default `sealed-mail-agent` / `user`).
 2. **Bio seal** (runs before the mail gate, can only tighten):
    - A subject or body that is a JSON object is checked with `SidecarService._bio_shaped_probe`
      (the same structural probe that seals `channel=raw`) → `BLOCK`.
