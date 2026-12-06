@@ -197,7 +197,9 @@ class TestSidecarDraftEndpoint(unittest.TestCase):
         self.spool = self.dir / "outbox"
         self.spool.mkdir()
         base = {"db_path": db, "signing_key_path": key, "api_key": None, "log_level": 50, "rate_limit_per_min": 0}
-        self.svc = SidecarService(config=dict(base, draft_spool_dir=str(self.spool)), stack=stack)
+        self.svc = SidecarService(
+            config=dict(base, draft_spool_dir=str(self.spool), draft_allowlist=ME), stack=stack
+        )
         self.off = SidecarService(config=base, stack=stack)
 
     def test_draft_is_gated_sealed_and_spooled_by_sidecar(self):

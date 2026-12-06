@@ -6,13 +6,15 @@ A **governed request stack** that composes Damien O’Driscoll’s existing pack
 
 **Unified useful map (this arc):** [`docs/UNIFIED_USEFUL.md`](docs/UNIFIED_USEFUL.md) — live path, verified behavior, integrity fixes, queued bug→fix, roadmap gaps.
 
-**Bug→fix log:** [`docs/BUGFIXES.md`](docs/BUGFIXES.md) (0.4.4 latch BLOCK, scan routing reject, clamped Re default, PositionCBF HOCBF; plus 0.4.3 audit chain race).
+**Bug→fix log:** [`docs/BUGFIXES.md`](docs/BUGFIXES.md) (newest first: content-swap seal, control-QP result now tightens the decision, audit-log truncation guard, signed metadata/policy_reasons, one shared mail bio check; older 0.4.x entries kept).
 
 **Agent mandates:** [`docs/AGENT_MANDATES.md`](docs/AGENT_MANDATES.md) — bus-only connectors; bio REVIEW contract.
 
 **Full-system roadmap:** [`docs/FULL_GOVERNANCE_ROADMAP.md`](docs/FULL_GOVERNANCE_ROADMAP.md) (0.7.0 semantic stub; 0.6.1 content-binding; 0.6.0 connectors + no-bypass + bio bus; remaining: tool/agent deepen, tenancy/KMS).
 
-**Front door:** `HavenUnified` (alias `GovernedUnified`) → `GovernedStack.govern(intent, token)` → mail/calendar/social/algorithm adapters.
+**Front door:** `HavenUnified` (alias `GovernedUnified`) → `GovernedStack.govern(intent, token)` → mail/calendar/social/algorithm/bio adapters.
+
+**Pilot path (real traffic):** the drafts-only sealed mail connector — `sealed_mail_mcp` (one tool, `propose_draft`) → recipient allowlist → bio seal → mail gate → draft built from the ALLOW envelope. Nothing is ever sent; a person presses Send. See [`docs/SEALED_MAIL.md`](docs/SEALED_MAIL.md) and [`docs/PILOT_BRIEF.md`](docs/PILOT_BRIEF.md).
 
 This is **not** a theory of everything, AGI, a formal certificate authority product, or a quantum / DNA computer. Imprint’s “superposition” is a weighted classical draw over matchings; Haven2’s “transistor” is a discrete latch on energy residual; HAIS caps capability from telemetry.
 
@@ -65,7 +67,7 @@ Envelope: `{decision, reasons, entry_id, hais{cap,risk,instability}, haven2{real
 ## Setup (one venv)
 
 ```bash
-cd /workspace/governance-engine
+cd governance-engine   # your checkout
 source .venv/bin/activate
 pip install -r requirements.txt    # runtime deps (matches pyproject)
 # optional pinned freeze: pip install -r requirements.lock.txt
@@ -84,9 +86,22 @@ pip install -e ".[dev]"            # optional; PYTHONPATH also works
 
 `unify_demo.py` prints the manifest, runs `import_check`, one ALLOW govern query, mail + calendar ALLOW checks, one 3sat solve, one topology summary, skips heavy fluids if Dedalus is missing, and exits 0 when live imports are OK.
 
+## Sealed mail connector (drafts only)
+
+The product path for a design partner. The assistant's **only** mail tool is this MCP server; it can propose drafts, never send.
+
+```bash
+SEALED_MAIL_OUTBOX=artifacts/sealed_mail/outbox \
+SEALED_MAIL_ALLOWLIST=alice@partner.example,bob@partner.example \
+SEALED_MAIL_USER=partner-assistant \
+.venv/bin/python -m governed_stack.sealed_mail_mcp
+```
+
+Recipient policy fails closed: the server refuses to start with an empty or malformed `SEALED_MAIL_ALLOWLIST` (same rule as the relay). `SEALED_MAIL_ALLOW_ANY_RECIPIENT=1` is a dev-only opt-out. The sidecar's `POST /v1/mail/draft` follows the same rule via `GOVERNANCE_DRAFT_ALLOWLIST` (503 + `/ready` failure when unset). Drafts reach the partner's mailbox through `mail_relay` or `GmailDraftSink`, which hold the provider token; the assistant never does.
+
 ## Outbound mail gate
 
-`GovernedMail` puts `GovernedStack.govern()` in front of outbound email without ever sending. Recipients (`To`/`Cc`) stay out of the scanned intent; subject and body are governed — **BLOCK means do not send**.
+`GovernedMail` puts `GovernedStack.govern()` in front of outbound email. The gate itself only decides; the actual send happens in a `side_effect` run by `GovernedActionBus` after ALLOW (see below). Recipients (`To`/`Cc`) stay out of the scanned intent; subject and body are governed — **BLOCK means do not send**.
 
 ```bash
 .venv/bin/python scripts/governed_mail.py --to alice@example.com --subject "Lunch" --body "Are you free tomorrow?"
@@ -113,6 +128,16 @@ pip install -e ".[dev]"            # optional; PYTHONPATH also works
 ```
 
 **Never call social publish/create_post until `GovernedPost.check` returns ALLOW.** Prefer `require_allow` / `HavenUnified().post`. Agent rules: `src/governed_stack/AGENT_SOCIAL.md`.
+
+## Bio intent gate
+
+`GovernedBio` (`src/governed_stack/bio.py`) is check-only: structural classification (`bio_policy.py`) plus a tighten-only semantic layer (`bio_semantic*.py`, offline stub scorer by default, no LLM). Basic/educational → ALLOW; declared interventional → REVIEW (human-resolvable with a voucher); dual-use / pathogen / enhancement → BLOCK that no voucher can reopen. The same check runs on mail text. On the bus, the `bio` channel executes metadata/ticket side effects only.
+
+```bash
+.venv/bin/python scripts/bio_governance_smoke.py
+```
+
+Contract: [`docs/BIO_GOVERNANCE_OS.md`](docs/BIO_GOVERNANCE_OS.md), [`docs/AGENT_MANDATES.md`](docs/AGENT_MANDATES.md).
 
 ## Algorithm run / deploy gate
 
@@ -166,7 +191,8 @@ except ActionDenied as exc:
 ```
 
 Channels: `mail` | `calendar` | `social` | `tool` (raw `GovernIntent` /
-`parse_intent`). The HTTP sidecar remains **check-only** — `POST /v1/execute`
+`parse_intent`) | `bio` (metadata/ticket side effects only). Algorithm run/deploy is
+gated by `GovernedAlgorithm` (decide-only; not a bus channel). The HTTP sidecar remains **check-only** — `POST /v1/execute`
 is refused; mutations are library-side only.
 
 ## Customer ops
@@ -242,7 +268,7 @@ Non-ALLOW envelopes may include a stable `error_code` when reasons map cleanly
 `GovernedDecisionEngine` (`src/governed_stack/runtime_bridge.py`, also `hais/hais_os.py`) is the live **decide** adapter: optional constitution pre-check + human halt, then `GovernedStack.govern`. It does **not** put tau/fatigue on mail/calendar and does **not** replace `certified_governance_unified` / RSA-PSS audit. Sketch teaching kernel stays at `hais/hais_governance_unified_runtime_v02.py`.
 
 ```bash
-cd /workspace/governance-engine
+cd governance-engine   # your checkout
 PYTHONPATH=src:hais:. .venv/bin/python hais/hais_main.py
 ```
 
@@ -291,7 +317,7 @@ Dedalus TG **smoke** lives under `fluids/smoke_taylor_green.py`. `HavenUnified.f
 **Full bug-finding harness** (live gates + maths + sketches + CDCL; sectioned LIVE / MATH / SKETCH / EXTERNAL report):
 
 ```bash
-cd /workspace/governance-engine
+cd governance-engine   # your checkout
 .venv/bin/python scripts/test_harness.py
 ```
 
@@ -309,13 +335,16 @@ bash scripts/ci_local.sh
 .venv/bin/python -m pytest tests/test_lie_and_constraints.py tests/test_safety_sim.py -v
 ```
 
-CI (`.github/workflows/ci.yml`, Python 3.12/3.13): `pip install -e ".[dev]"`, then **`ruff check src/governed_stack`**, **`mypy src/governed_stack`**, then `python scripts/run_all_works_tests.py`. Local mirror: `bash scripts/ci_local.sh` (same order). Prefer `scripts/test_harness.py` locally when hunting maths / sketch bugs. Spectral honesty FIX 1–4: `.venv/bin/python scripts/spectral_fix_exercises.py`. Remote Origin vs GitHub hosting / Actions push is a parallel track.
+CI (`.github/workflows/ci.yml`, Python 3.12/3.13): `pip install -e ".[dev]"`, then **`ruff check src/governed_stack`**, **`mypy src/governed_stack`**, then `python scripts/run_all_works_tests.py`. Local mirror: `bash scripts/ci_local.sh` (same order). Prefer `scripts/test_harness.py` locally when hunting maths / sketch bugs. Spectral honesty FIX 1–4: `.venv/bin/python scripts/spectral_fix_exercises.py`.
 
 ## Layout
 
 ```
 governance-engine/
-  src/governed_stack/     # HavenUnified + GovernedStack + mail/calendar/social/algorithm + contracts + runtime_bridge + catalog
+  src/governed_stack/     # HavenUnified + GovernedStack + gates (mail/calendar/social/algorithm/bio/tool)
+                          #   action_bus + connectors (sealed side effects), sealed_mail + sealed_mail_mcp,
+                          #   mail_relay + GmailDraftSink, sidecar (HTTP, check-only), key_providers,
+                          #   audit_anchor / rekor_anchor, observability, contracts, runtime_bridge, catalog
   certified_governance_unified.py  # preferred ops (v1.1)
   src/governance_engine/  # CLF-CBF-QP (live control)
   hais/                   # CGE + ZK + SovereignKernel (+ production pipeline sketch)
@@ -331,7 +360,9 @@ governance-engine/
   scripts/governed_mail.py
   scripts/governed_calendar.py
   scripts/governed_post.py
-  scripts/audit_report.py
+  scripts/audit_report.py, audit_verify.py, audit_anchor.py, review_ops.py, key_ops.py
+  scripts/send_governed_mail.py, governed_action_demo.py, sealed_mail_demo.py, run_sidecar.py
+  deploy/no-creds/        # agent with no provider credentials; sidecar + relay split
   tests/test_unified.py
   tests/test_governed_*.py
 ```

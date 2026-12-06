@@ -126,6 +126,12 @@ def load_sidecar_config(
         # to be in the agent's container. Unset = POST /v1/mail/draft disabled.
         "draft_spool_dir": _env("GOVERNANCE_DRAFT_SPOOL_DIR"),
         "draft_allowlist": _env("GOVERNANCE_DRAFT_ALLOWLIST"),
+        # Empty allowlist refuses every draft (same rule as mail_relay) unless
+        # this dev-only opt-out is explicitly set.
+        "draft_allow_any_recipient": (_env("GOVERNANCE_DRAFT_ALLOW_ANY_RECIPIENT") or "")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on"),
     }
 
 
@@ -581,7 +587,33 @@ class SidecarService:
         ok_db, msg_db = self._db_parent_writable()
         if not ok_db:
             reasons.append(msg_db)
+        draft_err = self._draft_policy_error()
+        if draft_err:
+            reasons.append(draft_err)
         return (len(reasons) == 0), reasons
+
+    def _draft_recipient_policy(self) -> Optional[List[str]]:
+        """Parsed draft allowlist (``None`` = dev opt-out, any recipient).
+        Raises ``RecipientPolicyError`` when empty/malformed without opt-out."""
+        from .sealed_mail import parse_recipient_allowlist
+
+        return parse_recipient_allowlist(
+            self.config.get("draft_allowlist"),
+            allow_any=bool(self.config.get("draft_allow_any_recipient")),
+            source="GOVERNANCE_DRAFT_ALLOWLIST",
+        )
+
+    def _draft_policy_error(self) -> Optional[str]:
+        """Readiness reason when drafts are enabled but the recipient policy is unusable."""
+        if not self.config.get("draft_spool_dir"):
+            return None
+        from .sealed_mail import RecipientPolicyError
+
+        try:
+            self._draft_recipient_policy()
+        except RecipientPolicyError as exc:
+            return f"drafts enabled but recipient policy unusable: {exc}"
+        return None
 
     # ------------------------------------------------------------------
     # Check (never send)
@@ -606,8 +638,15 @@ class SidecarService:
         from .mail import GovernedMail
         from .sealed_mail import SealedMailAdapter, spool_backend
 
-        raw_allow = self.config.get("draft_allowlist")
-        allow = [a.strip() for a in str(raw_allow).split(",") if a.strip()] if raw_allow else None
+        from .sealed_mail import RecipientPolicyError
+
+        try:
+            allow = self._draft_recipient_policy()
+        except RecipientPolicyError:
+            # Misconfigured operator policy: refuse, write nothing (fail closed).
+            return 503, {"ok": False, "decision": "BLOCK", "written": False,
+                         "error": "drafts_misconfigured",
+                         "reasons": ["sidecar_draft:recipient_policy_unset_or_invalid"]}
         adapter = SealedMailAdapter(
             spool_backend(str(spool_dir)),
             mail=GovernedMail(stack=self.stack),

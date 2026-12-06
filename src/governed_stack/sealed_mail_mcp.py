@@ -16,7 +16,14 @@ Run::
 
     SEALED_MAIL_OUTBOX=artifacts/sealed_mail/outbox \
     SEALED_MAIL_ALLOWLIST=me@example.com \
+    SEALED_MAIL_USER=partner-assistant \
     python -m governed_stack.sealed_mail_mcp
+
+Recipient policy fails closed: the server refuses to start with an empty
+``SEALED_MAIL_ALLOWLIST`` (same rule as ``mail_relay``, where empty refuses
+all), unless ``SEALED_MAIL_ALLOW_ANY_RECIPIENT=1`` is set explicitly (dev).
+``SEALED_MAIL_USER`` / ``SEALED_MAIL_ROLE`` name the identity written to the
+audit chain for every gate decision (default ``sealed-mail-agent`` / ``user``).
 
 Requires the optional ``mcp`` package (``pip install -e '.[mcp]'``).
 """
@@ -24,15 +31,23 @@ Requires the optional ``mcp`` package (``pip install -e '.[mcp]'``).
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .connectors import ContentBindingError
-from .sealed_mail import SealedMailAdapter, spool_backend
+from .sealed_mail import (
+    RecipientPolicyError,
+    SealedMailAdapter,
+    env_flag,
+    parse_recipient_allowlist,
+    spool_backend,
+)
 
 TOOL_NAME = "propose_draft"
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_OUTBOX = _REPO_ROOT / "artifacts" / "sealed_mail" / "outbox"
+DEFAULT_AUDIT_USER = "sealed-mail-agent"
 
 
 def build_server(adapter: SealedMailAdapter) -> Any:
@@ -79,18 +94,34 @@ def build_server(adapter: SealedMailAdapter) -> Any:
 
 
 def adapter_from_env() -> SealedMailAdapter:
+    """Build the adapter from operator env. Raises ``RecipientPolicyError``
+    when the recipient allowlist is empty/malformed and the dev opt-out
+    ``SEALED_MAIL_ALLOW_ANY_RECIPIENT=1`` is not set."""
     outbox = os.environ.get("SEALED_MAIL_OUTBOX") or str(_DEFAULT_OUTBOX)
-    allow_raw = os.environ.get("SEALED_MAIL_ALLOWLIST", "").strip()
-    allowlist = [a for a in (s.strip() for s in allow_raw.split(",")) if a] or None
-    return SealedMailAdapter(spool_backend(outbox), recipient_allowlist=allowlist)
+    allowlist = parse_recipient_allowlist(
+        os.environ.get("SEALED_MAIL_ALLOWLIST"),
+        allow_any=env_flag("SEALED_MAIL_ALLOW_ANY_RECIPIENT"),
+        source="SEALED_MAIL_ALLOWLIST",
+    )
+    user = (os.environ.get("SEALED_MAIL_USER") or "").strip() or DEFAULT_AUDIT_USER
+    role = (os.environ.get("SEALED_MAIL_ROLE") or "").strip() or "user"
+    return SealedMailAdapter(
+        spool_backend(outbox), recipient_allowlist=allowlist, user=user, role=role
+    )
 
 
 def main() -> None:  # pragma: no cover - process entrypoint
-    build_server(adapter_from_env()).run("stdio")
+    try:
+        adapter = adapter_from_env()
+    except RecipientPolicyError as exc:
+        # stdout is the MCP stdio channel: report on stderr and refuse to serve.
+        print(f"sealed-mail: refusing to start: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
+    build_server(adapter).run("stdio")
 
 
 if __name__ == "__main__":  # pragma: no cover
     main()
 
 
-__all__ = ["TOOL_NAME", "adapter_from_env", "build_server", "main"]
+__all__ = ["DEFAULT_AUDIT_USER", "TOOL_NAME", "adapter_from_env", "build_server", "main"]

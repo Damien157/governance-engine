@@ -55,6 +55,8 @@ services:
       GOVERNANCE_SIGNING_KEY_PATH: /run/secrets/governance_signing_key
       GOVERNANCE_ERROR_DIGEST_KEY_FILE: /run/secrets/governance_error_digest_key
       GOVERNANCE_DRAFT_SPOOL_DIR: /outbox
+      # Required for drafts: empty refuses every draft (503) and fails /ready,
+      # same rule as the relay's RELAY_ALLOWLIST. Plain addresses, comma-separated.
       GOVERNANCE_DRAFT_ALLOWLIST: ${DRAFT_ALLOWLIST:-}
     secrets: [governance_signing_key, governance_error_digest_key]
     volumes:
