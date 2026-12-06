@@ -636,9 +636,7 @@ class SidecarService:
         if not isinstance(subject, str) or not isinstance(text, str) or not to:
             return 400, {"error": "bad_request", "reason": "to, subject, body required"}
         from .mail import GovernedMail
-        from .sealed_mail import SealedMailAdapter, spool_backend
-
-        from .sealed_mail import RecipientPolicyError
+        from .sealed_mail import RecipientPolicyError, SealedMailAdapter, spool_backend
 
         try:
             allow = self._draft_recipient_policy()
