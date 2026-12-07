@@ -193,3 +193,15 @@ def test_store_key_must_be_long(tmp_path):
 def test_default_store_is_memory():
     gov, a1, _ = _gov(None)
     assert gov.evaluate(a1, P("p1")).decision == ALLOW
+
+
+def test_second_writer_on_the_same_store_is_refused(box):
+    """Review fix: two Governors on one file each keep their own view; the second
+    could reuse an id the first revoked and overwrite its row. Only one writer."""
+    box.gov.evaluate(box.a1, P("p1"))
+    box.gov.revoke("p1", "incident")
+    with pytest.raises(StoreError):
+        SqliteLifecycleStore(box.path, SKEY)
+    box.store.close()                       # the lock goes with the store
+    st = SqliteLifecycleStore(box.path, SKEY)
+    st.close()

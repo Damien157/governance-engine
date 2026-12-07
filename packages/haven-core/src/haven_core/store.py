@@ -49,6 +49,18 @@ class MemoryLifecycleStore(LifecycleStore):
             self._rows[proposal_id] = text
 
 
+def _acquire_writer_lock(path: str):
+    """Exclusive, non-blocking flock on ``path``; StoreError if another store holds it."""
+    import fcntl
+    f = open(path, "a+b")
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        f.close()
+        raise StoreError("lifecycle store is already open by another writer") from exc
+    return f
+
+
 class SqliteLifecycleStore(LifecycleStore):
     """SQLite file, one row per proposal, each row HMAC-SHA256 under ``key``."""
 
@@ -57,6 +69,10 @@ class SqliteLifecycleStore(LifecycleStore):
             raise ValueError("key must be at least 32 bytes")
         self._key = bytes(key)
         self._lock = threading.Lock()
+        # Single writer. Each Governor keeps its own in-memory view, so a second
+        # Governor on the same file would not see the first one's revocations or
+        # used ids and would overwrite their rows (last writer wins).
+        self._lockfile = _acquire_writer_lock(str(path) + ".lock")
         try:
             self._con = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
             self._con.execute("PRAGMA journal_mode=WAL")
@@ -65,6 +81,7 @@ class SqliteLifecycleStore(LifecycleStore):
                 "CREATE TABLE IF NOT EXISTS haven_lifecycle ("
                 " proposal_id TEXT PRIMARY KEY, data TEXT NOT NULL, mac TEXT NOT NULL)")
         except sqlite3.Error as exc:
+            self._lockfile.close()
             raise StoreError(f"cannot open lifecycle store: {type(exc).__name__}") from exc
 
     def _mac(self, proposal_id: str, data: str) -> str:
@@ -107,6 +124,10 @@ class SqliteLifecycleStore(LifecycleStore):
         with self._lock:
             try:
                 self._con.close()
+            except Exception:
+                pass
+            try:
+                self._lockfile.close()      # releases the writer lock
             except Exception:
                 pass
 
