@@ -53,6 +53,8 @@ AREAS: list[tuple[str, str]] = [
     ("control_loop_qp", r"osqp|clf_cbf|control_logic|math_cores|lie_and|safety_sim|qp_controller|invariant"),
     ("governance_gate", r"governed_stack|stack_qp|stack_3dm|contracts|key_providers|sidecar|runtime_bridge|governed_algorithm|runner_coverage|credential_guard"),
     ("unified_all_works", r"unified|all_works|quantum_line"),
+    # Haven core: domain policy + dynamic envelope (src/governed_stack/haven_core).
+    ("haven_core", r"haven_core"),
 ]
 
 # Sub-project test folders, each run as its own pytest invocation and reported
