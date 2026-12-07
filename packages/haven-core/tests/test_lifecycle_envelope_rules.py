@@ -198,7 +198,7 @@ def test_every_rule_id_is_reachable_in_trace():
 def test_new_ruleset_invalidates_old_approvals(w):
     p = w.prop()
     w.gov.evaluate(w.a1, p)
-    w.gov.rules = example_ruleset("example-2")    # an operator swapped rules in place
+    assert w.gov.rotate_rules(example_ruleset("example-2")).ok   # same limits, new version
     assert w.gov.begin_execution(p.proposal_id, w.a1, p.content).reason == "execution.refused"
 
 
@@ -210,7 +210,71 @@ def test_unknown_domain_policy_follows_a_swapped_rule_set(w):
     strict = type(strict)("example-strict",
                           tuple(dataclasses.replace(d, max_risk=0.001) for d in strict.domains),
                           trace=strict.trace)
-    w.gov.rules = strict
+    assert w.gov.rotate_rules(strict).ok
     w.gov.assessor = lambda p, i: Assessment(risk=0.01, legality=1.0, safety=1.0, confidence=1.0)
     v = w.gov.evaluate(w.a1, w.prop(domain="not-a-domain"))
     assert v.decision == BLOCK and "risk.max" in v.reasons
+
+
+# ---- Review fix (finding 7): rules cannot be loosened ---------------------
+
+def _variant(version, **changes):
+    """example_ruleset with one domain's field(s) changed."""
+    import dataclasses
+    base = example_ruleset(version)
+    dom = changes.pop("domain", "logistics")
+    doms = tuple(dataclasses.replace(d, **changes) if d.name == dom else d for d in base.domains)
+    return type(base)(version, doms, trace=base.trace)
+
+
+def test_rules_attribute_is_read_only(w):
+    looser = _variant("loose", max_risk=1.0, legality_floor=0.0, safety_floor=0.0)
+    with pytest.raises(AttributeError):
+        w.gov.rules = looser
+    assert w.gov.rules.version == "example-1"
+
+
+@pytest.mark.parametrize("change", [
+    {"max_risk": 0.9},
+    {"legality_floor": 0.1},
+    {"safety_floor": 0.1},
+    {"min_trust": 0.0},
+    {"min_confidence": 0.0},
+    {"domain": "healthcare", "human_required": False},
+    {"never_actions": frozenset()},
+])
+def test_looser_rotation_is_refused_and_changes_nothing(w, change):
+    before = w.gov.rules.hash
+    r = w.gov.rotate_rules(_variant("loose", **change))
+    assert not r.ok and w.gov.rules.hash == before
+
+
+def test_rotation_that_drops_a_strict_domain_is_refused(w):
+    """Dropping nuclear_facility makes it 'unknown', judged by the new strictest-of-all,
+    which is looser than nuclear_facility was."""
+    import dataclasses
+    base = example_ruleset("x")
+    doms = tuple(d for d in base.domains if d.name != "nuclear_facility")
+    assert not w.gov.rotate_rules(type(base)("x", doms, trace=base.trace)).ok
+
+
+def test_rotation_that_adds_a_domain_looser_than_unknown_is_refused(w):
+    base = example_ruleset("x")
+    new = DomainPolicy("weapons", human_required=False, max_risk=0.9, legality_floor=0.1,
+                       safety_floor=0.1, min_trust=0.0, min_confidence=0.0)
+    assert not w.gov.rotate_rules(type(base)("x", base.domains + (new,), trace=base.trace)).ok
+    v = w.gov.evaluate(w.a1, w.prop(domain="weapons"))
+    assert v.decision != ALLOW
+
+
+def test_tighter_rotation_is_accepted_and_used(w):
+    r = w.gov.rotate_rules(_variant("tight", max_risk=0.001))
+    assert r.ok and w.gov.rules.version == "tight"
+    w.assessment = Assessment(risk=0.01, legality=1.0, safety=1.0, confidence=1.0)
+    v = w.gov.evaluate(w.a1, w.prop())
+    assert v.decision == BLOCK and "risk.max" in v.reasons
+
+
+@pytest.mark.parametrize("bad", [None, "rules", object()])
+def test_rotation_to_a_non_ruleset_is_refused(w, bad):
+    assert not w.gov.rotate_rules(bad).ok and w.gov.rules.version == "example-1"

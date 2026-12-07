@@ -124,6 +124,20 @@ MUTANTS = [
      "if last_sid is not None and last_sid != mine:", "if False:"),
     ("failed replay does not halt",
      "            if not ok:\n                self.halt(why)", "            if not ok:\n                pass"),
+    # Review fix: rules pinned, rotation tighten-only (finding 7)
+    ("rules attribute writable",
+     "        return self._rules\n\n    def rotate_rules",
+     "        return self._rules\n\n    @rules.setter\n    def rules(self, v):\n        self._rules = v\n\n    def rotate_rules"),
+    ("rotation skips the tighten check",
+     "if not _ruleset_at_least(new_rules, self._rules):", "if False:"),
+    ("rotation may raise max_risk",
+     "return (new.max_risk <= old.max_risk", "return (True"),
+    ("rotation may drop never-actions",
+     "and new.never_actions >= old.never_actions)", "and True)"),
+    ("rotation may drop human review",
+     "and (new.human_required or not old.human_required)", "and True"),
+    ("rotation may add a domain looser than unknown",
+     "if old.domain(nd.name) is None and not _policy_at_least(nd, old_unknown):", "if False:"),
 ]
 
 # (name, file under src/haven_core, old, new): mutants outside core.py

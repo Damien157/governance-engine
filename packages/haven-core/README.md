@@ -45,6 +45,16 @@ is yours: a model, a rules engine or a person. It must not be the proposing agen
   evaluation uses it, and every verdict records its version and SHA-256 hash.
   Changing any threshold, never-action, reference or status changes the hash.
   A rule-set change invalidates approvals made under the old one.
+  `gov.rules` is read-only. The only way to change it is
+  `gov.rotate_rules(new)` (or `stack.haven.rotate_rules(new)`, which also logs
+  the old and new hashes to the signed chain). Rotation is **tighten-only**:
+  every known domain, every newly added domain (compared with the old
+  unknown-domain policy) and the unknown-domain policy itself must be at least
+  as strict as before, or nothing changes. Python cannot stop in-process code
+  from writing `gov._rules` directly; this guards against mistakes and
+  ordinary API use, not against hostile code in the same process. A restart
+  with a different rule set passed to `Governor(...)` is not checked against
+  the previous one.
 - **Decisions:** `ALLOW < REVIEW < BLOCK`, the same words as `decision_norm`.
   The Haven v3 notes call these APPROVE, ESCALATE and DENY. The strictest wins.
 - **Fail closed.** Malformed input, a bad credential, a failing or malformed

@@ -188,7 +188,8 @@ class HavenGate:
 
     # -- lifecycle (each step logged to the signed chain) -------------------
 
-    def _step(self, op: str, pid: Any, call, *, must_log: bool) -> Dict[str, Any]:
+    def _step(self, op: str, pid: Any, call, *, must_log: bool,
+              extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         try:
             r = call()
         except Exception as exc:
@@ -199,7 +200,8 @@ class HavenGate:
                    "ruleset_hash": self.governor.rules.hash,
                    "ruleset_version": self.governor.rules.version,
                    "store_id": self.governor.store_id,
-                   "store_generation": self.governor.store_generation}
+                   "store_generation": self.governor.store_generation,
+                   **(extra or {})}
         try:
             result["audit_entry_id"] = self._log(
                 summary=summary, decision=ALLOW if r.ok else BLOCK, result="haven_lifecycle",
@@ -233,6 +235,17 @@ class HavenGate:
     def complete(self, proposal_id: Any, credential: Any) -> Dict[str, Any]:
         return self._step("complete", proposal_id,
                           lambda: self.governor.complete(proposal_id, credential), must_log=False)
+
+    def rotate_rules(self, new_rules: Any) -> Dict[str, Any]:
+        """Tighten-only rule rotation, recorded in the signed chain with the old
+        and new rule-set hashes. A looser set is refused (and logged)."""
+        try:
+            old = self.governor.rules
+            prev = {"previous_ruleset_hash": old.hash, "previous_ruleset_version": old.version}
+        except Exception:
+            prev = {}
+        return self._step("rotate_rules", None, lambda: self.governor.rotate_rules(new_rules),
+                          must_log=False, extra=prev)
 
     def revoke(self, proposal_id: Any, reason: str = "") -> Dict[str, Any]:
         return self._step("revoke", proposal_id,

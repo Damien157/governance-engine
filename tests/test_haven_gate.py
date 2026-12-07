@@ -222,5 +222,27 @@ class TestHavenGate(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.gov.state("p11"), "REVOKED")
 
 
+    def test_rule_rotation_is_tighten_only_and_logged(self):
+        """Review fix (finding 7): no silent loosening of the pinned rule set."""
+        import dataclasses
+        base = example_ruleset("loose")
+        loose = type(base)("loose", tuple(dataclasses.replace(d, max_risk=1.0) for d in base.domains),
+                           trace=base.trace)
+        with self.assertRaises(AttributeError):
+            self.gov.rules = loose
+        r = self.stack.haven.rotate_rules(loose)
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.gov.rules.hash, example_ruleset().hash)
+        tight = type(base)("tight", tuple(dataclasses.replace(d, max_risk=0.01) for d in base.domains),
+                           trace=base.trace)
+        r = self.stack.haven.rotate_rules(tight)
+        self.assertTrue(r["ok"])
+        self.assertEqual(self.gov.rules.hash, tight.hash)
+        rows = [m for _, m in self.rows("haven_lifecycle") if m.get("haven_lifecycle") == "rotate_rules"]
+        self.assertEqual([m["ok"] for m in rows], [False, True])
+        self.assertEqual(rows[1]["previous_ruleset_hash"], example_ruleset().hash)
+        self.assertEqual(rows[1]["ruleset_hash"], tight.hash)
+
+
 if __name__ == "__main__":
     unittest.main()

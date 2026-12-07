@@ -253,6 +253,36 @@ def _strictest_policy(domains: Iterable[DomainPolicy]) -> DomainPolicy:
     )
 
 
+def _policy_at_least(new: DomainPolicy, old: DomainPolicy) -> bool:
+    """True if ``new`` is at least as strict as ``old`` on every limit."""
+    return (new.max_risk <= old.max_risk
+            and new.legality_floor >= old.legality_floor
+            and new.safety_floor >= old.safety_floor
+            and new.min_trust >= old.min_trust
+            and new.min_confidence >= old.min_confidence
+            and (new.human_required or not old.human_required)
+            and new.never_actions >= old.never_actions)
+
+
+def _ruleset_at_least(new: "RuleSet", old: "RuleSet") -> bool:
+    """True if every domain name, known or not, is judged at least as strictly
+    under ``new`` as under ``old``."""
+    old_unknown, new_unknown = _strictest_policy(old.domains), _strictest_policy(new.domains)
+    if not _policy_at_least(new_unknown, old_unknown):
+        return False
+    # A dropped domain is judged as unknown. The unknown policy is the strictest
+    # of all domains, so the check above already covers that case; it is
+    # repeated per domain below as a second line.
+    for d in old.domains:                       # kept, or now judged as unknown
+        nd = new.domain(d.name)
+        if not _policy_at_least(nd if nd is not None else new_unknown, d):
+            return False
+    for nd in new.domains:                      # was unknown, now known
+        if old.domain(nd.name) is None and not _policy_at_least(nd, old_unknown):
+            return False
+    return True
+
+
 REF_STATUSES = ("placeholder", "reviewed")
 
 
@@ -548,7 +578,7 @@ class Governor:
         ttl = _unit_pos(approval_ttl, upper=None)
         if ttl is None:
             raise ValueError("approval_ttl must be finite and > 0")
-        self.rules = rules                       # pinned for this governor's life
+        self._rules = rules        # read-only; changed only by rotate_rules (tighten-only)
         self.identities = identities
         self.assessor = assessor
         self.trust = trust or TrustStore()
@@ -613,6 +643,34 @@ class Governor:
     @property
     def healthy(self) -> bool:
         return not self._store_failed
+
+    # -- rules ---------------------------------------------------------------
+
+    @property
+    def rules(self) -> RuleSet:
+        """The pinned rule set. Read-only: assigning to it raises AttributeError."""
+        return self._rules
+
+    def rotate_rules(self, new_rules: Any) -> StepResult:
+        """Replace the rule set with one that is at least as strict for every
+        domain (known or unknown). Anything looser is refused and nothing
+        changes. Approvals and verdicts issued under the old set stop counting
+        (their rule-set hash no longer matches). Use HavenGate.rotate_rules
+        inside GovernedStack so the rotation is in the signed chain."""
+        with self._lock:
+            try:
+                if type(new_rules) is not RuleSet:
+                    return StepResult(False, None, "input.invalid")
+                if new_rules.hash == self._rules.hash:
+                    return StepResult(True, None, "decision.allow")
+                if not _ruleset_at_least(new_rules, self._rules):
+                    return StepResult(False, None, "input.invalid")
+                self._rules = new_rules
+                self._unknown = _strictest_policy(new_rules.domains)
+                self._unknown_for = new_rules.hash
+                return StepResult(True, None, "decision.allow")
+            except Exception:
+                return StepResult(False, None, "internal.error")
 
     @property
     def halt_reason(self) -> Optional[str]:
