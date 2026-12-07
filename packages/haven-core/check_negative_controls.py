@@ -111,6 +111,19 @@ MUTANTS = [
     ("unsaved revoke reported as durable",
      'return StepResult(False, REVOKED, "internal.error")',
      'return StepResult(True, REVOKED, "lifecycle.revoked")'),
+    # Review fix: store rollback / chain replay (finding 3)
+    ("chain revocations ignored",
+     'if st == REVOKED or op == "revoke":\n                    revoked.add(pid)',
+     "if False:\n                    revoked.add(pid)"),
+    ("chain used ids ignored", "                    used.add(pid)", "                    pass"),
+    ("ids the store lost are not tombstoned",
+     "if rec is None:\n                new = _Record(", "if rec is None:\n                continue\n                new = _Record("),
+    ("rolled-back store accepted",
+     "if have is None or max_gen.get(mine, 0) > have:", "if False:"),
+    ("replaced store accepted",
+     "if last_sid is not None and last_sid != mine:", "if False:"),
+    ("failed replay does not halt",
+     "            if not ok:\n                self.halt(why)", "            if not ok:\n                pass"),
 ]
 
 # (name, file under src/haven_core, old, new): mutants outside core.py
@@ -121,13 +134,17 @@ FILE_MUTANTS = [
      'msg = json.dumps([proposal_id, data], separators=(",", ":")).encode()',
      'msg = data.encode()'),
     ("store clean-shutdown flag ignored", "store.py",
-     'clean = head is None or head["clean"] is True', "clean = True"),
+     'head["gen"], head["clean"] is True', 'head["gen"], True'),
     ("store marks clean after a lost save", "store.py",
      "if self._loaded and not self._tainted:", "if self._loaded:"),
     ("store head MAC not checked", "store.py",
      "and hmac.compare_digest(self._meta_mac(data), mac)):", "):"),
     ("store rows without a head accepted", "store.py",
      "if head is None and rows:", "if False:"),
+    ("store digest not checked", "store.py",
+     'if not hmac.compare_digest(self._digest(hashes), head["digest"]):', "if False:"),
+    ("store generation not advanced", "store.py",
+     "gen = self.generation + 1", "gen = self.generation"),
 ]
 
 

@@ -561,6 +561,7 @@ class Governor:
         self._t = self._read_clock()
         self._store = open_store(store)
         self._store_failed = False
+        self._halt_reason: Optional[str] = None
         self._records: Dict[str, _Record] = self._recover()
 
     # -- persistence ---------------------------------------------------------
@@ -612,6 +613,109 @@ class Governor:
     @property
     def healthy(self) -> bool:
         return not self._store_failed
+
+    @property
+    def halt_reason(self) -> Optional[str]:
+        return self._halt_reason
+
+    def halt(self, reason: str) -> None:
+        """Stop granting anything until restart. Tighten-only; cannot be undone."""
+        with self._lock:
+            self._store_failed = True
+            if self._halt_reason is None:
+                self._halt_reason = str(reason)[:200]
+
+    @property
+    def store_id(self) -> Optional[str]:
+        """Id of a durable store, else None. Logged with every gate row."""
+        sid = getattr(self._store, "store_id", None)
+        return sid if getattr(self._store, "durable", False) is True and type(sid) is str else None
+
+    @property
+    def store_generation(self) -> Optional[int]:
+        g = getattr(self._store, "generation", None)
+        return g if type(g) is int else None
+
+    # -- replay from the signed audit chain ----------------------------------
+
+    def replay_chain(self, summaries: Iterable[Any]) -> bool:
+        """Re-apply what the verified audit chain says, whatever the store says.
+
+        ``summaries`` are the metadata of the Haven gate's chain rows
+        (result haven_gate / haven_lifecycle), oldest first, taken from a
+        chain the caller has already verified. Tighten-only:
+        * an id the chain shows revoked (or any revoke step) becomes REVOKED;
+        * an id the chain shows executing or completed, and is not already
+          terminal in the store, becomes REVOKED (it cannot run twice);
+        * an id the chain has seen but the store does not know becomes a
+          REVOKED tombstone (the store lost it, e.g. a rollback);
+        * for a durable store: if the chain's latest store id is a different
+          store, or the chain has seen a higher generation of this store than
+          the store has, the store was replaced or rolled back: halt.
+        Any doubt halts the governor. Returns True if the governor is still
+        healthy afterwards."""
+        with self._lock:
+            try:
+                ok, why = self._replay_chain(summaries)
+            except Exception:
+                ok, why = False, "chain_replay_error"
+            if not ok:
+                self.halt(why)
+            return ok and not self._store_failed
+
+    def _replay_chain(self, summaries: Iterable[Any]) -> Tuple[bool, str]:
+        seen: Dict[str, None] = {}
+        revoked, used = set(), set()
+        last_sid: Optional[str] = None
+        max_gen: Dict[str, int] = {}
+        for sm in summaries:
+            if not isinstance(sm, Mapping):
+                return False, "chain_row_malformed"
+            op = sm.get("haven_lifecycle")
+            st = sm.get("state") if op is not None else sm.get("lifecycle_state")
+            pid = _ident(sm.get("proposal_id"))
+            if pid is not None:
+                seen[pid] = None
+                if st == REVOKED or op == "revoke":
+                    revoked.add(pid)
+                if st in (EXECUTING, COMPLETED) or (
+                        op in ("begin_execution", "complete") and sm.get("ok") is True):
+                    used.add(pid)
+            sid, gen = sm.get("store_id"), sm.get("store_generation")
+            if sid is not None:
+                if type(sid) is not str or type(gen) is not int or gen < 0:
+                    return False, "chain_row_malformed"
+                last_sid = sid
+                max_gen[sid] = max(max_gen.get(sid, 0), gen)
+        # Generation is read BEFORE the replay below writes anything.
+        mine, have = self.store_id, self.store_generation
+        for pid in seen:
+            rec = self._records.get(pid)
+            if rec is not None and rec.state in TERMINAL:
+                continue
+            if rec is None:
+                new = _Record(REVOKED, Identity("unknown", "unknown", AGENT), "unknown", "unknown",
+                              "", "", True)
+                note = "chain:not_in_store"
+            elif pid in revoked:
+                new, note = _copy(rec), "chain:revoked"
+            elif pid in used:
+                new, note = _copy(rec), "chain:used"
+            else:
+                continue
+            new.state = REVOKED
+            new.history.append((self._t, REVOKED, note))
+            if not self._persist(pid, new):
+                self._records[pid] = new          # still revoked in memory
+                return False, "store_write_failed"
+            self._records[pid] = new
+        # Ids first, then the store check: even a halted governor keeps them revoked.
+        if mine is not None:
+            if last_sid is not None and last_sid != mine:
+                return False, "store_replaced"
+            if have is None or max_gen.get(mine, 0) > have:
+                return False, "store_rolled_back"
+        return True, "ok"
 
     # -- clock ---------------------------------------------------------------
 

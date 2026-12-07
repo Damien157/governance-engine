@@ -95,8 +95,28 @@ gov = Governor(rules, ids, assessor, store=store)
   reviews are kept. Approvals not yet executing **lapse**, because the governor's
   monotonic clock restarts from a new base and an old approval time could make
   an expired approval look fresh. Executions in flight are **revoked**.
-- Inside `GovernedStack`, the signed audit chain is the evidence; this store
-  is for availability.
+- The signed head row also binds a digest of every row, a generation counter
+  (every save increments it, in the same transaction as the row) and a random
+  store id. Deleting a row, adding one, or swapping one row for an older signed
+  copy stops the governor from starting.
+- **Rollback of the whole file.** Replacing the whole store file with an older,
+  validly signed copy **cannot be detected by the store alone**: nothing inside
+  the file can know it is old. A standalone `Governor` (no `GovernedStack`) is
+  therefore **not protected** against a whole-file rollback: revoked ids can
+  come back and used ids can be evaluated again. Protect the file (permissions,
+  append-only backups) or use the gate.
+- **Inside `GovernedStack`**, the signed audit chain is the evidence and this
+  store is for availability. Every Haven chain row carries the store id and
+  generation. When the gate is attached it runs `verify_chain()` (halt if it
+  fails) and `Governor.replay_chain()` on every Haven row: ids the chain shows
+  revoked or executed stay revoked, ids the store has lost become revoked
+  tombstones, and a durable store that is behind the chain (`store_rolled_back`)
+  or is not the store the chain last used (`store_replaced`) halts the governor
+  (`gov.healthy` False, `gov.halt_reason`). Use one lifecycle store per audit
+  chain. This relies on the audit DB not being rolled back too: the stack's
+  local signed head anchor catches that on the box, and main's
+  `AnchorPublisher` / `verify_with_sink` catches it off the box, but the gate
+  does not query the off-box anchor at start-up.
 
 ## Invariants (Haven v3 notes)
 

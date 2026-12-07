@@ -17,6 +17,17 @@ Fail closed:
 * if the stack itself did not ALLOW, the Haven proposal is revoked, so it
   cannot be executed through Haven's lifecycle alone.
 
+Start-up replay (rollback / lost-revoke protection): every Haven row carries
+the lifecycle store's id and generation. When the gate is attached, it runs
+the stack's verify_chain(); if the chain does not verify, the governor is
+halted. Otherwise it hands every Haven row to Governor.replay_chain(), so any
+id the chain shows revoked or used stays revoked whatever the store says, and
+a durable store that is behind the chain (rolled back) or is not the store the
+chain last used (replaced) halts the governor. One lifecycle store per audit
+chain. This relies on the audit chain itself not being rolled back: the local
+signed head anchor (verify_chain) catches that on this box; the off-box
+AnchorPublisher / verify_with_sink check is not run here.
+
 Usage:
     gov = haven_core.Governor(rules, identities, assessor)
     stack = GovernedStack(config=..., haven_governor=gov)
@@ -27,6 +38,7 @@ Usage:
 """
 from __future__ import annotations
 
+import json
 import uuid
 from typing import Any, Dict, Mapping, Optional
 
@@ -45,6 +57,25 @@ class HavenGate:
         self.governor = governor
         self.stack = stack
         self.engine_version = f"{ENGINE_VERSION_PREFIX} {haven_core.__version__}"
+        self._replay_from_chain()
+
+    def _replay_from_chain(self) -> None:
+        """Re-apply revocations and used ids from the verified signed chain.
+        Never raises; any failure halts the governor (fail closed)."""
+        try:
+            storage = self.stack.engine.storage
+            vc = storage.verify_chain()
+            if not (isinstance(vc, Mapping) and vc.get("valid") is True
+                    and not vc.get("broken_entries")):
+                self.governor.halt("audit_chain_invalid")
+                return
+            rows = storage.conn.execute(
+                "SELECT metadata FROM audit_log WHERE result IN ('haven_gate', 'haven_lifecycle') "
+                "ORDER BY timestamp ASC, rowid ASC").fetchall()
+            summaries = [json.loads(r[0]) for r in rows]
+            self.governor.replay_chain(summaries)
+        except Exception:
+            self.governor.halt("chain_replay_error")
 
     # -- helpers -----------------------------------------------------------
 
@@ -116,6 +147,8 @@ class HavenGate:
                 "stack_decision": stack_decision,
                 "final_decision": final,
                 "lifecycle_state": self.governor.state(pid),
+                "store_id": self.governor.store_id,
+                "store_generation": self.governor.store_generation,
             }
             reasons = list(out.get("reasons") or [])
             audit_entry_id: Optional[str] = None
@@ -164,7 +197,9 @@ class HavenGate:
         summary = {"haven_lifecycle": op, "proposal_id": pid if isinstance(pid, str) else None,
                    "ok": result["ok"], "state": r.state, "reason": r.reason,
                    "ruleset_hash": self.governor.rules.hash,
-                   "ruleset_version": self.governor.rules.version}
+                   "ruleset_version": self.governor.rules.version,
+                   "store_id": self.governor.store_id,
+                   "store_generation": self.governor.store_generation}
         try:
             result["audit_entry_id"] = self._log(
                 summary=summary, decision=ALLOW if r.ok else BLOCK, result="haven_lifecycle",
