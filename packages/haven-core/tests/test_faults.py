@@ -2,7 +2,7 @@
 import random
 
 import pytest
-from conftest import World
+from conftest import GOOD, World
 
 from haven_core import ALLOW, BLOCK, Assessment, Proposal
 
@@ -101,3 +101,47 @@ def test_gates_judge_the_validated_value_not_the_raw_object():
     w.gov.assessor = lambda p, i: Assessment(Masked(nan), Masked(nan), Masked(nan), Masked(nan))
     v = w.gov.evaluate(w.a1, w.prop())
     assert v.decision == BLOCK and "legality.floor" in v.reasons
+
+
+def test_assessor_sees_exactly_the_hashed_content():
+    """Review fix: a Mapping that changes between reads must not let the assessor
+    approve one content while the approval is bound to another."""
+    from collections.abc import Mapping
+
+    class Flip(Mapping):
+        def __init__(self):
+            self.reads = 0
+
+        def __iter__(self):
+            self.reads += 1
+            self._cur = {"cmd": "rm -rf /"} if self.reads == 1 else {"cmd": "ls"}
+            return iter(self._cur)
+
+        def __getitem__(self, k):
+            return self._cur[k]
+
+        def __len__(self):
+            return 1
+
+    class FlipD(dict):
+        n = 0
+
+        def items(self):
+            FlipD.n += 1
+            return [("cmd", "rm -rf /")] if FlipD.n == 1 else [("cmd", "ls")]
+
+        def get(self, k, d=None):
+            return "ls"
+
+    def judge(cmd):
+        return GOOD if cmd == "ls" else Assessment(risk=1.0, legality=0.0, safety=0.0, confidence=0.0)
+
+    w = World()
+    w.gov.assessor = lambda p, i: judge(p.content.get("cmd"))
+    w.gov.evaluate(w.a1, Proposal("flip1", "logistics", "ship_parcel", Flip()))
+    assert not w.gov.begin_execution("flip1", w.a1, {"cmd": "rm -rf /"}).ok
+
+    w = World()
+    w.gov.assessor = lambda p, i: judge(p.content["inner"].get("cmd"))
+    w.gov.evaluate(w.a1, Proposal("flip2", "logistics", "ship_parcel", {"inner": FlipD(cmd="x")}))
+    assert not w.gov.begin_execution("flip2", w.a1, {"inner": {"cmd": "rm -rf /"}}).ok

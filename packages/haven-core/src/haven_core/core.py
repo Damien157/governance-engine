@@ -634,7 +634,11 @@ class Governor:
 
     # -- steps (separate methods so tests can inject faults into each) -------
 
-    def _validate(self, proposal: Any) -> Optional[Tuple[str, str, str, str]]:
+    def _validate(self, proposal: Any) -> Optional[Tuple[str, str, str, str, Mapping[str, Any]]]:
+        """Read proposal.content exactly once. The hash and the copy the assessor
+        sees both come from that one canonical text, so a stateful Mapping (or a
+        nested dict subclass) cannot show the assessor one thing and bind the
+        approval to another."""
         if type(proposal) is not Proposal:
             return None
         pid, dom, act = _ident(proposal.proposal_id), _ident(proposal.domain), _ident(proposal.action)
@@ -646,7 +650,7 @@ class Governor:
             return None
         if len(text.encode()) > _MAX_CONTENT_BYTES:
             return None
-        return pid, dom, act, sha256_hex(text)
+        return pid, dom, act, sha256_hex(text), MappingProxyType(json.loads(text))
 
     def _authenticate(self, credential: Any) -> Optional[Identity]:
         ident = self.identities.authenticate(credential)
@@ -710,7 +714,7 @@ class Governor:
         v = self._validate(proposal)
         if v is None:
             return self._fail("input.invalid")
-        pid, dom, act, chash = v
+        pid, dom, act, chash, content = v
         ident = self._authenticate(credential)
         if ident is None:
             return self._fail("identity.invalid", proposal_id=pid, domain=dom)
@@ -740,7 +744,7 @@ class Governor:
             fired.append((ALLOW, "envelope.tightened"))
 
         trust = self._trust(ident)
-        a, ok = self._assess(Proposal(pid, dom, act, MappingProxyType(dict(proposal.content))), ident)
+        a, ok = self._assess(Proposal(pid, dom, act, content), ident)
         if not ok:
             fired.append((BLOCK, "assessment.failed"))
         if a.legality < limits.legality_floor:
