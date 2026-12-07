@@ -473,6 +473,119 @@ class RuleSet:
 
 
 # ---------------------------------------------------------------------------
+# Rule manifests: the rule-set history, so a restart cannot load looser rules
+# ---------------------------------------------------------------------------
+
+_HEX64 = re.compile(r"\A[0-9a-f]{64}\Z")
+_SNAPSHOT_KEYS = frozenset({"schema", "version", "domains", "trace", "refs_status",
+                            "action_match", "high_stakes_keywords"})
+_POLICY_KEYS = frozenset({"name", "never_actions", "human_required", "max_risk", "legality_floor",
+                          "safety_floor", "min_trust", "min_confidence"})
+
+
+def ruleset_snapshot(rules: "RuleSet") -> str:
+    """The exact canonical JSON the RuleSet hash is computed from."""
+    return canonical_json(rules.to_json())
+
+
+def ruleset_from_snapshot(snapshot: Any) -> "RuleSet":
+    """Rebuild a RuleSet from a manifest snapshot. Raises ValueError on anything
+    unexpected. The snapshot's matching scheme must be this code's scheme, and
+    its high-stakes keywords a subset of this code's list (an older, shorter
+    list is rebuilt with the current, longer one: that can only make the
+    rebuilt set stricter than the original, never looser)."""
+    if type(snapshot) is not str:
+        raise ValueError("snapshot must be a string")
+    d = json.loads(snapshot)
+    if not isinstance(d, dict) or set(d) != _SNAPSHOT_KEYS or d["schema"] != "haven-ruleset-1":
+        raise ValueError("snapshot is not a haven-ruleset-1 object")
+    if d["action_match"] != ACTION_MATCH:
+        raise ValueError("snapshot uses another action-matching scheme")
+    kws = d["high_stakes_keywords"]
+    if not isinstance(kws, list) or not all(type(k) is str for k in kws) \
+            or not set(kws) <= HIGH_STAKES_KEYWORDS:
+        raise ValueError("snapshot has high-stakes keywords this code does not screen")
+    if not isinstance(d["domains"], list) or not isinstance(d["trace"], dict):
+        raise ValueError("snapshot domains/trace malformed")
+    doms = []
+    for x in d["domains"]:
+        if not isinstance(x, dict) or set(x) != _POLICY_KEYS or not isinstance(x["never_actions"], list):
+            raise ValueError("snapshot domain malformed")
+        doms.append(DomainPolicy(x["name"], frozenset(x["never_actions"]), x["human_required"],
+                                 x["max_risk"], x["legality_floor"], x["safety_floor"],
+                                 x["min_trust"], x["min_confidence"]))
+    trace = {}
+    for k, v in d["trace"].items():
+        if not isinstance(v, list):
+            raise ValueError("snapshot trace malformed")
+        trace[k] = tuple(v)
+    rs = RuleSet(d["version"], tuple(doms), trace=trace, refs_status=d["refs_status"])
+    # Everything except the keyword list must round-trip exactly.
+    a, b = dict(d), rs.to_json()
+    a.pop("high_stakes_keywords")
+    b.pop("high_stakes_keywords")
+    if canonical_json(a) != canonical_json(b):
+        raise ValueError("snapshot does not round-trip")
+    return rs
+
+
+@dataclass(frozen=True)
+class RuleManifest:
+    """One entry in the rule-set history.
+
+    hash = sha256(snapshot) = the RuleSet hash; prev_hash is the previous
+    manifest's hash (None only for genesis); version goes up by at least one
+    per entry. rekor_proof is an optional Rekor receipt over ``hash``."""
+    version: int
+    hash: str
+    snapshot: str
+    prev_hash: Optional[str]
+    rekor_proof: Optional[Mapping[str, Any]] = field(default=None, compare=False)
+
+    @staticmethod
+    def for_rules(rules: "RuleSet", version: int, prev_hash: Optional[str]) -> "RuleManifest":
+        snap = ruleset_snapshot(rules)
+        m = RuleManifest(version, sha256_hex(snap), snap, prev_hash)
+        if m.hash != rules.hash:
+            raise ValueError("manifest hash differs from the RuleSet hash")
+        return m
+
+    def to_json(self) -> Dict[str, Any]:
+        out = {"schema": "haven-rule-manifest-1", "version": self.version, "hash": self.hash,
+               "prev_hash": self.prev_hash, "snapshot": self.snapshot}
+        if self.rekor_proof is not None:
+            out["rekor_proof"] = self.rekor_proof
+        return out
+
+    @staticmethod
+    def from_json(d: Any) -> "RuleManifest":
+        """Strict parse. Raises ValueError on any malformed field or hash mismatch."""
+        if not isinstance(d, Mapping) or d.get("schema") != "haven-rule-manifest-1":
+            raise ValueError("manifest malformed")
+        if not set(d) <= {"schema", "version", "hash", "prev_hash", "snapshot", "rekor_proof"}:
+            raise ValueError("manifest has unknown fields")
+        v, h, prev, snap = d.get("version"), d.get("hash"), d.get("prev_hash"), d.get("snapshot")
+        if type(v) is not int or v < 1:
+            raise ValueError("manifest version malformed")
+        if type(h) is not str or not _HEX64.match(h):
+            raise ValueError("manifest hash malformed")
+        if prev is not None and (type(prev) is not str or not _HEX64.match(prev)):
+            raise ValueError("manifest prev_hash malformed")
+        if type(snap) is not str:
+            raise ValueError("manifest snapshot malformed")
+        if not hmac.compare_digest(sha256_hex(snap), h):
+            raise ValueError("manifest snapshot does not hash to the manifest hash")
+        proof = d.get("rekor_proof")
+        if proof is not None and not isinstance(proof, Mapping):
+            raise ValueError("manifest rekor_proof malformed")
+        return RuleManifest(v, h, snap, prev, proof)
+
+
+class _ManifestError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------------
 # Proposals, assessments, verdicts
 # ---------------------------------------------------------------------------
 
@@ -701,17 +814,26 @@ class Governor:
     def __init__(self, rules: RuleSet, identities: IdentityAuthority, assessor: Assessor, *,
                  trust: Optional[TrustStore] = None, envelope: Optional[DynamicEnvelope] = None,
                  clock: Callable[[], float] = _default_clock, approval_ttl: float = 300.0,
-                 store: Optional[LifecycleStore] = None):
+                 store: Optional[LifecycleStore] = None,
+                 rule_proof_verifier: Optional[Callable[[str, Any], bool]] = None):
         if not isinstance(rules, RuleSet):
             raise ValueError("rules must be a RuleSet")
         if not isinstance(identities, IdentityAuthority):
             raise ValueError("identities must be an IdentityAuthority")
         if not callable(assessor):
             raise ValueError("assessor must be callable")
+        if rule_proof_verifier is not None and not callable(rule_proof_verifier):
+            raise ValueError("rule_proof_verifier must be callable")
         ttl = _unit_pos(approval_ttl, upper=None)
         if ttl is None:
             raise ValueError("approval_ttl must be finite and > 0")
         self._rules = rules        # read-only; changed only by rotate_rules (tighten-only)
+        # Rule-set history. Standalone, it starts at genesis every time; inside
+        # GovernedStack, replay_rule_manifests() replaces it with the history
+        # in the verified audit chain and checks `rules` against it.
+        self._manifests: List[RuleManifest] = [RuleManifest.for_rules(rules, 1, None)]
+        self._rules_anchored = False
+        self._rule_proof_verifier = rule_proof_verifier
         self.identities = identities
         self.assessor = assessor
         self.trust = trust or TrustStore()
@@ -798,12 +920,136 @@ class Governor:
                     return StepResult(True, None, "decision.allow")
                 if not _ruleset_at_least(new_rules, self._rules):
                     return StepResult(False, None, "input.invalid")
+                last = self._manifests[-1]
+                manifest = RuleManifest.for_rules(new_rules, last.version + 1, last.hash)
                 self._rules = new_rules
                 self._unknown = _strictest_policy(new_rules.domains)
                 self._unknown_for = new_rules.hash
+                self._manifests.append(manifest)
+                self._rules_anchored = False
                 return StepResult(True, None, "decision.allow")
             except Exception:
                 return StepResult(False, None, "internal.error")
+
+    # -- rule manifests --------------------------------------------------------
+
+    @property
+    def rule_manifest(self) -> RuleManifest:
+        """The manifest of the rule set now in force."""
+        return self._manifests[-1]
+
+    @property
+    def rule_manifests(self) -> Tuple[RuleManifest, ...]:
+        return tuple(self._manifests)
+
+    @property
+    def rules_anchored(self) -> bool:
+        """True only if a verified Rekor proof covers the current manifest."""
+        return self._rules_anchored
+
+    def verify_rule_proof(self, manifest_hash: Any, proof: Any) -> bool:
+        """Offline check of a Rekor proof for a manifest in this governor's
+        history. False if there is no verifier, the hash is unknown, or the
+        proof does not verify. Never raises."""
+        try:
+            with self._lock:
+                if self._rule_proof_verifier is None or type(manifest_hash) is not str:
+                    return False
+                if not any(m.hash == manifest_hash for m in self._manifests):
+                    return False
+                return self._rule_proof_verifier(manifest_hash, proof) is True
+        except Exception:
+            return False
+
+    def mark_rules_anchored(self, manifest_hash: Any, proof: Any) -> bool:
+        with self._lock:
+            if self.verify_rule_proof(manifest_hash, proof) and manifest_hash == self._manifests[-1].hash:
+                self._rules_anchored = True
+                return True
+            return False
+
+    def replay_rule_manifests(self, entries: Iterable[Any]) -> Optional[List[RuleManifest]]:
+        """Check the rule-set history from a verified audit chain against the
+        RuleSet this governor was built with.
+
+        ``entries`` are the Haven gate's ``haven_rules`` rows, oldest first:
+        ``{"haven_rules": "manifest", "manifest": {...}}`` and
+        ``{"haven_rules": "proof", "hash": ..., "receipt": {...}}``.
+        Checks: each manifest parses and its snapshot hashes to its hash; the
+        first has no prev_hash and each later one links to the one before;
+        versions strictly increase; each rule set is at least as strict as the
+        one before; every Rekor proof verifies offline. Then the RuleSet passed
+        to Governor(...) must be the last one, or at least as strict as it (a
+        restart rotation). Returns the manifests the caller must log (genesis,
+        or the restart rotation), or None after halting the governor."""
+        with self._lock:
+            try:
+                return self._replay_rule_manifests(entries)
+            except _ManifestError as exc:
+                self.halt(f"rules:{exc}")
+            except Exception:
+                self.halt("rules:manifest_replay_error")
+            return None
+
+    def _replay_rule_manifests(self, entries: Iterable[Any]) -> List[RuleManifest]:
+        chain: List[RuleManifest] = []
+        proofs: List[Tuple[Any, Any]] = []
+        for e in entries:
+            if not isinstance(e, Mapping):
+                raise _ManifestError("manifest_malformed")
+            kind = e.get("haven_rules")
+            if kind == "manifest":
+                try:
+                    m = RuleManifest.from_json(e.get("manifest"))
+                except ValueError:
+                    raise _ManifestError("manifest_malformed") from None
+                chain.append(m)
+                if m.rekor_proof is not None:
+                    proofs.append((m.hash, m.rekor_proof))
+            elif kind == "proof":
+                proofs.append((e.get("hash"), e.get("receipt")))
+            else:
+                raise _ManifestError("manifest_malformed")
+        prev_rules: Optional[RuleSet] = None
+        for i, m in enumerate(chain):
+            if i == 0:
+                if m.prev_hash is not None:
+                    raise _ManifestError("genesis_has_prev_hash")
+            else:
+                if m.prev_hash != chain[i - 1].hash:
+                    raise _ManifestError("broken_link")
+                if m.version <= chain[i - 1].version:
+                    raise _ManifestError("version_not_increasing")
+            try:
+                rs = ruleset_from_snapshot(m.snapshot)
+            except Exception:
+                raise _ManifestError("snapshot_unusable") from None
+            if prev_rules is not None and not _ruleset_at_least(rs, prev_rules):
+                raise _ManifestError("manifest_loosened")
+            prev_rules = rs
+        anchored = set()
+        for h, receipt in proofs:
+            if type(h) is not str or not any(m.hash == h for m in chain):
+                raise _ManifestError("proof_for_unknown_manifest")
+            if self._rule_proof_verifier is None:
+                raise _ManifestError("proof_unverifiable")
+            if self._rule_proof_verifier(h, receipt) is not True:
+                raise _ManifestError("proof_invalid")
+            anchored.add(h)
+        new: List[RuleManifest] = []
+        if not chain:
+            chain = [RuleManifest.for_rules(self._rules, 1, None)]
+            new = list(chain)
+        elif self._rules.hash != chain[-1].hash:
+            if prev_rules is None or not _ruleset_at_least(self._rules, prev_rules):
+                raise _ManifestError("rules_looser_than_manifest")
+            last = chain[-1]
+            m = RuleManifest.for_rules(self._rules, last.version + 1, last.hash)
+            chain.append(m)
+            new = [m]
+        self._manifests = chain
+        self._rules_anchored = chain[-1].hash in anchored
+        return new
 
     @property
     def halt_reason(self) -> Optional[str]:

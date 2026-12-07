@@ -28,6 +28,19 @@ chain. This relies on the audit chain itself not being rolled back: the local
 signed head anchor (verify_chain) catches that on this box; the off-box
 AnchorPublisher / verify_with_sink check is not run here.
 
+Rule manifests (rule-set history): every rule change is logged as a
+result="haven_rules" row carrying the full manifest (version, hash, prev_hash
+and the canonical rules snapshot). At start-up the gate hands those rows to
+Governor.replay_rule_manifests(): the history must link back to genesis with
+increasing versions and never loosen, every Rekor proof must verify offline,
+and the RuleSet the governor was built with must be the last one or at least
+as strict as it (then it is logged as a restart rotation). Otherwise the
+governor halts. The first start on a chain logs the genesis manifest.
+A manifest can be anchored in public Rekor (anchor_rule_manifest); the
+receipt is verified offline (rekor_rule_proof_verifier) and logged as a
+"proof" row. A manifest without a proof is allowed and reported as
+unanchored (Governor.rules_anchored False).
+
 Usage:
     gov = haven_core.Governor(rules, identities, assessor)
     stack = GovernedStack(config=..., haven_governor=gov)
@@ -70,12 +83,29 @@ class HavenGate:
                 self.governor.halt("audit_chain_invalid")
                 return
             rows = storage.conn.execute(
-                "SELECT metadata FROM audit_log WHERE result IN ('haven_gate', 'haven_lifecycle') "
+                "SELECT result, metadata FROM audit_log "
+                "WHERE result IN ('haven_gate', 'haven_lifecycle', 'haven_rules') "
                 "ORDER BY timestamp ASC, rowid ASC").fetchall()
-            summaries = [json.loads(r[0]) for r in rows]
-            self.governor.replay_chain(summaries)
+            parsed = [(r[0], json.loads(r[1])) for r in rows]
+            self.governor.replay_chain([m for res, m in parsed if res != "haven_rules"])
+            new = self.governor.replay_rule_manifests([m for res, m in parsed if res == "haven_rules"])
+            if new is None:
+                return                                   # governor already halted
+            for m in new:
+                if not self._log_manifest(m, "genesis" if m.prev_hash is None else "restart_rotation"):
+                    self.governor.halt("rules:rule_manifest_unlogged")
+                    return
         except Exception:
             self.governor.halt("chain_replay_error")
+
+    def _log_manifest(self, manifest: Any, why: str) -> bool:
+        try:
+            self._log(summary={"haven_rules": "manifest", "why": why, "manifest": manifest.to_json()},
+                      decision=ALLOW, result="haven_rules",
+                      reasons=[f"haven_rules:{why}"], risk=0.0)
+            return True
+        except Exception:
+            return False
 
     # -- helpers -----------------------------------------------------------
 
@@ -244,9 +274,73 @@ class HavenGate:
             prev = {"previous_ruleset_hash": old.hash, "previous_ruleset_version": old.version}
         except Exception:
             prev = {}
-        return self._step("rotate_rules", None, lambda: self.governor.rotate_rules(new_rules),
-                          must_log=False, extra=prev)
+        try:
+            before = self.governor.rule_manifest.hash
+        except Exception:
+            before = None
+        result = self._step("rotate_rules", None, lambda: self.governor.rotate_rules(new_rules),
+                            must_log=False, extra=prev)
+        try:
+            m = self.governor.rule_manifest
+            if result.get("ok") and m.hash != before and not self._log_manifest(m, "rotate_rules"):
+                raise RuntimeError("manifest not logged")
+        except Exception:
+            # A rule change without its manifest in the chain does not stand.
+            self.governor.halt("rules:rule_manifest_unlogged")
+            result.update(ok=False, reason="rule_manifest_unlogged")
+        return result
+
+    def attach_rule_manifest_proof(self, manifest_hash: Any, receipt: Any) -> Dict[str, Any]:
+        """Verify a Rekor receipt for a manifest offline and log it as a proof
+        row. A receipt that does not verify is refused and not logged."""
+        try:
+            if not self.governor.verify_rule_proof(manifest_hash, receipt):
+                return {"ok": False, "reason": "proof_invalid"}
+            entry_id = self._log(summary={"haven_rules": "proof", "hash": manifest_hash, "receipt": receipt},
+                                 decision=ALLOW, result="haven_rules",
+                                 reasons=["haven_rules:proof"], risk=0.0)
+            self.governor.mark_rules_anchored(manifest_hash, receipt)
+            return {"ok": True, "audit_entry_id": entry_id,
+                    "rules_anchored": self.governor.rules_anchored}
+        except Exception as exc:
+            return {"ok": False, "reason": "internal.error", "error": type(exc).__name__}
+
+    def anchor_rule_manifest(self, signer: Any, client: Any) -> Dict[str, Any]:
+        """Anchor the current manifest hash in Rekor (digest only: a
+        hashedrekord over the 32-byte hash, signed by ``signer``, an anchor
+        key), then attach the receipt. ``client`` is a rekor_anchor.RekorClient."""
+        try:
+            from .rekor_anchor import build_hashedrekord
+            h = self.governor.rule_manifest.hash
+            receipt = client.submit(build_hashedrekord(h, signer))
+        except Exception as exc:
+            return {"ok": False, "reason": "rekor_error", "error": type(exc).__name__}
+        out = self.attach_rule_manifest_proof(h, receipt)
+        out["receipt"] = receipt
+        return out
 
     def revoke(self, proposal_id: Any, reason: str = "") -> Dict[str, Any]:
         return self._step("revoke", proposal_id,
                           lambda: self.governor.revoke(proposal_id, reason), must_log=False)
+
+
+def rekor_rule_proof_verifier(anchor_public_pem: bytes, rekor_public_pem: Optional[bytes] = None):
+    """A Governor(rule_proof_verifier=...) that checks a Rekor receipt offline
+    with main's verify_receipt: entry digest == manifest hash, signed by the
+    pinned anchor key, Merkle inclusion, signed checkpoint and SET, against the
+    pinned Rekor key (config/rekor/rekor.sigstore.dev.pub by default)."""
+    from .anchor_key import AnchorPublicKey
+    from .rekor_anchor import load_pinned_rekor_key, verify_receipt
+
+    akey = AnchorPublicKey(anchor_public_pem)
+    rpem = rekor_public_pem if rekor_public_pem is not None else load_pinned_rekor_key()
+
+    def verify(manifest_hash: str, receipt: Any) -> bool:
+        try:
+            reasons, digest = verify_receipt(receipt, anchor_key=akey, rekor_public_pem=rpem,
+                                             expected_digest=manifest_hash)
+            return reasons == [] and digest == manifest_hash
+        except Exception:
+            return False
+
+    return verify

@@ -198,7 +198,7 @@ class _FakeStorage:
 
                 class R:
                     def fetchall(self):
-                        return [(m,) for m in storage.rows]
+                        return [("haven_gate", m) for m in storage.rows]
                 return R()
         return C()
 
