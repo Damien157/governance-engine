@@ -227,7 +227,7 @@ class GovernedMail:
                 floor_reasons = [str(r) for r in (floor.get("reasons") or [])]
             except Exception:
                 floor_decision, floor_reasons = "BLOCK", []
-            if floor_decision not in ("ALLOW", "REVIEW"):  # decision-normalised
+            if floor_decision not in ("ALLOW", "REVIEW"):  # decision-normalised: floor_decision was run through canonical_decision() just above
                 sealed = dict(sealed)
                 sealed["decision"] = "BLOCK"
                 sealed["reasons"] = (

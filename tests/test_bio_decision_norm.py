@@ -80,10 +80,19 @@ def test_block_spellings_are_block_and_ok(v):
     assert is_block(v)
 
 
-@pytest.mark.parametrize("v", [" review", "Review ", "REVIEW"])
-def test_review_spellings_are_review(v):
-    assert normalize_decision(v) == ("REVIEW", True)
-    assert is_review(v) and not is_block(v)
+def test_exact_review_is_review():
+    assert normalize_decision("REVIEW") == ("REVIEW", True)
+    assert is_review("REVIEW") and not is_block("REVIEW")
+
+
+@pytest.mark.parametrize("v", ["review", " review", "Review ", "REVIEW ", "\tREVIEW\n"])
+def test_misspelt_review_is_block(v):
+    # REVIEW is looser than BLOCK, so only the exact spelling is honoured.
+    assert normalize_decision(v) == ("BLOCK", False)
+    assert is_block(v) and not is_review(v)
+    assert canonical_decision(v) == "BLOCK"
+    assert tighten(v) == "BLOCK"
+    assert denial(v) == "BLOCK"
 
 
 @pytest.mark.parametrize("v", UNKNOWN)
@@ -94,11 +103,15 @@ def test_unknown_values_are_block_not_ok(v):
 
 
 def test_misspelt_loosening_value_is_not_trusted():
-    # Only a tightening spelling error is forgiven: "allow" is not ALLOW.
+    # Only a tightening spelling error (BLOCK) is forgiven.
+    # "allow" is not ALLOW; "review" is not REVIEW.
     assert normalize_decision("allow") == ("BLOCK", False)
     assert normalize_decision("ALLOW ") == ("BLOCK", False)
     assert normalize_decision("Allow_Candidate") == ("BLOCK", False)
+    assert normalize_decision("review") == ("BLOCK", False)
+    assert normalize_decision("REVIEW ") == ("BLOCK", False)
     assert is_allow("ALLOW") and is_allow_candidate("ALLOW_CANDIDATE")
+    assert is_review("REVIEW") and not is_review("review")
 
 
 def test_tighten_strictest_wins_and_unknown_is_block():
@@ -113,10 +126,36 @@ def test_tighten_strictest_wins_and_unknown_is_block():
 
 def test_denial_only_ever_returns_block_or_review():
     assert denial("REVIEW") == "REVIEW"
-    assert denial(" review") == "REVIEW"
-    for v in ["ALLOW", "block", "BLOCK", "ALLOW_CANDIDATE", *UNKNOWN]:
+    for v in ["ALLOW", "block", "BLOCK", "ALLOW_CANDIDATE",
+              "review", " review", "Review", "REVIEW ", *UNKNOWN]:
         assert denial(v) == "BLOCK"
     assert canonical_decision("Block") == "BLOCK"
+
+
+# The pre-normaliser idiom used at the denial call sites on main (mail.py,
+# mail_bio.py, sealed_mail.py x3, sidecar.py). denial() must never be looser.
+def _main_denial_idiom(value):
+    return value if value in ("BLOCK", "REVIEW") else "BLOCK"
+
+
+_SPELLINGS = (
+    "REVIEW", "review", " review", "Review", "REVIEW ", "\tREVIEW\n",
+    "BLOCK", "block", " BLOCK ", "Block",
+    "ALLOW", "allow", " ALLOW", "ALLOW_CANDIDATE", "allow_candidate",
+    "MAYBE", "", "   ", None, 0, b"BLOCK", ["BLOCK"],
+)
+
+
+def test_denial_is_never_looser_than_the_main_idiom():
+    """For every spelling, denial() is at least as strict as the idiom it replaced."""
+    severity = {"ALLOW": 0, "ALLOW_CANDIDATE": 1, "REVIEW": 2, "BLOCK": 3}
+    for v in _SPELLINGS:
+        old = _main_denial_idiom(v)
+        new = denial(v)
+        assert new in ("BLOCK", "REVIEW")
+        assert severity[new] >= severity.get(old, 0), (v, old, new)
+        # And it is in fact identical to the idiom: REVIEW only when exact.
+        assert new == old, (v, old, new)
 
 
 def test_constants_follow_existing_naming():
@@ -350,10 +389,25 @@ def test_scanner_flags_exact_compares_and_honours_marker(tmp_path):
     ok = tmp_path / "ok.py"
     ok.write_text(
         "def f(d):\n"
-        "    x = d == 'BLOCK'  # decision-normalised\n"
+        "    x = d == 'BLOCK'  # decision-normalised: already passed denial()\n"
         "    # d == 'BLOCK' in a comment, and \"d == 'BLOCK'\" in a string, are fine\n"
         "    return x or 'BLOCK in prose'\n"
     )
+    assert _scan(str(ok)).returncode == 0
+
+
+def test_scanner_rejects_a_bare_marker(tmp_path):
+    bare = tmp_path / "bare.py"
+    bare.write_text("def f(d):\n    return d == 'BLOCK'  # decision-normalised\n")
+    proc = _scan(str(bare))
+    assert proc.returncode == 1
+    assert "FAIL-OPEN?" in proc.stdout
+    # A colon with fewer than two words is also not enough.
+    short = tmp_path / "short.py"
+    short.write_text("def f(d):\n    return d == 'BLOCK'  # decision-normalised: canonical\n")
+    assert _scan(str(short)).returncode == 1
+    ok = tmp_path / "ok.py"
+    ok.write_text("def f(d):\n    return d == 'BLOCK'  # decision-normalised: already passed denial()\n")
     assert _scan(str(ok)).returncode == 0
 
 

@@ -489,7 +489,7 @@ def record_mail_bio_denial(
         decision=decision,
         result=f"{source}:bio_seal",
         verification_score=1.0,
-        risk_signal=1.0 if decision == "BLOCK" else 0.5,  # decision-normalised
+        risk_signal=1.0 if decision == "BLOCK" else 0.5,  # decision-normalised: decision already passed through denial() in this function
         anomaly_signal=0.0,
         policy_reasons=[str(r) for r in reasons],
         metadata=metadata,

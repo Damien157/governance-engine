@@ -10,13 +10,19 @@ The gates speak four decision strings:
 A decision that arrives as ``"block"``, ``" BLOCK"`` or ``"Block"`` is not
 ``== "BLOCK"``. Every exact compare then reads it as *not blocked*, so a
 spelling slip loosens the gate. This module is the one place that decides what
-a decision string means, and it only ever errs toward ``BLOCK``:
+a decision string means, and it only ever errs toward ``BLOCK``: for any input,
+the canonical result is at least as strict as the raw value (and at least as
+strict as the pre-normaliser idioms this module replaced).
 
-* surrounding whitespace and letter case are ignored for ``BLOCK`` and
-  ``REVIEW`` (tightening values), so a mis-spelled denial stays a denial;
-* ``ALLOW`` and ``ALLOW_CANDIDATE`` are honoured **only** when spelled exactly.
-  A mis-spelled loosening value (``"allow"``, ``" ALLOW"``) is not trusted and
-  becomes ``BLOCK``;
+* ``BLOCK`` is the only value whose spelling is forgiven. Surrounding
+  whitespace and letter case are ignored, so a mis-spelled denial stays a
+  denial.
+* ``ALLOW``, ``ALLOW_CANDIDATE`` and ``REVIEW`` are honoured **only** when
+  spelled exactly. ``REVIEW`` is looser than ``BLOCK`` (a human can approve
+  it), so a mis-spelled review (``"review"``, ``" review"``, ``"REVIEW "``)
+  is not trusted and becomes ``BLOCK``, matching how ``ALLOW`` is already
+  treated. This is the same rule as the pre-normaliser idiom
+  ``x if x in ("BLOCK", "REVIEW") else "BLOCK"``.
 * anything else (unknown word, empty string, ``None``, a non-string) becomes
   ``BLOCK`` with ``ok=False`` so callers can record why.
 
@@ -35,8 +41,10 @@ BLOCK = "BLOCK"
 #: Every decision string the gates produce.
 CANONICAL_DECISIONS = frozenset({ALLOW, ALLOW_CANDIDATE, REVIEW, BLOCK})
 
-#: Values that loosen a gate. Only an exact spelling is honoured.
-_LOOSENING = frozenset({ALLOW, ALLOW_CANDIDATE})
+#: Decisions that loosen a gate, or that a human can later open. Only an
+#: exact spelling is honoured. BLOCK is the exception: any spelling of
+#: BLOCK is BLOCK.
+_EXACT_ONLY = frozenset({ALLOW, ALLOW_CANDIDATE, REVIEW})
 
 #: Strictest last. ``ALLOW_CANDIDATE`` is a bio-policy pass that the stack
 #: decision still has to confirm, so it ranks just above plain ``ALLOW``.
@@ -54,14 +62,15 @@ def normalize_decision(value: Any) -> Tuple[str, bool]:
     """Return ``(canonical_decision, ok)``.
 
     ``ok`` is False when ``value`` was not a recognised decision, in which case
-    the canonical value is ``"BLOCK"``.
+    the canonical value is ``"BLOCK"``. ``REVIEW`` counts as recognised only
+    when spelled exactly ``"REVIEW"``.
     """
     if not isinstance(value, str):
         return BLOCK, False
     stripped = value.strip()
     upper = stripped.upper()
     if upper in CANONICAL_DECISIONS:
-        if upper in _LOOSENING and value != upper:
+        if upper in _EXACT_ONLY and value != upper:
             return BLOCK, False
         return upper, True
     return BLOCK, False
@@ -78,7 +87,7 @@ def is_block(value: Any) -> bool:
 
 
 def is_review(value: Any) -> bool:
-    """True only for a recognised REVIEW."""
+    """True only for an exactly spelled REVIEW."""
     d, ok = normalize_decision(value)
     return ok and d == REVIEW
 
@@ -106,12 +115,15 @@ def tighten(*values: Any) -> str:
 
 
 def denial(value: Any) -> str:
-    """``REVIEW`` if ``value`` is a recognised REVIEW, else ``BLOCK``.
+    """``REVIEW`` only if ``value`` is spelled exactly ``"REVIEW"``, else ``BLOCK``.
 
-    For callers that hold a denial and must record BLOCK or REVIEW only
-    (including a stray ALLOW, which is not a denial and so is recorded BLOCK).
+    For callers that hold a denial and must record BLOCK or REVIEW only.
+    A stray ALLOW, a mis-spelled review (``"review"``, ``" review"``,
+    ``"REVIEW "``), or anything unknown is recorded as BLOCK. This is the
+    same rule as the pre-normaliser idiom
+    ``x if x in ("BLOCK", "REVIEW") else "BLOCK"``.
     """
-    return REVIEW if is_review(value) else BLOCK
+    return REVIEW if value == REVIEW else BLOCK
 
 
 __all__ = [

@@ -60,9 +60,9 @@ def project_governance_score(envelope: Dict[str, Any]) -> Dict[str, float]:
     inst_component = 1.0 - math.exp(-instability)
     base_risk += 0.3 * inst_component
 
-    if decision == "BLOCK":  # decision-normalised
+    if decision == "BLOCK":  # decision-normalised: canonical_decision() ran at the top of this function
         base_risk = max(base_risk, 0.85)
-    elif decision == "REVIEW":  # decision-normalised
+    elif decision == "REVIEW":  # decision-normalised: canonical_decision() ran at the top of this function
         base_risk = max(base_risk, 0.65)
 
     if error_code in ("GOV_POLICY_BLOCK", "GOV_HAIS_CAP", "GOV_LATCH_CLOSED"):
@@ -87,9 +87,9 @@ def project_governance_score(envelope: Dict[str, Any]) -> Dict[str, float]:
     gov_base = cap * (1.0 - 0.5 * risk)
     if decision == "ALLOW":
         pass
-    elif decision == "REVIEW":  # decision-normalised
+    elif decision == "REVIEW":  # decision-normalised: canonical_decision() ran at the top of this function
         gov_base *= 0.7
-    elif decision == "BLOCK":  # decision-normalised
+    elif decision == "BLOCK":  # decision-normalised: canonical_decision() ran at the top of this function
         gov_base *= 0.5
 
     if error_code in ("GOV_POLICY_BLOCK", "GOV_POLICY_REVIEW"):

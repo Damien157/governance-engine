@@ -1163,9 +1163,9 @@ def map_error_code(
         for r in rs
     ):
         return GOV_AUTH_FAILED
-    if dec == "REVIEW":  # decision-normalised
+    if dec == "REVIEW":  # decision-normalised: dec is canonical_decision() of the input, or empty
         return GOV_POLICY_REVIEW
-    if dec == "BLOCK":  # decision-normalised
+    if dec == "BLOCK":  # decision-normalised: dec is canonical_decision() of the input, or empty
         # Honest policy mapping: pii / banned / explicit policy reasons.
         if any(
             r.startswith("pii:")

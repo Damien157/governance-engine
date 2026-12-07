@@ -745,7 +745,7 @@ async def govern_bio_request(
     )
     # ``decision`` is canonical here: tighten_decision returns BLOCK/REVIEW or the
     # canonical stack decision, and the voucher path returns it unchanged or ALLOW.
-    if is_block(policy.decision) and decision != "BLOCK":  # defense in depth  # decision-normalised
+    if is_block(policy.decision) and decision != "BLOCK":  # defense in depth  # decision-normalised: decision is already canonical from tighten_decision or the voucher path
         decision, bio_code, voucher_honored = "BLOCK", policy.error_code, False
 
     entry_id = env.get("entry_id")
@@ -773,7 +773,7 @@ async def govern_bio_request(
             bio_reasons.append(r)
 
     queued = False
-    if decision == "REVIEW" and entry_id:  # decision-normalised
+    if decision == "REVIEW" and entry_id:  # decision-normalised: decision is already canonical from tighten_decision or the voucher path
         queued = enqueue_bio_overlay_review(engine, entry_id)
 
     semantic = semantic_audit_dict(judgement)

@@ -401,7 +401,7 @@ CASES += [
                    "    if not isinstance(value, str):\n        return str(value), True  # MUTATION\n"),),
          tests=(DNT + "test_unknown_values_are_block_not_ok",)),
     dict(id="dn-allow-trusted", title="mis-spelt ALLOW honoured", file=DN,
-         patches=(("        if upper in _LOOSENING and value != upper:\n            return BLOCK, False\n", ""),),
+         patches=(("        if upper in _EXACT_ONLY and value != upper:\n            return BLOCK, False\n", ""),),
          tests=(DNT + "test_misspelt_loosening_value_is_not_trusted",)),
     dict(id="dn-post-init", title="BioPolicyResult stops normalising", file=BIOPOL,
          patches=(("        self.decision = decision\n        if not ok:\n",

@@ -11,10 +11,11 @@ A decision that reaches a comparison un-normalised (``"block"``, ``" BLOCK"``,
 
 * go through ``governed_stack.decision_norm`` (``is_block`` / ``tighten`` /
   ``normalize_decision``), or
-* be marked ``# decision-normalised`` on the line of the comparison once you
-  have confirmed the value always comes from a normalised source (a
+* be marked ``# decision-normalised: <reason>`` on the line of the comparison
+  once you have confirmed the value always comes from a normalised source (a
   ``BioPolicyResult``, a ``GovernedStack.govern`` envelope, or a literal this
-  module produced).
+  module produced). The reason must be at least two words; a bare
+  ``# decision-normalised`` marker does not count and is reported as a hit.
 
 A compare is flagged when one side is a string literal naming a decision and
 the operator is ``==``, ``!=``, ``in`` or ``not in`` (including a tuple, list
@@ -29,6 +30,7 @@ holding "BLOCK" is not seen.
 from __future__ import annotations
 
 import ast
+import re
 import sys
 from pathlib import Path
 from typing import Iterable, List, Tuple
@@ -39,7 +41,9 @@ DECISIONS = frozenset({"ALLOW", "ALLOW_CANDIDATE", "REVIEW", "BLOCK"})
 # only reported with --strict. Any literal that names a stricter decision (or
 # ALLOW_CANDIDATE, which a caller escalates) is always reported.
 STRICT_ONLY = frozenset({"ALLOW"})
-MARKER = "# decision-normalised"
+# A bare "# decision-normalised" is not enough: a reason of at least two
+# words must follow the colon, e.g. "# decision-normalised: already passed denial()".
+MARKER_RE = re.compile(r"#\s*decision-normalised:\s*\S+\s+\S+")
 _OPS = (ast.Eq, ast.NotEq, ast.In, ast.NotIn)
 
 
@@ -64,7 +68,7 @@ def scan_source(
     def marked(node: ast.AST) -> bool:
         lo = getattr(node, "lineno", 1)
         hi = getattr(node, "end_lineno", lo) or lo
-        return any(MARKER in lines[i - 1] for i in range(lo, hi + 1))
+        return any(MARKER_RE.search(lines[i - 1]) for i in range(lo, hi + 1))
 
     for node in ast.walk(tree):
         flagged = False

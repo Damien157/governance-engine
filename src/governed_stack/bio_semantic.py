@@ -304,7 +304,7 @@ def apply_semantic_tighten(
             intervention_class=policy.intervention_class,
         )
 
-    if action == "BLOCK":  # decision-normalised
+    if action == "BLOCK":  # decision-normalised: action is a literal returned by semantic_action()
         return BioPolicyResult(
             decision="BLOCK",
             reasons=reasons + ["bio_semantic:tighten_block"],
@@ -313,7 +313,7 @@ def apply_semantic_tighten(
             intervention_class=policy.intervention_class,
         )
 
-    if action == "REVIEW":  # decision-normalised
+    if action == "REVIEW":  # decision-normalised: action is a literal returned by semantic_action()
         # Escalate anything that is not already REVIEW (ALLOW_CANDIDATE, or a
         # stray ALLOW) to REVIEW; keep an existing REVIEW.
         if not is_review(policy.decision):
