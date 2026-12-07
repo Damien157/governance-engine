@@ -40,7 +40,13 @@ is yours: a model, a rules engine or a person. It must not be the proposing agen
   is held by the governor. Writing `"trust_score": 1.0` into a proposal's
   content does nothing.
 - **Identity is a signed credential**, not a declared name. A forged, revoked
-  or human credential cannot propose.
+  or human credential cannot propose. Credentials carry an issue time, an
+  expiry (`IdentityAuthority(key, ttl=3600)`, at most 24 h) and a random nonce;
+  expired credentials, credentials without these fields, and credentials
+  revoked one at a time (`revoke_credential`) or by subject are refused. A
+  credential is still a bearer token until it expires (one credential is used
+  for evaluate, begin_execution and complete, so it is not single-use), and
+  revocations are held in memory only.
 - **The rule set is pinned when the governor is built.** Every step of one
   evaluation uses it, and every verdict records its version and SHA-256 hash.
   Changing any threshold, never-action, reference or status changes the hash.

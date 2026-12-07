@@ -28,6 +28,7 @@ import json
 import math
 import numbers
 import re
+import secrets
 import threading
 import time
 import unicodedata
@@ -205,21 +206,59 @@ class Identity:
     kind: str         # AGENT or HUMAN
 
 
-class IdentityAuthority:
-    """Issues and checks HMAC-signed credentials. A credential, not a name, is identity."""
+_MAX_CREDENTIAL_TTL = 24 * 3600.0
+_ISSUE_SKEW = 5.0                       # seconds an iat may be ahead of the checking clock
 
-    def __init__(self, key: bytes):
+
+def _num(v: Any) -> Optional[float]:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    return f if math.isfinite(f) else None
+
+
+class IdentityAuthority:
+    """Issues and checks HMAC-signed credentials. A credential, not a name, is identity.
+
+    Every credential carries an issue time, an expiry (``ttl`` seconds, at most
+    24 h) and a random nonce. Expired credentials, credentials without these
+    fields, and credentials revoked by nonce (``revoke_credential``) or by
+    subject (``revoke_subject``) are refused. A credential is still a bearer
+    token until it expires: it is meant to be used for several steps of one
+    task (evaluate, begin_execution, complete), so it is not single-use.
+    Revocations are held in memory."""
+
+    def __init__(self, key: bytes, *, ttl: float = 3600.0, clock: Callable[[], float] = time.time):
         if not isinstance(key, (bytes, bytearray)) or len(key) < 32:
             raise ValueError("key must be at least 32 bytes")
+        t = _num(ttl)
+        if t is None or not 0 < t <= _MAX_CREDENTIAL_TTL:
+            raise ValueError("ttl must be in (0, 24h]")
+        if not callable(clock):
+            raise ValueError("clock must be callable")
         self._key = bytes(key)
+        self._ttl = t
+        self._clock = clock
         self._revoked: set = set()
+        self._revoked_nonces: set = set()
         self._lock = threading.Lock()
 
-    def issue(self, subject: str, principal: str, kind: str = AGENT) -> str:
+    def _now(self) -> float:
+        now = _num(self._clock())
+        if now is None:
+            raise RuntimeError("clock returned a bad value")
+        return now
+
+    def issue(self, subject: str, principal: str, kind: str = AGENT, *, ttl: Optional[float] = None) -> str:
         s, p = _ident(subject), _ident(principal)
         if s is None or p is None or kind not in (AGENT, HUMAN):
             raise ValueError("subject and principal must be short printable ids; kind agent|human")
-        body = canonical_json({"s": s, "p": p, "k": kind}).encode()
+        t = self._ttl if ttl is None else _num(ttl)
+        if t is None or not 0 < t <= _MAX_CREDENTIAL_TTL:
+            raise ValueError("ttl must be in (0, 24h]")
+        iat = self._now()
+        body = canonical_json({"s": s, "p": p, "k": kind, "iat": iat, "exp": iat + t,
+                               "n": secrets.token_hex(16)}).encode()
         mac = hmac.new(self._key, body, hashlib.sha256).hexdigest()
         return base64.urlsafe_b64encode(body).decode() + "." + mac
 
@@ -228,6 +267,29 @@ class IdentityAuthority:
         if s is not None:
             with self._lock:
                 self._revoked.add(s)
+
+    def revoke_credential(self, credential: Any) -> bool:
+        """Revoke one credential (by its nonce). Only a genuine credential can be revoked."""
+        d = self._verified_body(credential)
+        if d is None or type(d.get("n")) is not str:
+            return False
+        with self._lock:
+            self._revoked_nonces.add(d["n"])
+        return True
+
+    def _verified_body(self, credential: Any) -> Optional[Dict[str, Any]]:
+        try:
+            if type(credential) is not str or credential.count(".") != 1 or len(credential) > 4096:
+                return None
+            b64, mac = credential.split(".")
+            body = base64.urlsafe_b64decode(b64.encode())
+            want = hmac.new(self._key, body, hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(want, mac):
+                return None
+            d = json.loads(body)
+            return d if isinstance(d, dict) else None
+        except Exception:
+            return None
 
     def authenticate(self, credential: Any) -> Optional[Identity]:
         """The identity behind a valid, unrevoked credential, or None. Never raises."""
@@ -243,8 +305,16 @@ class IdentityAuthority:
             s, p, k = _ident(d.get("s")), _ident(d.get("p")), d.get("k")
             if s is None or p is None or k not in (AGENT, HUMAN):
                 return None
+            iat, exp, n = _num(d.get("iat")), _num(d.get("exp")), d.get("n")
+            if iat is None or exp is None or type(n) is not str or len(n) != 32:
+                return None
+            if not 0 < exp - iat <= _MAX_CREDENTIAL_TTL:
+                return None
+            now = self._now()
+            if not (iat - _ISSUE_SKEW <= now < exp):
+                return None
             with self._lock:
-                if s in self._revoked:
+                if s in self._revoked or n in self._revoked_nonces:
                     return None
             return Identity(s, p, k)
         except Exception:

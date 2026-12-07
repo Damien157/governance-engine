@@ -158,6 +158,15 @@ MUTANTS = [
     ("execution re-check uses the raw label",
      "if _never_hit(policy.never_actions, _action_tokens(rec.action)):",
      "if rec.action in policy.never_actions:"),
+    # Review fix: credential expiry and nonce (finding 9, part)
+    ("credentials never expire",
+     "if not (iat - _ISSUE_SKEW <= now < exp):", "if False:"),
+    ("credential lifetime unbounded",
+     "if not 0 < exp - iat <= _MAX_CREDENTIAL_TTL:\n                return None", "if False:\n                return None"),
+    ("credentials without a nonce accepted",
+     "type(n) is not str or len(n) != 32:\n                return None", "False:\n                return None"),
+    ("revoked credential nonce ignored",
+     "if s in self._revoked or n in self._revoked_nonces:", "if s in self._revoked:"),
 ]
 
 # (name, file under src/haven_core, old, new): mutants outside core.py
