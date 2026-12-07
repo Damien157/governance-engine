@@ -38,3 +38,31 @@ jobs:
         run: mypy src/governed_stack
       - name: Run all-works suite
         run: python scripts/run_all_works_tests.py
+
+  governed-autonomy:
+    # Standalone package (packages/governed-autonomy): no runtime deps, its own tests,
+    # kept out of the main all-works runner. No ruff/mypy here: the vendored module is
+    # kept byte-identical to the reviewed v3.2 (ruff reports I001/E702 on it).
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    defaults:
+      run:
+        working-directory: packages/governed-autonomy
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install package + dev extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Test (governed-autonomy)
+        run: pytest -q
+      # Negative-control step: PENDING. check_negative_controls.py and
+      # tests/test_regressions.py are to be supplied by Damien. When added, this job
+      # must REQUIRE the suite to fail on negative_controls/governed_autonomy_alt.py.

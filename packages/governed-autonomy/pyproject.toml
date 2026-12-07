@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "governed-autonomy"
-version = "3.1.0"
+version = "3.2.0"
 description = "Autonomy level 0–3 governor with fail-closed inputs, soft gate, and supervisor revoke"
 requires-python = ">=3.10"
 dependencies = []
@@ -13,7 +13,7 @@ dependencies = []
 dev = ["pytest>=7.4"]
 
 [tool.setuptools]
-py-modules = ["governed_autonomy", "governed_autonomy_alt"]
+py-modules = ["governed_autonomy"]
 package-dir = {"" = "src"}
 
 [tool.pytest.ini_options]
