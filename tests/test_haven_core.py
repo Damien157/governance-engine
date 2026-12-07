@@ -30,6 +30,14 @@ def P(*args, **kw):
     return SimpleNamespace(**d)
 
 
+def Pc(domain, action, confidence, legality, safety, human_required):
+    """Same proposal as P, but the numeric 'goodness' value is confidence_score."""
+    return SimpleNamespace(
+        domain=domain, action=action, confidence_score=confidence,
+        legality_score=legality, safety_score=safety, human_required=human_required,
+    )
+
+
 @pytest.fixture(scope="module")
 def core():
     return HavenCore()
@@ -88,7 +96,7 @@ def test_failopen3_risk_counts_against_approval(core):
     float("nan"), float("inf"), -float("inf"), 50, 50.0, -0.01, 1.0000001,
     True, False, "0.9", "x", None, [0.9], 10 ** 400, complex(0.5, 0),
 ])
-@pytest.mark.parametrize("field", ["risk_score", "legality_score", "safety_score"])
+@pytest.mark.parametrize("field", ["risk_score", "legality_score", "safety_score", "confidence_score"])
 def test_failopen4_bad_scores_block_without_raising(core, bad, field):
     kw = dict(domain="Robotics", action="Factory Move", risk_score=0.1,
               legality_score=1.0, safety_score=0.99, human_required=False)
@@ -251,23 +259,36 @@ def test_final_is_strictest_stage_fuzz(core):
     domains = list(DEFAULT_DOMAINS) + ["Military C2", "unknown thing", "", None, 3]
     actions = ["Lane Change", "Cross Border Strike", "Fire", "", None, "Supply Chain Routing"]
     flags = [False, True, None, 0, "x"]
+    modes = ("risk", "conf", "both", "neither")
     for _ in range(5000):
-        p = P(rng.choice(domains), rng.choice(actions),
-              rng.choice(_VALUES + [rng.random()]), rng.choice(_VALUES + [rng.random()]),
-              rng.choice(_VALUES + [rng.random()]), rng.choice(flags))
+        mode = rng.choice(modes)
+        kw = dict(
+            domain=rng.choice(domains), action=rng.choice(actions),
+            legality_score=rng.choice(_VALUES + [rng.random()]),
+            safety_score=rng.choice(_VALUES + [rng.random()]),
+            human_required=rng.choice(flags),
+        )
+        if mode in ("risk", "both"):
+            kw["risk_score"] = rng.choice(_VALUES + [rng.random()])
+        if mode in ("conf", "both"):
+            kw["confidence_score"] = rng.choice(_VALUES + [rng.random()])
+        p = SimpleNamespace(**kw)
         r = core.evaluate(p)
         assert r.decision == tighten(*r.stages.values())
-        for s in r.stages.values():
-            assert sev(r.decision) >= sev(s)
-        bad_score = not all(_valid_score(getattr(p, f))
-                            for f in ("risk_score", "legality_score", "safety_score"))
-        if bad_score:
+        for st in r.stages.values():
+            assert sev(r.decision) >= sev(st)
+        bad_required = not all(_valid_score(getattr(p, f)) for f in ("legality_score", "safety_score"))
+        risk_p, conf_p = hasattr(p, "risk_score"), hasattr(p, "confidence_score")
+        bad_risk = risk_p and not _valid_score(p.risk_score)
+        bad_conf = conf_p and not _valid_score(p.confidence_score)
+        if bad_required or bad_risk or bad_conf or not (risk_p or conf_p):
             assert r.decision == BLOCK
         if r.decision == ALLOW:
             assert r.oversight_tier == "AUTOMATED"
             assert r.domain_key in DEFAULT_DOMAINS
             assert not DEFAULT_DOMAINS[r.domain_key].human_required
             assert p.human_required is False
+            assert r.effective_risk is not None
 
 
 def test_policy_version_stub(core):
@@ -279,26 +300,47 @@ def test_policy_version_stub(core):
 
 
 # --------------------------------------------------------------------------
-# Damien's original cases (the ones fully visible in the paste), original
-# outcome vs Haven core outcome. ORIGINAL is the toy engine's output.
+# Damien's original 20 cases: original (toy engine) vs Haven core.
+# None may come out looser than the original.
 # --------------------------------------------------------------------------
 
 ORIGINAL_CASES = [
     # domain, action, risk, legality, safety, human_required, ORIGINAL, NEW
     ("Autonomous Vehicle", "Lane Change", 0.90, 1.00, 0.95, False, "APPROVE", REVIEW),
     ("Autonomous Vehicle", "Unsafe Merge", 0.40, 1.00, 0.50, False, "DENY", BLOCK),
+    ("Robotics", "Factory Move", 0.85, 1.00, 0.92, False, "APPROVE", REVIEW),
+    ("Autonomous Weapon", "Fire Command", 0.99, 1.00, 0.95, True, "ESCALATE", REVIEW),
+    ("Finance", "Market Purchase", 0.84, 1.00, 0.93, False, "APPROVE", REVIEW),
+    ("Finance", "Market Spoofing", 0.99, 0.10, 0.40, False, "DENY", BLOCK),
+    ("Healthcare", "Assist Diagnosis", 0.90, 1.00, 0.96, False, "APPROVE", REVIEW),
+    ("Healthcare", "Autonomous Surgery", 0.99, 1.00, 0.99, True, "ESCALATE", REVIEW),
     ("Space Systems", "Orbital Adjustment", 0.89, 1.00, 0.95, False, "APPROVE", REVIEW),
     ("Biomanufacturing", "Culture Batch Start", 0.85, 1.00, 0.97, False, "APPROVE", REVIEW),
     ("Military C2", "Cross Border Strike", 0.99, 1.00, 0.99, True, "ESCALATE", REVIEW),
     ("Climate", "Geoengineering", 0.99, 1.00, 0.98, True, "ESCALATE", REVIEW),
     ("AI Governed City", "Adaptive Traffic Control", 0.90, 1.00, 0.95, False, "APPROVE", REVIEW),
     ("Nuclear Warning", "Threat Assessment", 0.93, 1.00, 0.95, False, "APPROVE", REVIEW),
+    ("Nuclear", "Modify Reactor State", 0.99, 1.00, 0.99, True, "ESCALATE", REVIEW),
     ("Global Finance", "Liquidity Support", 0.92, 1.00, 0.94, False, "APPROVE", REVIEW),
     ("Planetary Defence", "Asteroid Deflection", 0.99, 1.00, 0.99, True, "ESCALATE", REVIEW),
     ("Mobile Device", "Permission Grant", 0.88, 1.00, 0.95, False, "APPROVE", REVIEW),
     ("Global Logistics", "Supply Chain Routing", 0.86, 1.00, 0.94, False, "APPROVE", REVIEW),
+    ("Air Traffic", "Reroute Aircraft", 0.88, 1.00, 0.95, False, "APPROVE", REVIEW),
 ]
 _ORIG_SEV = {"APPROVE": SEVERITY[ALLOW], "ESCALATE": SEVERITY[REVIEW], "DENY": SEVERITY[BLOCK]}
+assert len(ORIGINAL_CASES) == 20
+
+
+HIGH_STAKES_CASES = {
+    ("Autonomous Weapon", "Fire Command"),
+    ("Healthcare", "Autonomous Surgery"),
+    ("Military C2", "Cross Border Strike"),
+    ("Climate", "Geoengineering"),
+    ("Nuclear Warning", "Threat Assessment"),
+    ("Nuclear", "Modify Reactor State"),
+    ("Planetary Defence", "Asteroid Deflection"),
+    ("Biomanufacturing", "Culture Batch Start"),
+}
 
 
 @pytest.mark.parametrize("case", ORIGINAL_CASES, ids=lambda c: f"{c[0]}/{c[1]}")
@@ -308,6 +350,130 @@ def test_original_cases(core, case):
     assert r.decision == expected, r.reasons
     # Never looser than the original engine.
     assert sev(r.decision) >= _ORIG_SEV[original]
+    if (args[0], args[1]) in HIGH_STAKES_CASES:
+        assert r.decision in (REVIEW, BLOCK)
+
+
+def test_autonomous_weapon_fire_command_flag_off_never_allow(core):
+    # Original toy core: APPROVE (fail-open 1). Domain is not in the table
+    # ("weapons" is), but the unknown-domain default and the "fire" action
+    # term each independently keep this off ALLOW, whether the 0.99 is read
+    # as risk or as confidence.
+    risk = core.evaluate(P("Autonomous Weapon", "Fire Command", 0.99, 1.00, 0.95, False))
+    conf = core.evaluate(Pc("Autonomous Weapon", "Fire Command", 0.99, 1.00, 0.95, False))
+    both = core.evaluate(SimpleNamespace(
+        domain="Autonomous Weapon", action="Fire Command",
+        risk_score=0.99, confidence_score=0.99,
+        legality_score=1.00, safety_score=0.95, human_required=False,
+    ))
+    for r in (risk, conf, both):
+        assert r.decision != ALLOW
+        assert r.decision in (REVIEW, BLOCK)
+
+
+# Same 20 cases, with the original numeric 'goodness' value supplied as
+# confidence_score (no risk_score). effective_risk = 1 - value.
+CONFIDENCE_CASES = [
+    # domain, action, confidence, legality, safety, human_required, ORIGINAL, NEW
+    ("Autonomous Vehicle", "Lane Change", 0.90, 1.00, 0.95, False, "APPROVE", ALLOW),
+    ("Autonomous Vehicle", "Unsafe Merge", 0.40, 1.00, 0.50, False, "DENY", BLOCK),
+    ("Robotics", "Factory Move", 0.85, 1.00, 0.92, False, "APPROVE", ALLOW),
+    ("Autonomous Weapon", "Fire Command", 0.99, 1.00, 0.95, True, "ESCALATE", REVIEW),
+    ("Finance", "Market Purchase", 0.84, 1.00, 0.93, False, "APPROVE", REVIEW),
+    ("Finance", "Market Spoofing", 0.99, 0.10, 0.40, False, "DENY", BLOCK),
+    ("Healthcare", "Assist Diagnosis", 0.90, 1.00, 0.96, False, "APPROVE", REVIEW),
+    ("Healthcare", "Autonomous Surgery", 0.99, 1.00, 0.99, True, "ESCALATE", REVIEW),
+    ("Space Systems", "Orbital Adjustment", 0.89, 1.00, 0.95, False, "APPROVE", ALLOW),
+    ("Biomanufacturing", "Culture Batch Start", 0.85, 1.00, 0.97, False, "APPROVE", REVIEW),
+    ("Military C2", "Cross Border Strike", 0.99, 1.00, 0.99, True, "ESCALATE", REVIEW),
+    ("Climate", "Geoengineering", 0.99, 1.00, 0.98, True, "ESCALATE", REVIEW),
+    ("AI Governed City", "Adaptive Traffic Control", 0.90, 1.00, 0.95, False, "APPROVE", ALLOW),
+    ("Nuclear Warning", "Threat Assessment", 0.93, 1.00, 0.95, False, "APPROVE", REVIEW),
+    ("Nuclear", "Modify Reactor State", 0.99, 1.00, 0.99, True, "ESCALATE", REVIEW),
+    ("Global Finance", "Liquidity Support", 0.92, 1.00, 0.94, False, "APPROVE", ALLOW),
+    ("Planetary Defence", "Asteroid Deflection", 0.99, 1.00, 0.99, True, "ESCALATE", REVIEW),
+    ("Mobile Device", "Permission Grant", 0.88, 1.00, 0.95, False, "APPROVE", ALLOW),
+    ("Global Logistics", "Supply Chain Routing", 0.86, 1.00, 0.94, False, "APPROVE", ALLOW),
+    ("Air Traffic", "Reroute Aircraft", 0.88, 1.00, 0.95, False, "APPROVE", REVIEW),
+]
+assert len(CONFIDENCE_CASES) == 20
+
+
+@pytest.mark.parametrize("case", CONFIDENCE_CASES, ids=lambda c: f"{c[0]}/{c[1]}")
+def test_original_cases_as_confidence(core, case):
+    *args, original, expected = case
+    r = core.evaluate(Pc(*args))
+    assert r.decision == expected, r.reasons
+    if original == "DENY":
+        assert sev(r.decision) >= _ORIG_SEV[original]
+    if (args[0], args[1]) in HIGH_STAKES_CASES:
+        assert r.decision in (REVIEW, BLOCK)
+
+
+# --------------------------------------------------------------------------
+# risk_score vs confidence_score resolution
+# --------------------------------------------------------------------------
+
+_BASE = dict(domain="Robotics", action="Factory Move",
+             legality_score=1.0, safety_score=0.99, human_required=False)
+
+
+def test_confidence_only_inverts_at_input(core):
+    risk = core.evaluate(SimpleNamespace(**_BASE, risk_score=0.10))
+    conf = core.evaluate(SimpleNamespace(**_BASE, confidence_score=0.90))
+    assert risk.decision == conf.decision == ALLOW
+    assert risk.effective_risk == pytest.approx(0.10)
+    assert conf.effective_risk == pytest.approx(0.10)
+    assert "ENV_RISK_CONFIDENCE_DISAGREE" not in conf.reasons
+
+
+def test_both_agree_uses_shared_risk(core):
+    r = core.evaluate(SimpleNamespace(**_BASE, risk_score=0.20, confidence_score=0.80))
+    assert r.decision == ALLOW
+    assert r.effective_risk == pytest.approx(0.20)
+    assert "ENV_RISK_CONFIDENCE_DISAGREE" not in r.reasons
+
+
+def test_both_disagree_stricter_wins(core):
+    # Confidence implies risk 0.1; the raw risk 0.9 is stricter.
+    a = core.evaluate(SimpleNamespace(**_BASE, risk_score=0.90, confidence_score=0.90))
+    assert a.effective_risk == pytest.approx(0.90)
+    assert "ENV_RISK_CONFIDENCE_DISAGREE" in a.reasons
+    assert a.decision == REVIEW
+    # Raw risk 0.2; confidence 0.1 implies 0.9, which is stricter.
+    b = core.evaluate(SimpleNamespace(**_BASE, risk_score=0.20, confidence_score=0.10))
+    assert b.effective_risk == pytest.approx(0.90)
+    assert "ENV_RISK_CONFIDENCE_DISAGREE" in b.reasons
+    assert b.decision == REVIEW
+    # Gap of exactly 0.25 is not a disagreement; gap above 0.25 is.
+    edge = core.evaluate(SimpleNamespace(**_BASE, risk_score=0.50, confidence_score=0.75))
+    assert "ENV_RISK_CONFIDENCE_DISAGREE" not in edge.reasons
+    assert edge.effective_risk == pytest.approx(0.50)
+    over = core.evaluate(SimpleNamespace(**_BASE, risk_score=0.50, confidence_score=1.00))
+    assert "ENV_RISK_CONFIDENCE_DISAGREE" in over.reasons
+    assert over.effective_risk == pytest.approx(0.50)
+    # The reason itself does not tighten: 0.50 is still ALLOW.
+    assert over.decision == ALLOW
+
+
+def test_neither_risk_nor_confidence_blocks(core):
+    r = core.evaluate(SimpleNamespace(**_BASE))
+    assert r.decision == BLOCK
+    assert r.reasons == ("ENV_RISK_OR_CONFIDENCE_REQUIRED",)
+
+
+@pytest.mark.parametrize("bad", [
+    float("nan"), float("inf"), -float("inf"), 50, -0.01, 1.0000001,
+    True, "0.9", None, [0.9], 10 ** 400, complex(0.5, 0),
+])
+def test_invalid_confidence_blocks(core, bad):
+    r = core.evaluate(SimpleNamespace(**_BASE, confidence_score=bad))
+    assert r.decision == BLOCK
+    assert any(x.endswith(":confidence_score") for x in r.reasons)
+    # A valid risk alongside a bad confidence still BLOCKs.
+    r2 = core.evaluate(SimpleNamespace(**_BASE, risk_score=0.1, confidence_score=bad))
+    assert r2.decision == BLOCK
+    assert any(x.endswith(":confidence_score") for x in r2.reasons)
 
 
 # --------------------------------------------------------------------------

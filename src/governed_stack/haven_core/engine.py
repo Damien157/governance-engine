@@ -6,8 +6,9 @@ internal error is ``BLOCK`` with ``HAVEN_INTERNAL_ERROR``.
 
 Stages:
   domain    engine-owned domain table + high-stakes action terms
-  envelope  input validation, risk-against-approval score, oversight tier,
-            dynamic (tighten-only) thresholds
+  envelope  input validation, effective risk (from risk_score and/or
+            confidence_score), oversight tier, dynamic (tighten-only)
+            thresholds
   declared  the proposal's own ``human_required``: True (or anything that is
             not exactly ``False``) can only add REVIEW
 """
@@ -25,14 +26,16 @@ from .domain_policy import DomainPolicy, DomainPolicyTable
 #: Schema of the policy-version string. Stub for the Rule Versioning System:
 #: the hash covers the domain table, floors and envelope constants, so any rule
 #: change gives a new version string.
-POLICY_SCHEMA = "haven-core-policy/0.1"
+POLICY_SCHEMA = "haven-core-policy/0.2"
 
 R_DECLARED_HUMAN = "PROPOSAL_DECLARED_HUMAN_REQUIRED"
 R_DECLARED_INVALID = "PROPOSAL_HUMAN_REQUIRED_NOT_BOOL"
 R_FIELD_MISSING = "PROPOSAL_FIELD_MISSING"
 R_INTERNAL = "HAVEN_INTERNAL_ERROR"
 
-_FIELDS = ("domain", "action", "risk_score", "legality_score", "safety_score", "human_required")
+_REQUIRED = ("domain", "action", "legality_score", "safety_score", "human_required")
+_OPTIONAL_SCORES = ("risk_score", "confidence_score")
+_FIELDS = _REQUIRED + _OPTIONAL_SCORES
 _MISSING = object()
 
 #: Thresholds applied to unknown domains (their decision is already at least
@@ -48,6 +51,7 @@ class HavenResult:
     domain_key: Optional[str] = None
     oversight_tier: Optional[str] = None
     score: Optional[float] = None
+    effective_risk: Optional[float] = None
     stages: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -78,7 +82,7 @@ class HavenCore:
 
     def _evaluate(self, proposal: Any, context: Any) -> HavenResult:
         vals = {k: _get(proposal, k) for k in _FIELDS}
-        missing = [k for k, v in vals.items() if v is _MISSING]
+        missing = [k for k in _REQUIRED if vals[k] is _MISSING]
         if missing:
             return HavenResult(BLOCK, tuple(f"{R_FIELD_MISSING}:{k}" for k in missing),
                                self.policy_version)
@@ -90,7 +94,9 @@ class HavenCore:
         stages["domain"] = d_dec
         reasons.extend(d_reasons)
 
-        env = _env.evaluate_envelope(vals, pol if pol is not None else _FLOOR_POLICY, context)
+        payload = {k: vals[k] for k in ("legality_score", "safety_score", *_OPTIONAL_SCORES)
+                   if vals[k] is not _MISSING}
+        env = _env.evaluate_envelope(payload, pol if pol is not None else _FLOOR_POLICY, context)
         stages["envelope"] = env.decision
         reasons.extend(env.reasons)
 
@@ -106,7 +112,7 @@ class HavenCore:
 
         final = tighten(*stages.values())
         return HavenResult(final, tuple(reasons), self.policy_version, key,
-                           env.tier, env.score, dict(stages))
+                           env.tier, env.score, env.effective_risk, dict(stages))
 
 
 __all__ = ["HavenCore", "HavenResult", "POLICY_SCHEMA"]
