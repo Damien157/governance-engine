@@ -42,6 +42,7 @@ def ensure_import_paths() -> Path:
         _REPO_ROOT / "hais",
         _REPO_ROOT / "imprint" / "src",
         _REPO_ROOT / "haven2" / "src",
+        _REPO_ROOT / "packages" / "haven-core" / "src",  # optional Haven gate
     ]
     # Insert reversed so the first entry in roots ends up at sys.path[0].
     for p in reversed(roots):
@@ -83,6 +84,7 @@ from .contracts import (  # noqa: E402
     map_error_code,
 )
 from .credential_guard import assert_agent_environment  # noqa: E402
+from .haven_gate import HavenGate  # noqa: E402
 from .observability import (  # noqa: E402
     DecisionMetrics,
     decision_label_from_envelope,
@@ -105,6 +107,7 @@ class GovernedStack:
         config: Optional[Dict[str, Any]] = None,
         crypto: Any = None,
         anchor_write_guard: Any = None,
+        haven_governor: Any = None,
     ) -> None:
         # Tripwire (not a seal): refuse to build if raw provider tokens are
         # visible; they belong only in the sidecar (HAVEN_PROCESS_ROLE=sidecar).
@@ -133,6 +136,11 @@ class GovernedStack:
         # Process-wide thread lock; cross-process safety is an flock on the
         # file itself (see _append_fallback_record).
         self._fallback_lock = GovernedStack._FALLBACK_THREAD_LOCK
+        # Optional haven_core.Governor, run after the stack's own decision.
+        # Tighten-only; its verdict and rule-set hash go into the signed chain.
+        self.haven: Optional[HavenGate] = (
+            HavenGate(haven_governor, self) if haven_governor is not None else None
+        )
 
     # ------------------------------------------------------------------
     # Lazy solvers
@@ -241,6 +249,8 @@ class GovernedStack:
                              "msg": "payload must be an object"}],
                 )
             envelope = await self._govern_inner(intent, token, **opts)
+            if self.haven is not None:
+                envelope = self.haven.apply(envelope, intent, opts.get("haven"))
         except IntentValidationError as exc:
             latency_ms = (time.perf_counter() - t0) * 1000.0
             envelope = intent_invalid_envelope(errors=exc.errors, message=str(exc))

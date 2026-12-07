@@ -3,7 +3,8 @@
 A fail-closed governor for agent proposals: the Haven v3 core. It combines
 domain policy, a dynamic envelope, lifecycle control, a regulatory trace,
 rule versioning, trust and confidence, and multi-agent arbitration. Standard
-library only. It is not yet wired into `GovernedStack.govern`.
+library only. `GovernedStack(haven_governor=...)` runs it after the stack's
+own decision (`docs/HAVEN_GATE.md`).
 
 ## Use
 
@@ -114,8 +115,9 @@ references.
 
 ## Known gaps
 
-- **Not integrated** with `GovernedStack.govern` or its signed audit chain.
-  Verdicts are returned, not persisted.
+- **Used standalone, verdicts are returned, not persisted.** Inside
+  `GovernedStack` (`haven_governor=`), every verdict and lifecycle step is
+  written to the signed audit chain: see `docs/HAVEN_GATE.md`.
 - **Lifecycle state is in memory.** A restart forgets approvals and
   revocations. Persist it before production use.
 - **`revoke` has no authentication.** It is an operator API; put it behind
