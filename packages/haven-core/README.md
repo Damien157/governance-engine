@@ -58,9 +58,17 @@ is yours: a model, a rules engine or a person. It must not be the proposing agen
   unknown-domain policy) and the unknown-domain policy itself must be at least
   as strict as before, or nothing changes. Python cannot stop in-process code
   from writing `gov._rules` directly; this guards against mistakes and
-  ordinary API use, not against hostile code in the same process. A restart
-  with a different rule set passed to `Governor(...)` is not checked against
-  the previous one.
+  ordinary API use, not against hostile code in the same process.
+- **Rule manifests.** Every rule set has a `RuleManifest` (version, hash =
+  sha256 of the canonical snapshot = the RuleSet hash, the snapshot itself,
+  prev_hash, optional Rekor proof). `rotate_rules` appends one.
+  `Governor.replay_rule_manifests(rows)` checks a history (hashes, links back
+  to genesis, increasing versions, never looser, Rekor proofs through the
+  injected `rule_proof_verifier`) and refuses a RuleSet looser than the last
+  manifest by halting. Inside `GovernedStack` the gate stores the manifests in
+  the signed chain and runs this check at every start (see
+  `docs/HAVEN_GATE.md`). A standalone governor keeps the history in memory
+  only, so **a standalone restart with looser rules is not detected**.
 - **Decisions:** `ALLOW < REVIEW < BLOCK`, the same words as `decision_norm`.
   The Haven v3 notes call these APPROVE, ESCALATE and DENY. The strictest wins.
 - **Fail closed.** Malformed input, a bad credential, a failing or malformed

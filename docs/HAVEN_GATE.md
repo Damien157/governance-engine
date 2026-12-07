@@ -61,6 +61,53 @@ Use one lifecycle store per audit chain. This relies on the audit DB itself
 not being rolled back: the local signed head anchor (`verify_chain`) catches
 that on the box; the gate does not query the off-box anchor sink at start-up.
 
+## Rule manifests (rule-set history)
+
+Every rule change is logged as a `result = "haven_rules"` row carrying a
+**rule manifest**:
+
+| field | meaning |
+|---|---|
+| `version` | integer, strictly increasing (gaps allowed) |
+| `hash` | sha256 of `snapshot`; equal to the `RuleSet` hash |
+| `snapshot` | the exact canonical rules JSON the hash is computed from |
+| `prev_hash` | the previous manifest's hash; `null` only for genesis |
+| Rekor proof | optional: a later `haven_rules` `proof` row with a Rekor receipt over `hash` |
+
+The first start on a chain logs the genesis manifest. `stack.haven.rotate_rules`
+logs the next one (a rotation whose manifest cannot be logged halts the
+governor). At every start the gate checks, from the verified chain:
+
+- each manifest parses and its snapshot hashes to its hash;
+- the first has no `prev_hash` and every later one links to the one before;
+- versions strictly increase;
+- each rule set is at least as strict as the one before;
+- every Rekor proof verifies offline (see below);
+- the `RuleSet` passed to `Governor(...)` is the last one, or at least as strict
+  as it everywhere (same comparison as `rotate_rules`), in which case it is
+  logged as a `restart_rotation` manifest.
+
+Anything else (looser rules, a broken link, a version that does not go up, a
+hash mismatch, a malformed row, a bad or unverifiable proof) halts the
+governor: `gov.halt_reason` starts with `rules:` and every verdict is BLOCK.
+
+**Rekor.** `stack.haven.anchor_rule_manifest(anchor_signing_key, RekorClient())`
+sends a digest-only `hashedrekord` over the manifest hash (main's
+`build_hashedrekord`), verifies the receipt offline and logs it.
+`Governor(..., rule_proof_verifier=rekor_rule_proof_verifier(anchor_public_pem))`
+checks receipts with main's `verify_receipt` (entry digest, anchor key and
+signature, Merkle inclusion, signed checkpoint, SET) against the pinned
+`config/rekor/rekor.sigstore.dev.pub`. A proof present in the chain with no
+verifier configured halts. **A manifest without a proof is allowed** and is
+reported as unanchored (`gov.rules_anchored` False). A proof for an older
+manifest does not anchor the current one. The start-up check is offline: it
+does not query Rekor for newer entries.
+
+A snapshot written by older code with a shorter high-stakes keyword list is
+accepted and rebuilt with the current list (which can only make the
+comparison stricter); a snapshot with keywords this code does not screen, or
+another matching scheme, halts.
+
 ## Anchoring
 
 Haven rows are ordinary rows in the stack's hash chain, so `AnchorPublisher`
@@ -74,6 +121,8 @@ without Haven and re-signing with the local audit key all fail verification.
 - Haven lifecycle state is in memory unless the governor is built with
   `store=SqliteLifecycleStore(path, key)` (see `packages/haven-core/README.md`).
 - `stack.haven.revoke` is an operator call; put it behind operator access control.
+- A standalone `Governor` (no stack) keeps its rule history in memory only, so
+  it cannot detect a restart with a looser `RuleSet`; inside the stack it can.
 - A standalone `Governor` (no stack) cannot detect a whole-file rollback of
   its SQLite store; see `packages/haven-core/README.md`.
 - Calling `stack.haven.governor.*` directly skips the audit log and therefore
