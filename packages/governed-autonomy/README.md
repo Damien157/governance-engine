@@ -1,96 +1,119 @@
-# governed-autonomy
+# governed-autonomy (v3.2)
 
-Standalone autonomy-level governor. It is not on the live `GovernedStack`
-decision path and has no runtime dependency on the rest of this repository.
+A fail-closed governor that turns an agent's state `x`, action `u`, capability
+score and governance score into an autonomy level `A` in {0, 1, 2, 3}. It has
+no runtime dependencies (standard library only) and is independent of
+`governed_stack`. It is not on the live `GovernedStack` decision path.
 
-It maps agent state `x` and action `u` to an autonomy level in `{0, 1, 2, 3}`.
+This package supersedes v3.1. The repo-root `governed_autonomy/` folder is a
+separate copy of v3.1 and is untouched by this change.
 
-This package contains two implementations. The same three test files run
-against both. `haven-safety-filter` is not in this repository; the layout
-follows `haven2/` (own `pyproject.toml`, `src/`, `tests/`) under a new
-`packages/` tree so the package stays off the main runner.
-
-## Implementations
-
-| Module | Role | sha256 |
-|---|---|---|
-| `governed_autonomy` | Canonical v3.1 | `811feff20de6e7ab348ed4c10a7f840c8942407a20caf0399b7db60324ba049d` |
-| `governed_autonomy_alt` | Second implementation, unmodified | `8981e985045e5f533a4d9416fc6781f257cb6e34135edf5e4038f2ff35b8f71b` |
-
-The v3.1 hash does not start with `7a9f4cf9`. A copy of the same module
-elsewhere on the verification box hashes to
-`7a9f4cf9792487933d4440a21516e6a792869a2b6367b197504ede5facdf7f13`; the
-only difference is that this tree's file has no trailing newline. The
-package uses the v3.1 file as supplied.
-
-## Behaviour (canonical v3.1)
+## Behaviour
 
 - **Fail closed.** Malformed input (wrong type or length, empty, non-finite,
-  bool, string, overflowing) yields level 0 and counts as maximal stress.
-- **Min of ceilings.** Every gate returns a ceiling; the decision is the
-  minimum of those ceilings.
-- **Soft gate.** When the safety function `V` exceeds `theta_soft` (default
-  20), the level is capped at 2 on the same call (`soft:theta_soft`). Exactly
-  `V = 20` may still be tier 3. The gate does not touch supervisor state.
+  bool, string, overflowing) gives `A = 0` and counts as maximal stress.
+- **Min of ceilings.** Every gate returns a ceiling; `A` is the minimum.
+- **Soft gate.** `V > theta_soft` (default 20) caps `A` at 2 on the same call
+  (`soft:theta_soft`). Exactly `V = 20` may still be tier 3.
 - **Supervisor revoke.** A time-averaged stress supervisor later revokes to 0
   once stress passes `s_max`, which is derived from `theta_soft`.
 - **Governor-owned clock.** The caller does not supply `dt`. Rising steps use
-  the full elapsed time. `max_recovery_dt` (default 1.0) caps falling
-  (recovery) steps only, so a long calm gap earns at most that much recovery,
-  and a long gap while the state is hot counts in full toward revocation.
+  the full elapsed time; `max_recovery_dt` (default 1.0) caps falling steps
+  only.
+- **Read once.** `x` and `u` are read exactly once; every gate sees the same
+  frozen values.
 
-## Test status
+## What v3.2 fixes (v3.1 defects D1 to D4)
 
-The suite is 79 of the package's own tests plus 10 reviewer attacks ported
-to the fake clock (including a `u`-generator carrying a risky action).
+| ID | v3.1 defect | v3.2 fix |
+|---|---|---|
+| D1 | A huge int (e.g. `10**400`) raised `OverflowError` instead of failing closed. | `_freeze_real` converts first, then validates; any conversion error is fail-closed. A huge-int clock reading raises `RuntimeError` and leaves state unchanged. |
+| D2 | An overridden `__float__` meant the gates used a different value from the one validated; with `epsilon = 1.0` this failed open. | The value the gates see is the converted float that was validated. |
+| D3 | `tuple(v)` caught only `TypeError`; other errors and unbounded iterators escaped. | Iteration uses `islice` capped at `dim + 1`; any exception is fail-closed. |
+| D4 | A clock rollback granted dwell credit. | Dwell and `_level_since` use the monotone max-seen time. |
 
-- **v3.1 (`governed_autonomy`):** 89 passed.
-- **alt (`governed_autonomy_alt`):** 88 passed, 1 xfailed (strict).
-  - Its own 79 tests: 78 passed, 1 xfailed.
-  - The 10 ported attacks all passed; none are xfailed.
-  - Known deviation: `test_revocation_lag[20.5-False-46.83]` revokes at
-    46.80 (step 468), one 0.1-step earlier than the pinned lag 46.83.
-    Marked `pytest.mark.xfail(strict=True)` for the alt module only, so a
-    later fix or a new failure is visible.
-  - alt does not export `risk_function`. The import in
-    `test_extra_ported.py` is optional; `risk_function` is used only as an
-    assertion message and the assertion itself is unchanged.
+Gate behaviour, reason strings, pinned lag figures and the supervisor bound are
+otherwise unchanged from v3.1. `src/governed_autonomy.py` is the reviewed v3.2
+module, byte for byte (sha256
+`b2c22cb9995a76922ce2712e24fda459a3204b2c9053e50ce6ed1cb23308272d`).
 
-## Dependencies and how to run
-
-No runtime dependencies beyond the Python standard library. Tests need
-`pytest`.
-
-From the repository root (a `conftest.py` puts `src/` on `sys.path` and
-parametrizes every test over both modules):
-
-```bash
-python -m pytest -q packages/governed-autonomy/tests
-```
-
-One implementation only:
-
-```bash
-GOVERNED_AUTONOMY_IMPL=governed_autonomy python -m pytest -q packages/governed-autonomy/tests
-GOVERNED_AUTONOMY_IMPL=governed_autonomy_alt python -m pytest -q packages/governed-autonomy/tests
-```
-
-These tests are not part of `scripts/run_all_works_tests.py`, so they do not
-affect the main AREAS coverage guard. A separate CI job on Python 3.12 and
-3.13 is intended to run them (the workflow file needs a `workflow`-scoped
-push; it is not in this package commit).
-
-## Layout
+## Tests
 
 ```
-packages/governed-autonomy/
-  pyproject.toml
-  README.md
-  src/governed_autonomy.py       # canonical v3.1
-  src/governed_autonomy_alt.py   # second implementation
-  tests/
-    conftest.py
-    test_governed_autonomy.py
-    test_soft_limit.py
-    test_extra_ported.py
+cd packages/governed-autonomy
+pip install -e ".[dev]"
+pytest
 ```
+
+103 tests, all against `governed_autonomy`:
+
+| File | Tests | Notes |
+|---|---|---|
+| `test_governed_autonomy.py` | 57 | v3.1 test suite |
+| `test_soft_limit.py` | 22 | soft gate, pinned revocation lag, revoke points |
+| `test_extra_ported.py` | 10 | fail-closed attacks ported to the fake clock |
+| `test_defects.py` | 14 | regressions for D1 to D4; v3.1 fails them, v3.2 passes |
+
+These tests are not collected by `scripts/run_all_works_tests.py`; they run in
+their own CI job (`governed-autonomy` in `.github/workflows/ci.yml`, Python
+3.12 and 3.13, pytest only).
+
+## Negative control
+
+`negative_controls/governed_autonomy_alt.py` is a look-alike implementation
+that is **not** part of this package (not installable, not imported by any
+test). It is kept unmodified (sha256
+`8981e985045e5f533a4d9416fc6781f257cb6e34135edf5e4038f2ff35b8f71b`) only to
+show that the test suite can tell a weaker implementation from the reference.
+It is unsafe and must not be used. It is not Damien's work.
+
+Run by hand as the module under test (copy it to a scratch directory as
+`governed_autonomy.py`, with `tests/` beside it) it fails 11 of the 103 tests:
+
+- D1: `test_D1_huge_int_must_fail_closed_not_raise` for `x`, `u`, `capability`
+  and `governance` (raises `OverflowError`), and
+  `test_D1_huge_int_clock_raises_runtime_error` (`OverflowError`, not
+  `RuntimeError`).
+- D2: `test_D2_float_subclass_nan_reaches_the_gates...` (reaches level 0, but via
+  `slash:governance_predicate` rather than as bad input).
+- D3: `test_D3_mid_iteration_exception_fails_closed` and
+  `test_D3_unbounded_iterator_fails_closed_without_exhausting_memory` (it reads
+  only `x_dim` items, so an over-length or unbounded iterator is accepted).
+- D4: `test_D4_clock_rollback_must_not_grant_dwell_credit` (dwell credit is
+  granted), and `test_D4_genuine_monotone_dwell_after_rollback_still_promotes`
+  (it does promote, but never emits the `slew:one_tier_up` reason, so that
+  failure is a reason-string difference, not a D4 defect).
+- `test_soft_limit.py::test_revocation_lag[20.5-False-46.83]` (revokes at 46.80).
+
+CI does not yet enforce that the suite fails on the control (see the PR
+description).
+
+## Known gaps
+
+- **Placeholder rates.** `k_up`, `k_down`, the weights and the limits are
+  placeholders, not tuned against a real agent.
+- **Spoofed inputs belong at the boundary.** The governor validates what it is
+  given; it cannot know whether the values are true.
+- **Poisoning DoS.** Bad input poisons the supervisor; lockout lasts about
+  `ln 2 / k_down` (about 23 time units), at least 24 calm calls at the default
+  `max_recovery_dt = 1`.
+- **Soft-limit lag.** The supervisor revokes slowly. With `u = 0` an agent held
+  just above `theta_soft` keeps tier 2 for about 46.8, 25.7, 18.7 and 16.8 time
+  units at `V` = 20.5, 22, 24 and 25 (37.3, 24.2, 18.1 and 16.3 when `R` is at
+  `epsilon`). Steady-state revoke points are `V > 20.31` at `u = 0` and
+  `V > 20.0` at `R = epsilon`. Pinned by tests.
+- **Proof status.** The boundedness argument is on paper plus property tests;
+  it is not machine-checked.
+- **Possible 2/3 switching near `V = 20`**, at most once per dwell. A small
+  band on the gate would fix it if it matters in practice.
+- **Not machine-linted.** The module and tests are vendored as reviewed and are
+  not checked by ruff or mypy (ruff reports I001/E702 on them).
+
+## Credit
+
+- The v3.1 module and its 79 tests (57 + 22) came from another AI assistant
+  that Damien used and are Damien's design and tests.
+- The 10 ported fail-closed attacks were written by Pinky and ported to v3.1
+  by Chief of Staff.
+- The defect findings D1 to D4, the v3.2 fixes and `test_defects.py` are
+  Pinky's.
