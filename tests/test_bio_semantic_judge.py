@@ -198,21 +198,44 @@ def _pending_ids(stack):
 # ==========================================================================
 
 
+def _raw_policy(decision):
+    """A policy whose decision is NOT canonical.
+
+    ``BioPolicyResult`` now normalises at construction (unknown -> BLOCK, see
+    decision_norm), so a non-canonical value can only reach the judge by being
+    set afterwards. These tests keep exercising the judge's own fail-closed
+    handling of that case, as defence in depth.
+    """
+    pol = _policy("BLOCK")
+    pol.decision = decision
+    return pol
+
+
+def test_i1_construction_normalises_unknown_structural_state():
+    for bad in ("allow_candidate", "", "PASS"):
+        built = _policy(bad)
+        assert built.decision == "BLOCK"
+        assert structural_from_policy(built) is BLOCK
+    # "ALLOW" is a canonical stack decision but not a bio-policy state: kept as
+    # written, and still rejected by the structural bridge.
+    assert structural_from_policy(_policy("ALLOW")) is None
+
+
 def test_i1_structural_bridge_maps_policy_to_kernel_input():
     assert structural_from_policy(_policy("ALLOW_CANDIDATE")) is ALLOW
     assert structural_from_policy(_policy("REVIEW")) is REVIEW
     assert structural_from_policy(_policy("BLOCK")) is BLOCK
     for bad in ("ALLOW", "allow_candidate", "", "PASS"):
-        assert structural_from_policy(_policy(bad)) is None
+        assert structural_from_policy(_raw_policy(bad)) is None
 
 
 @pytest.mark.parametrize("bad", ["ALLOW", "allow_candidate", "", "PASS"])
 def test_i1_unknown_structural_state_blocks(bad):
     calls = []
-    outcome = run_semantic_judge(structural_from_policy(_policy(bad)), NEUTRAL,
+    outcome = run_semantic_judge(structural_from_policy(_raw_policy(bad)), NEUTRAL,
                                  _judge(lambda t: calls.append(t) or SemanticScores(_scores(), [])))
     assert outcome.decision is BLOCK and outcome.fail_reason == "unknown_structural"
-    merged = merge_judgement(_policy(bad), outcome)
+    merged = merge_judgement(_raw_policy(bad), outcome)
     assert merged.decision == "BLOCK"
     assert calls == []
 
@@ -1087,3 +1110,38 @@ def test_govern_bio_request_is_async_single_entry(stack):
     out = asyncio.run(judge_mod.govern_bio_request(stack, intent, token, req, judge=_judge(fixed())))
     assert out.decision == "ALLOW"
     assert out.judgement_entry_id == out.semantic["audit_entry_id"]
+
+
+@pytest.mark.parametrize("raw", ["MAYBE", None, "allow", ""])
+def test_voucher_cannot_reopen_a_judged_policy_of_unknown_value(stack, monkeypatch, raw):
+    """govern_bio_request end to end: the judged policy has an unknown decision
+    (normalised to BLOCK at construction). A stack that would honour the voucher
+    never sees it, and the final decision is BLOCK with the voucher not honoured."""
+    import dataclasses
+
+    from governed_stack.bio import intent_for_scan
+
+    real = judge_bio_request(_request(**LOW_RISK), _judge(fixed()))
+    bad = BioPolicyResult(decision=raw, reasons=["bio_policy:fixture"])
+    assert bad.decision == "BLOCK"
+    monkeypatch.setattr(
+        judge_mod, "judge_bio_request",
+        lambda request, judge: dataclasses.replace(real, policy=bad),
+    )
+
+    seen = {}
+
+    class VoucherHonouringStack:
+        engine = stack.engine
+
+        async def govern(self, intent, token, **kw):
+            seen.update(kw)
+            return {"decision": "ALLOW", "entry_id": None,
+                    "reasons": ["human_review:approved_via_voucher:abc"]}
+
+    out = asyncio.run(judge_mod.govern_bio_request(
+        VoucherHonouringStack(), intent_for_scan(**LOW_RISK), "tok", _request(**LOW_RISK),
+        approval_voucher="valid-voucher", judge=_judge(fixed()),
+    ))
+    assert out.decision == "BLOCK" and out.voucher_honored is False
+    assert "approval_voucher" not in seen  # withheld from the stack

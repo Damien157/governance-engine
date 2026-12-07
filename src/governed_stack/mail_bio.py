@@ -52,6 +52,7 @@ from .bio_semantic_judge import (
     semantic_audit_dict,
 )
 from .connectors import ContentBindingError
+from .decision_norm import denial, is_allow_candidate
 
 # Mail text -> bio request mapping. Mail has no structural bio fields, so it is
 # judged as a low-risk literature request: only the free text can tighten it.
@@ -373,9 +374,9 @@ def mail_bio_check(
         )
         normalized = judgement.stage != "raw"
         policy = judgement.policy
-        if policy.decision == "ALLOW_CANDIDATE":
+        if is_allow_candidate(policy.decision):
             return None
-        decision = policy.decision if policy.decision in ("BLOCK", "REVIEW") else "BLOCK"
+        decision = denial(policy.decision)
         head = [f"{reason_prefix}:bio_seal"]
         if normalized:
             head.append(f"{reason_prefix}:{REASON_NORMALIZED}")
@@ -436,10 +437,11 @@ async def mail_bio_check_async(
         return None
     if not isinstance(result, dict):
         return fail_closed_review(reason_prefix, j)
-    if result.get("decision") not in ("BLOCK", "REVIEW"):
+    canonical = denial(result.get("decision"))
+    if result.get("decision") != canonical:
         # Anything that is not a clean None is a denial; unknown -> BLOCK.
         result = dict(result)
-        result["decision"] = "BLOCK"
+        result["decision"] = canonical
     return result
 
 
@@ -466,7 +468,7 @@ def record_mail_bio_denial(
     log = getattr(storage, "log_decision", None)
     if not callable(log):
         raise RuntimeError("mail bio audit unavailable: engine lacks storage.log_decision")
-    decision = decision if decision in ("BLOCK", "REVIEW") else "BLOCK"
+    decision = denial(decision)
     digests = {
         "subject_sha256": _sha256(subject or ""),
         "body_sha256": _sha256(body or ""),
@@ -487,7 +489,7 @@ def record_mail_bio_denial(
         decision=decision,
         result=f"{source}:bio_seal",
         verification_score=1.0,
-        risk_signal=1.0 if decision == "BLOCK" else 0.5,
+        risk_signal=1.0 if decision == "BLOCK" else 0.5,  # decision-normalised
         anomaly_signal=0.0,
         policy_reasons=[str(r) for r in reasons],
         metadata=metadata,

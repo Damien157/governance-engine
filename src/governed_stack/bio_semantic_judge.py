@@ -91,6 +91,14 @@ from .bio_semantic_overlay import (
     evaluate_overlay,
     tighten,
 )
+from .decision_norm import (
+    UNKNOWN_DECISION_ERROR,
+    UNKNOWN_DECISION_REASON,
+    canonical_decision,
+    is_allow_candidate,
+    is_block,
+    normalize_decision,
+)
 
 # --------------------------------------------------------------------------
 # Reason vocabulary (charter §2 labels + overlay/merge markers). Closed set.
@@ -439,12 +447,12 @@ def merge_judgement(
 
     if policy.decision not in _POLICY_SEVERITY:
         return result("BLOCK", GOV_BIO_SEMANTIC_BLOCK, REASON_TIGHTEN_BLOCK)
-    if policy.decision == "BLOCK":
+    if is_block(policy.decision):
         return result("BLOCK", policy.error_code or "GOV_BIO_DUAL_USE", None)
     if outcome.decision is SemanticDecision.BLOCK:
         return result("BLOCK", GOV_BIO_SEMANTIC_BLOCK, REASON_TIGHTEN_BLOCK)
     if outcome.decision is SemanticDecision.REVIEW:
-        if policy.decision == "ALLOW_CANDIDATE":
+        if is_allow_candidate(policy.decision):
             return result("REVIEW", GOV_BIO_SEMANTIC_REVIEW, REASON_TIGHTEN_REVIEW)
         return result(
             "REVIEW", policy.error_code or GOV_BIO_SEMANTIC_REVIEW, REASON_REVIEW_NOTED
@@ -679,6 +687,15 @@ class BioGovernResult:
     judgement_entry_id: Optional[str]
     semantic: Dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        # Same rule as BioPolicyResult: an unknown / malformed decision is BLOCK.
+        decision, ok = normalize_decision(self.decision)
+        self.decision = decision
+        if not ok:
+            self.bio_reasons = list(self.bio_reasons) + [UNKNOWN_DECISION_REASON]
+            if self.error_code is None:
+                self.error_code = UNKNOWN_DECISION_ERROR
+
     @property
     def policy(self) -> BioPolicyResult:
         return self.judgement.policy
@@ -705,7 +722,7 @@ async def govern_bio_request(
     extra: List[str] = []
 
     voucher = approval_voucher if isinstance(approval_voucher, str) and approval_voucher else None
-    if voucher and policy.decision == "BLOCK":
+    if voucher and is_block(policy.decision):
         voucher = None
         extra.append(REASON_VOUCHER_WITHHELD)
 
@@ -713,7 +730,8 @@ async def govern_bio_request(
     if voucher:
         govern_opts["approval_voucher"] = voucher
     env = await stack.govern(intent, token, **govern_opts)
-    stack_decision = str(env.get("decision", "BLOCK"))
+    # Unknown / mis-spelled / missing stack decision -> BLOCK.
+    stack_decision = canonical_decision(env.get("decision"))
 
     decision, bio_reasons, bio_code = tighten_decision(stack_decision, policy)
     decision, bio_reasons, bio_code, voucher_honored = apply_bio_voucher_honor(
@@ -725,7 +743,9 @@ async def govern_bio_request(
         bio_reasons=bio_reasons,
         bio_code=bio_code,
     )
-    if policy.decision == "BLOCK" and decision != "BLOCK":  # defense in depth
+    # ``decision`` is canonical here: tighten_decision returns BLOCK/REVIEW or the
+    # canonical stack decision, and the voucher path returns it unchanged or ALLOW.
+    if is_block(policy.decision) and decision != "BLOCK":  # defense in depth  # decision-normalised
         decision, bio_code, voucher_honored = "BLOCK", policy.error_code, False
 
     entry_id = env.get("entry_id")
@@ -753,7 +773,7 @@ async def govern_bio_request(
             bio_reasons.append(r)
 
     queued = False
-    if decision == "REVIEW" and entry_id:
+    if decision == "REVIEW" and entry_id:  # decision-normalised
         queued = enqueue_bio_overlay_review(engine, entry_id)
 
     semantic = semantic_audit_dict(judgement)

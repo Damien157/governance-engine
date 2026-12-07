@@ -72,6 +72,7 @@ from .bio_semantic_judge import (
     BioSemanticJudge,
 )
 from .connectors import ContentBindingError, assert_bound_content
+from .decision_norm import denial
 from .mail import GovernedMail
 from .mail_bio import (
     MAIL_BIO_DOMAIN,  # noqa: F401  (re-exported; tests use sealed_mail.MAIL_BIO_DOMAIN)
@@ -206,8 +207,9 @@ def parse_recipient_allowlist(
 
     Fail-closed contract (matches ``mail_relay``, where empty = refuse all):
 
-    * non-empty → list of plain addresses (``Name <a@b>`` and junk are rejected
-      with ``RecipientPolicyError`` instead of silently never matching);
+    * non-empty → list of plain addresses (``Name <a@b>``, junk and any ``*``
+      are rejected with ``RecipientPolicyError`` instead of silently never
+      matching; entries are exact addresses, there are no wildcards);
     * empty and ``allow_any`` → ``None`` (no recipient restriction; dev only);
     * empty otherwise → ``RecipientPolicyError``.
 
@@ -216,7 +218,10 @@ def parse_recipient_allowlist(
     unchanged; this is for process entrypoints that read operator config.
     """
     entries = [s.strip() for s in str(raw or "").split(",") if s.strip()]
-    bad = [e for e in entries if not _PLAIN_ADDR_RE.match(e)]
+    # Entries are matched exactly, never as patterns. A "*" is either a mistaken
+    # wildcard (which would silently match nothing) or a literal "*" mailbox;
+    # reject it anywhere in an entry ("*", "*@example.com", "a@*", "a@b.com,*").
+    bad = [e for e in entries if "*" in e or not _PLAIN_ADDR_RE.match(e)]
     if bad:
         raise RecipientPolicyError(
             f"{source}: {len(bad)} entr{'y is' if len(bad) == 1 else 'ies are'} not a "
@@ -265,7 +270,7 @@ def record_denial(
         raise RuntimeError("sealed_mail audit unavailable: engine lacks storage.log_decision")
     if stage not in STAGE_MARKERS:
         raise ValueError(f"unknown sealed_mail stage: {stage!r}")
-    decision = decision if decision in ("BLOCK", "REVIEW") else "BLOCK"
+    decision = denial(decision)
     marker = STAGE_MARKERS[stage]
     recips = list(recipients)
     digests = {
@@ -290,7 +295,7 @@ def record_denial(
         decision=decision,
         result=f"sealed_mail:{stage}",
         verification_score=1.0,
-        risk_signal=1.0 if decision == "BLOCK" else 0.5,
+        risk_signal=1.0 if decision == "BLOCK" else 0.5,  # decision-normalised
         anomaly_signal=0.0,
         policy_reasons=codes,
         metadata=metadata,
@@ -450,7 +455,7 @@ class SealedMailAdapter:
             check=lambda s, b, **kw: bio_seal(s, b, judge=kw.get("judge")),
         )
         if sealed is not None:
-            decision = sealed["decision"] if sealed["decision"] in ("BLOCK", "REVIEW") else "BLOCK"
+            decision = denial(sealed.get("decision"))
             sealed["decision"] = decision
             reasons = list(sealed["reasons"])
             audit_entry_id = self._audit_denial(
@@ -490,7 +495,7 @@ class SealedMailAdapter:
         entry_id = result.get("entry_id")
         if decision != "ALLOW" or not result.get("ok"):
             # 4. BLOCK / REVIEW → nothing written.
-            out_decision = decision if decision in ("BLOCK", "REVIEW") else "BLOCK"
+            out_decision = denial(decision)
             reasons = list(result.get("reasons") or [])
             gate_audit_id: Optional[str] = None
             if not entry_id or out_decision != decision:

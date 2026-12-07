@@ -18,6 +18,8 @@ from typing import Any, Dict, List, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from .decision_norm import canonical_decision
+
 # ---------------------------------------------------------------------------
 # Stable error codes
 # ---------------------------------------------------------------------------
@@ -1132,7 +1134,9 @@ def map_error_code(
     notes: Optional[List[str]] = None,
 ) -> Optional[str]:
     """Map non-ALLOW outcomes to a stable code when the reason is clear; else None."""
-    dec = (decision or "").upper()
+    # Canonical decision (strip + case-fold; unknown -> BLOCK). Empty stays empty:
+    # this maps reasons to codes and is not itself a gate.
+    dec = canonical_decision(decision) if decision else ""
     if dec == "ALLOW":
         return None
     rs = [str(r) for r in (reasons or [])]
@@ -1159,9 +1163,9 @@ def map_error_code(
         for r in rs
     ):
         return GOV_AUTH_FAILED
-    if dec == "REVIEW":
+    if dec == "REVIEW":  # decision-normalised
         return GOV_POLICY_REVIEW
-    if dec == "BLOCK":
+    if dec == "BLOCK":  # decision-normalised
         # Honest policy mapping: pii / banned / explicit policy reasons.
         if any(
             r.startswith("pii:")

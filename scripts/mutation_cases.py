@@ -34,6 +34,9 @@ PLAINMAIL = "src/governed_stack/mail.py"
 BIOPOL = "src/governed_stack/bio_policy.py"
 CMB = "tests/test_mail_bio_combined.py::"
 TDM = "tests/test_stack_3dm_tighten_only.py::TestStack3dmTightenOnly::"
+DN = "src/governed_stack/decision_norm.py"
+DNT = "tests/test_bio_decision_norm.py::"
+RP = "tests/test_sealed_mail_recipient_policy.py::"
 
 CASES: List[Dict[str, Any]] = [
     # ---- #51: no raw exception text on any converted path ----------------
@@ -306,7 +309,7 @@ def error_digest"""),),
          tests=(CMB + "TestMailCriteria::test_cc_and_to_addresses_never_scanned",)),
     dict(id="bio-govern-floor", title="bio REVIEW no longer floored by govern()",
          file=PLAINMAIL,
-         patches=(('        if sealed is not None and sealed.get("decision") == "REVIEW":\n',
+         patches=(('        if sealed is not None and is_review(sealed.get("decision")):\n',
                    '        if False:  # MUTATION\n'),),
          tests=(CMB + "TestMailCriteria::test_clinical_review_never_softens_govern_block",)),
     dict(id="bio-phrase-hit-canonical", title="phrase_hit raw-only (#49 matcher reverted)",
@@ -391,4 +394,43 @@ CASES += [
          patches=(("        if not isinstance(a, DraftApproval):\n",
                    "        if a is None:  # MUTATION\n"),),
          tests=(PDT + "TestNonAllowCreatesNothing::test_review_envelope_refused_at_seal_and_at_deliver",)),
+
+    # ---- decision normalisation (decision_norm) + #64 wildcard/readiness follow-ups ----
+    dict(id="dn-unknown-open", title="non-string decision normalised as ok", file=DN,
+         patches=(("    if not isinstance(value, str):\n        return BLOCK, False\n",
+                   "    if not isinstance(value, str):\n        return str(value), True  # MUTATION\n"),),
+         tests=(DNT + "test_unknown_values_are_block_not_ok",)),
+    dict(id="dn-allow-trusted", title="mis-spelt ALLOW honoured", file=DN,
+         patches=(("        if upper in _LOOSENING and value != upper:\n            return BLOCK, False\n", ""),),
+         tests=(DNT + "test_misspelt_loosening_value_is_not_trusted",)),
+    dict(id="dn-post-init", title="BioPolicyResult stops normalising", file=BIOPOL,
+         patches=(("        self.decision = decision\n        if not ok:\n",
+                   "        if not ok:  # MUTATION\n"),),
+         tests=(DNT + "test_result_unknown_becomes_block_with_reason_and_code",)),
+    dict(id="dn-keep-hard-code", title="unknown decision overwrites a hard-block error_code", file=BIOPOL,
+         patches=(("            if self.error_code is None:\n                self.error_code = UNKNOWN_DECISION_ERROR\n",
+                   "            self.error_code = UNKNOWN_DECISION_ERROR  # MUTATION\n"),),
+         tests=(DNT + "test_result_unknown_keeps_hard_block_code",)),
+    dict(id="dn-tighten-stack", title="tighten_decision trusts a raw stack decision", file=BIOPOL,
+         patches=(("    sd = canonical_decision(stack_decision)\n",
+                   "    sd = (stack_decision or \"BLOCK\").upper()  # MUTATION\n"),),
+         tests=(DNT + "test_tighten_decision_bad_stack_decision_is_block",)),
+    dict(id="dn-voucher-block", title="voucher path ignores a BLOCK-ish decision", file=BIOPOL,
+         patches=(("        or is_block(policy.decision)\n        or is_block(decision)\n    ):",
+                   "        or is_block(policy.decision)\n    ):  # MUTATION\n"),),
+         tests=(DNT + "test_voucher_never_opens_a_misspelt_or_unknown_decision",)),
+    dict(id="dn-voucher-canonical", title="voucher path returns a raw decision string", file=BIOPOL,
+         patches=(("    decision = canonical_decision(decision)\n    if not approval_voucher:\n",
+                   "    if not approval_voucher:  # MUTATION\n"),),
+         tests=(DNT + "test_voucher_never_opens_a_misspelt_or_unknown_decision",)),
+    dict(id="dn-semantic-block", title="apply_semantic_tighten compares BLOCK exactly", file="src/governed_stack/bio_semantic.py",
+         patches=(("    if is_block(policy.decision):\n        # Structural HARD BLOCK stays",
+                   "    if policy.decision == \"BLOCK\":  # MUTATION\n        # Structural HARD BLOCK stays"),),
+         tests=(DNT + "test_semantic_tighten_on_mutated_result",)),
+    dict(id="64-wildcard", title="allowlist parser accepts *@domain", file=SM,
+         patches=(('"*" in e or not _PLAIN_ADDR_RE.match(e)', 'False  # MUTATION\n        or not _PLAIN_ADDR_RE.match(e)'),),
+         tests=(RP + "TestParseRecipientAllowlist::test_wildcards_rejected_everywhere",)),
+    dict(id="64-compose-ready", title="compose healthcheck probes /health, not /ready", file=COMPOSE,
+         patches=(("GET /ready HTTP/1.0", "GET /health HTTP/1.0"),),
+         tests=(RP + "TestSidecarDraftPolicy::test_compose_healthcheck_runs_ready_and_tracks_the_policy",)),
 ]

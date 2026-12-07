@@ -50,6 +50,7 @@ from .contracts import (
     IntentValidationError,
     _reject_forbidden_scan_keys,
 )
+from .decision_norm import denial
 from .mail import intent_for_scan as mail_intent_for_scan
 from .mail_bio import mail_bio_check_async, record_mail_bio_denial
 from .quantum_line import attach_quantum
@@ -914,8 +915,7 @@ class SidecarService:
         req: Dict[str, Any],
     ) -> Dict[str, Any]:
         """Slim BLOCK/REVIEW for a mail bio denial, audited (digests only)."""
-        decision = sealed.get("decision")
-        decision = decision if decision in ("BLOCK", "REVIEW") else "BLOCK"
+        decision = denial(sealed.get("decision"))
         reasons = list(sealed.get("reasons") or [])
         atts = req.get("attachments")
         att_count = 0 if atts is None else (len(atts) if isinstance(atts, list) else 1)
