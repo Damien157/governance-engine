@@ -63,8 +63,22 @@ services:
       - gov-socket:/run/governance
       - gov-audit:/app/artifacts/customer
       - mail-outbox:/outbox
+    # Readiness, not liveness: GET /ready over the socket must return 200. It
+    # returns 503 (while /health stays 200) when drafts are enabled and
+    # GOVERNANCE_DRAFT_ALLOWLIST is empty or malformed, so a misconfigured
+    # recipient policy keeps the agent (depends_on: service_healthy) from starting.
     healthcheck:
-      test: ["CMD", "python", "-c", "import os,sys; sys.exit(0 if os.path.exists('/run/governance/sidecar.sock') else 1)"]
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import socket, sys
+          s = socket.socket(socket.AF_UNIX)
+          s.settimeout(3)
+          s.connect('/run/governance/sidecar.sock')
+          s.sendall(b'GET /ready HTTP/1.0\r\nHost: sidecar\r\n\r\n')
+          sys.exit(0 if s.recv(64).split(b'\r\n')[0].split()[1:2] == [b'200'] else 1)
       interval: 2s
       retries: 30
 

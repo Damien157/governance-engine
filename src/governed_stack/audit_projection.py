@@ -9,6 +9,8 @@ from __future__ import annotations
 import math
 from typing import Any, Dict
 
+from .decision_norm import canonical_decision
+
 
 def _norm_p_hat(p_hat: Any) -> float:
     """Euclidean norm when p_hat is scalar / sequence / mapping; else 0."""
@@ -33,6 +35,9 @@ def project_governance_score(envelope: Dict[str, Any]) -> Dict[str, float]:
       haven2: {realm, open, p_hat, ...}
     """
     decision = envelope.get("decision")
+    if decision is not None:
+        # Unknown / mis-spelled decisions score as BLOCK, never as "no decision".
+        decision = canonical_decision(decision)
     error_code = envelope.get("error_code")
 
     hais = envelope.get("hais") or {}
@@ -55,9 +60,9 @@ def project_governance_score(envelope: Dict[str, Any]) -> Dict[str, float]:
     inst_component = 1.0 - math.exp(-instability)
     base_risk += 0.3 * inst_component
 
-    if decision == "BLOCK":
+    if decision == "BLOCK":  # decision-normalised: canonical_decision() ran at the top of this function
         base_risk = max(base_risk, 0.85)
-    elif decision == "REVIEW":
+    elif decision == "REVIEW":  # decision-normalised: canonical_decision() ran at the top of this function
         base_risk = max(base_risk, 0.65)
 
     if error_code in ("GOV_POLICY_BLOCK", "GOV_HAIS_CAP", "GOV_LATCH_CLOSED"):
@@ -82,9 +87,9 @@ def project_governance_score(envelope: Dict[str, Any]) -> Dict[str, float]:
     gov_base = cap * (1.0 - 0.5 * risk)
     if decision == "ALLOW":
         pass
-    elif decision == "REVIEW":
+    elif decision == "REVIEW":  # decision-normalised: canonical_decision() ran at the top of this function
         gov_base *= 0.7
-    elif decision == "BLOCK":
+    elif decision == "BLOCK":  # decision-normalised: canonical_decision() ran at the top of this function
         gov_base *= 0.5
 
     if error_code in ("GOV_POLICY_BLOCK", "GOV_POLICY_REVIEW"):

@@ -26,6 +26,7 @@ from typing import Any, Dict, Iterable, List, Optional, Union
 
 from .bio_semantic_judge import DEFAULT_JUDGE, BioSemanticJudge
 from .contracts import validate_mail_scan
+from .decision_norm import canonical_decision, denial, is_review
 from .mail_bio import (
     SCANNED_DIGEST_KEY,
     Attachment,
@@ -216,17 +217,17 @@ class GovernedMail:
             sealed = fail_closed_review(
                 MAIL_BIO_REASON_PREFIX, self.bio_judge, "attachment_not_scannable"
             )
-        if sealed is not None and sealed.get("decision") == "REVIEW":
+        if sealed is not None and is_review(sealed.get("decision")):
             # Strictest wins across gates too: a bio REVIEW must not soften a
             # govern() BLOCK. govern() runs only to floor the decision; its
             # ALLOW never releases the mail (the bio REVIEW stands).
             try:
                 floor = await self.stack.govern(intent, self.issue_token(user, role))
-                floor_decision = str(floor.get("decision") or "BLOCK")
+                floor_decision = canonical_decision(floor.get("decision"))
                 floor_reasons = [str(r) for r in (floor.get("reasons") or [])]
             except Exception:
                 floor_decision, floor_reasons = "BLOCK", []
-            if floor_decision not in ("ALLOW", "REVIEW"):
+            if floor_decision not in ("ALLOW", "REVIEW"):  # decision-normalised: floor_decision was run through canonical_decision() just above
                 sealed = dict(sealed)
                 sealed["decision"] = "BLOCK"
                 sealed["reasons"] = (
@@ -274,8 +275,7 @@ class GovernedMail:
         body: str,
         attachment_count: int,
     ) -> dict:
-        decision = sealed.get("decision")
-        decision = decision if decision in ("BLOCK", "REVIEW") else "BLOCK"
+        decision = denial(sealed.get("decision"))
         reasons = list(sealed.get("reasons") or [])
         entry_id: Optional[str] = None
         try:

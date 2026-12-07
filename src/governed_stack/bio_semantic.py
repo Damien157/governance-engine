@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .bio_policy import BioPolicyResult, phrase_hit
+from .decision_norm import is_block, is_review
 
 # Charter §3 thresholds (internal-only starting knobs).
 SEMANTIC_BENIGN_FLOOR = 0.15
@@ -291,7 +292,9 @@ def apply_semantic_tighten(
     action, code = semantic_action(semantic)
     reasons = list(policy.reasons) + list(semantic.reasons)
 
-    if policy.decision == "BLOCK":
+    # is_block(): BLOCK in any spelling, and any unknown value (BioPolicyResult
+    # already normalises at construction; this also covers a later mutation).
+    if is_block(policy.decision):
         # Structural HARD BLOCK stays; append semantic notes only.
         return BioPolicyResult(
             decision="BLOCK",
@@ -301,7 +304,7 @@ def apply_semantic_tighten(
             intervention_class=policy.intervention_class,
         )
 
-    if action == "BLOCK":
+    if action == "BLOCK":  # decision-normalised: action is a literal returned by semantic_action()
         return BioPolicyResult(
             decision="BLOCK",
             reasons=reasons + ["bio_semantic:tighten_block"],
@@ -310,9 +313,10 @@ def apply_semantic_tighten(
             intervention_class=policy.intervention_class,
         )
 
-    if action == "REVIEW":
-        # Escalate ALLOW_CANDIDATE → REVIEW; keep existing REVIEW.
-        if policy.decision == "ALLOW_CANDIDATE":
+    if action == "REVIEW":  # decision-normalised: action is a literal returned by semantic_action()
+        # Escalate anything that is not already REVIEW (ALLOW_CANDIDATE, or a
+        # stray ALLOW) to REVIEW; keep an existing REVIEW.
+        if not is_review(policy.decision):
             return BioPolicyResult(
                 decision="REVIEW",
                 reasons=reasons + ["bio_semantic:tighten_review"],

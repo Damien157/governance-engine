@@ -19,6 +19,13 @@ Every call goes through, in order:
      anything other than plain addresses (`Name <a@b>` is rejected, not silently unmatched).
    - The sidecar's `POST /v1/mail/draft` returns `503 drafts_misconfigured` (nothing written)
      and `/ready` reports the problem when `GOVERNANCE_DRAFT_ALLOWLIST` is empty or malformed.
+   - Entries are exact addresses, matched case-insensitively. There are no wildcards: any `*`
+     (`*`, `*@example.com`, `a@*`, or `*` next to a valid entry) is rejected like any other
+     malformed entry, also when the dev opt-out is set.
+   - `/ready` is the readiness probe and returns `503` for that misconfiguration; `/health`
+     is liveness and stays `200` (the process is up). Point orchestrator health checks at
+     `/ready`. The `deploy/no-creds` sidecar healthcheck does, so the agent container
+     (`depends_on: sidecar: service_healthy`) does not start until the allowlist is valid.
    - Dev-only opt-out: `SEALED_MAIL_ALLOW_ANY_RECIPIENT=1` /
      `GOVERNANCE_DRAFT_ALLOW_ANY_RECIPIENT=1`. A non-empty allowlist always wins.
    - `SEALED_MAIL_USER` / `SEALED_MAIL_ROLE` set the identity on MCP audit rows

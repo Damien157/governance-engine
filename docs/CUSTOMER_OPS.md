@@ -199,6 +199,9 @@ Agent rules: `src/governed_stack/AGENT_MAIL.md`, `AGENT_CALENDAR.md`, `AGENT_SOC
 | `GOVERNANCE_MASTER_API_KEY` | unset | Optional master key + `X-Tenant-Id` |
 | `GOVERNANCE_RATE_LIMIT_PER_MIN` | `60` | Sliding-window limit on `/v1/*` (`0` = off) |
 | `GOVERNANCE_SIDECAR_VERBOSE` | unset | `1` = HTTP access logs |
+| `GOVERNANCE_DRAFT_SPOOL_DIR` | unset | Enables `POST /v1/mail/draft` (sealed drafts spooled here; nothing is sent) |
+| `GOVERNANCE_DRAFT_ALLOWLIST` | unset | **Required when drafts are enabled.** Comma-separated plain addresses (no display names, no `*`). Empty/malformed → drafts `503 drafts_misconfigured` and `/ready` `503` (`/health` stays `200`). See [`SEALED_MAIL.md`](SEALED_MAIL.md) |
+| `GOVERNANCE_DRAFT_ALLOW_ANY_RECIPIENT` | unset | `1` = dev-only opt-out of the draft allowlist (a non-empty allowlist still wins) |
 
 See `config/customer.env.example`.
 
@@ -214,7 +217,7 @@ See `config/customer.env.example`.
 | **GOV_POLICY_BLOCK** / **GOV_POLICY_REVIEW** | Mapped policy outcomes | Follow policy + review queue |
 | **401 unauthorized** | Bad/missing `X-API-Key` (or master without `X-Tenant-Id`) | Fix customer API key / tenant mapping |
 | **429 rate_limited** | `GOV_RATE_LIMIT` | Back off; raise `GOVERNANCE_RATE_LIMIT_PER_MIN` if legitimate |
-| **503 /ready** | Missing signing key path or audit parent not writable | Generate key; fix paths/permissions (all tenants when multi-tenant) |
+| **503 /ready** | Missing signing key path or audit parent not writable; or drafts enabled with an empty/malformed `GOVERNANCE_DRAFT_ALLOWLIST` | Generate key; fix paths/permissions (all tenants when multi-tenant); set the draft allowlist. Health checks should use `/ready`: `/health` is liveness only and stays `200` |
 
 ## Threat model
 

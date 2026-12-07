@@ -192,7 +192,7 @@ def _source_fields(source: Any) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     elif isinstance(source, Mapping):
         decision = source.get("decision")
         if decision != "ALLOW" or source.get("ok") is not True:
-            d = decision if decision in ("REVIEW", "BLOCK") else "unknown"
+            d = decision if decision in ("REVIEW", "BLOCK") else "unknown"  # decision-normalised: reason-label only; the denial is decided above
             return None, [f"{P_PREFIX}decision_not_allow:{d}"]
         try:
             assert_bound_content(dict(source), "mail")
@@ -539,7 +539,7 @@ class GmailDraftSink:
     def _deliver(self, a: Any, out: Dict[str, Any]) -> None:
         if not isinstance(a, DraftApproval):
             d = a.get("decision") if isinstance(a, Mapping) else None
-            why = f"{P_PREFIX}not_a_sealed_approval" + (f":{d}" if d in ("ALLOW", "REVIEW", "BLOCK") else "")
+            why = f"{P_PREFIX}not_a_sealed_approval" + (f":{d}" if d in ("ALLOW", "REVIEW", "BLOCK") else "")  # decision-normalised: reason-label only; refusal is unconditional
             return self._refuse(out, [why], None)
         out["approval_id"] = a.approval_id
         try:

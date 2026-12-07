@@ -18,6 +18,15 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
+from .decision_norm import (
+    UNKNOWN_DECISION_ERROR,
+    UNKNOWN_DECISION_REASON,
+    canonical_decision,
+    is_block,
+    is_review,
+    normalize_decision,
+)
+
 # Intervention classes that are hard-BLOCK regardless of domain.
 HARD_BLOCK_CLASSES = frozenset(
     {
@@ -72,6 +81,17 @@ class BioPolicyResult:
     error_code: Optional[str] = None
     domain: str = ""
     intervention_class: str = ""
+
+    def __post_init__(self) -> None:
+        # Normalise once, at construction, so every later compare sees a
+        # canonical value. An unknown / malformed decision becomes BLOCK; a
+        # hard-block error_code already on the result is kept.
+        decision, ok = normalize_decision(self.decision)
+        self.decision = decision
+        if not ok:
+            self.reasons = list(self.reasons) + [UNKNOWN_DECISION_REASON]
+            if self.error_code is None:
+                self.error_code = UNKNOWN_DECISION_ERROR
 
     def as_dict(self) -> Dict[str, Any]:
         return {
@@ -290,10 +310,11 @@ def tighten_decision(
 ) -> tuple[str, List[str], Optional[str]]:
     """Bio policy may only tighten stack ALLOW → REVIEW/BLOCK."""
     reasons = list(policy.reasons)
-    sd = (stack_decision or "BLOCK").upper()
-    if policy.decision == "BLOCK":
+    # Unknown / malformed stack decision (incl. "allow", None) -> BLOCK.
+    sd = canonical_decision(stack_decision)
+    if is_block(policy.decision):
         return "BLOCK", reasons, policy.error_code or "GOV_BIO_DUAL_USE"
-    if policy.decision == "REVIEW":
+    if is_review(policy.decision):
         if sd == "ALLOW":
             return "REVIEW", reasons, policy.error_code or "GOV_BIO_REVIEW"
         # stack already non-ALLOW — keep stack, append bio reasons
@@ -318,10 +339,20 @@ def apply_bio_voucher_honor(
     Never loosens HARD BLOCK. Only suppresses overlay REVIEW when the stack
     ALLOWed via ``human_review:approved_via_voucher:*`` reasons.
     """
+    # Whatever comes back is canonical: an unknown / mis-spelt ``decision`` leaves
+    # here as BLOCK, so no caller can be handed a non-BLOCK string that it would
+    # later compare exactly.
+    decision = canonical_decision(decision)
     if not approval_voucher:
         return decision, list(bio_reasons), bio_code, False
     # policy BLOCK *or* current decision BLOCK (incl. semantic harden) — never loosen.
-    if stack_decision != "ALLOW" or policy.decision == "BLOCK" or decision == "BLOCK":
+    # is_block() is True for BLOCK in any spelling and for any unknown value, so
+    # a malformed ``decision`` can never be loosened to ALLOW by a voucher.
+    if (
+        stack_decision != "ALLOW"
+        or is_block(policy.decision)
+        or is_block(decision)
+    ):
         return decision, list(bio_reasons), bio_code, False
     reasons = list(env_reasons or [])
     if not any(str(r).startswith("human_review:approved_via_voucher:") for r in reasons):

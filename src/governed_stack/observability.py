@@ -43,7 +43,7 @@ class DecisionMetrics:
 
     def record(self, decision: str, latency_ms: float) -> None:
         label = (decision or "ERROR").strip().upper()
-        if label not in ("ALLOW", "REVIEW", "BLOCK", "ERROR"):
+        if label not in ("ALLOW", "REVIEW", "BLOCK", "ERROR"):  # decision-normalised: metrics bucket only; label is already strip().upper() above
             # Map unknown / ops failures into error bucket when not a known label.
             if label in ("ERR", "FAILURE", "FAILED"):
                 label = "ERROR"
@@ -56,9 +56,9 @@ class DecisionMetrics:
             self.total += 1
             if label == "ALLOW":
                 self.allow += 1
-            elif label == "REVIEW":
+            elif label == "REVIEW":  # decision-normalised: metrics bucket only; label is already strip().upper() above
                 self.review += 1
-            elif label == "BLOCK":
+            elif label == "BLOCK":  # decision-normalised: metrics bucket only; label is already strip().upper() above
                 self.block += 1
             else:
                 self.error += 1
