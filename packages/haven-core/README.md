@@ -1,4 +1,4 @@
-# haven-core (0.1.0)
+# haven-core (0.2.0)
 
 A fail-closed governor for agent proposals: the Haven v3 core. It combines
 domain policy, a dynamic envelope, lifecycle control, a regulatory trace,
@@ -69,6 +69,27 @@ is yours: a model, a rules engine or a person. It must not be the proposing agen
 - **Arbitration:** several agents' verdicts on one action combine strictest-wins.
   No verdicts, or verdicts made under a different rule set, give BLOCK.
 
+## Persistence
+
+```python
+from haven_core import SqliteLifecycleStore
+store = SqliteLifecycleStore("/var/lib/haven/lifecycle.db", store_key)  # 32+ byte key
+gov = Governor(rules, ids, assessor, store=store)
+```
+
+- Every lifecycle change is saved **before** it takes effect. If a save fails,
+  the change does not happen and the governor stops granting anything
+  (`gov.healthy` is False) until it is restarted. Revocation is the exception:
+  it always takes effect in memory, and a failed save still stops new grants.
+- Each row is HMAC-SHA256 under the store key, bound to its proposal id. A row
+  that fails its MAC or does not parse stops the governor from starting.
+- **On restart**, used proposal ids, revocations, rejections and pending reviews
+  are kept. Approvals not yet executing **lapse**, because the governor's
+  monotonic clock restarts from a new base and an old approval time could make
+  an expired approval look fresh. Executions in flight are **revoked**.
+- Inside `GovernedStack`, the signed audit chain is the evidence; this store
+  is for availability.
+
 ## Invariants (Haven v3 notes)
 
 | | Invariant | Where |
@@ -97,11 +118,12 @@ pytest
 python check_negative_controls.py
 ```
 
-134 tests. `check_negative_controls.py` runs the suite against 26 copies of
-`core.py`, each with one property broken (most lenient decision wins, unknown
+152 tests. `check_negative_controls.py` runs the suite against 34 mutants of
+`core.py` and `store.py`, each with one property broken (most lenient decision wins, unknown
 domain ignores never-lists, self-approval allowed, envelope loosens, content
 swap allowed, approvals never expire, revocation ignored, raw NaN reaching the
-gates, and so on). Every one must make a test fail. CI runs both in
+gates, approvals surviving a restart, a failed save ignored, the store MAC
+not checked, and so on). Every one must make a test fail. CI runs both in
 `.github/workflows/haven-core.yml`.
 
 ## Regulatory references
@@ -118,8 +140,10 @@ references.
 - **Used standalone, verdicts are returned, not persisted.** Inside
   `GovernedStack` (`haven_governor=`), every verdict and lifecycle step is
   written to the signed audit chain: see `docs/HAVEN_GATE.md`.
-- **Lifecycle state is in memory.** A restart forgets approvals and
-  revocations. Persist it before production use.
+- **Persistence is opt-in.** Without `store=`, lifecycle state is in memory
+  and a restart forgets it. Use `SqliteLifecycleStore` in production.
+- **Restart policy is deliberately strict:** approvals lapse and executions in
+  flight are revoked, so agents must resubmit under new proposal ids.
 - **`revoke` has no authentication.** It is an operator API; put it behind
   operator access control.
 - **Key management:** the identity key must come from a KMS or HSM. There is

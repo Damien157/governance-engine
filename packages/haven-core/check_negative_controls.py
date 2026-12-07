@@ -84,17 +84,45 @@ MUTANTS = [
      "return ident"),
     ("arbitration ignores ruleset mismatch",
      "if any(v.ruleset_hash != self.rules.hash for v in vs):", "if False:"),
+    # Persistence (core.py)
+    ("approvals survive restart",
+     'rec.history.append((self._t, APPROVED, "restart:approval_lapsed"))',
+     'rec.approved_at = self._t; rec.history.append((self._t, APPROVED, "restart:approval_lapsed"))'),
+    ("executions survive restart",
+     "rec.state = REVOKED\n                rec.history.append((self._t, REVOKED, \"restart:execution_revoked\"))",
+     "rec.history.append((self._t, EXECUTING, \"restart:execution_revoked\"))"),
+    ("failed save ignored",
+     "            self._store_failed = True\n            return False",
+     "            return True"),
+    ("store failure does not stop grants",
+     "        if self._store_failed:\n            return self._fail(\"internal.error\")\n        self._tick()",
+     "        self._tick()"),
+    ("state changes before it is saved",
+     "                new.state = EXECUTING\n",
+     "                new.state = EXECUTING\n                rec.state = EXECUTING\n"),
+    ("malformed records accepted",
+     "    except Exception as exc:\n        raise StoreError(f\"malformed lifecycle record",
+     "    except Exception as exc:\n        return _Record(PROPOSED, Identity('x', 'x', AGENT), '', '', '', '', False)\n        raise StoreError(f\"malformed lifecycle record"),
+]
+
+# (name, file under src/haven_core, old, new): mutants outside core.py
+FILE_MUTANTS = [
+    ("store MAC not checked", "store.py",
+     "and hmac.compare_digest(self._mac(pid, data), mac)):", "):"),
+    ("store MAC ignores the proposal id", "store.py",
+     'msg = json.dumps([proposal_id, data], separators=(",", ":")).encode()',
+     'msg = data.encode()'),
 ]
 
 
-def run_suite(source: str) -> bool:
-    """True if the suite fails on this core.py (the mutant is killed)."""
-    compile(source, "<core under test>", "exec")
+def run_suite(source: str, filename: str = "core.py") -> bool:
+    """True if the suite fails with this source for src/haven_core/<filename>."""
+    compile(source, f"<{filename} under test>", "exec")
     with tempfile.TemporaryDirectory() as tmp:
         tmp = pathlib.Path(tmp)
         shutil.copytree(ROOT / "src", tmp / "src", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(ROOT / "tests", tmp / "tests", ignore=shutil.ignore_patterns("__pycache__"))
-        (tmp / "src" / "haven_core" / "core.py").write_text(source)
+        (tmp / "src" / "haven_core" / filename).write_text(source)
         r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", "tests"],
                            cwd=tmp, capture_output=True, text=True, timeout=600)
         return r.returncode != 0
@@ -119,10 +147,26 @@ def main() -> int:
         print(f"{'killed  ' if killed else 'SURVIVED'}  {name}")
         if not killed:
             survivors.append(name)
+    for name, fname, old, new in FILE_MUTANTS:
+        real = (ROOT / "src" / "haven_core" / fname).read_text()
+        if real.count(old) != 1:
+            print(f"ERROR     {name}: anchor text not found exactly once in {fname}")
+            survivors.append(name)
+            continue
+        try:
+            killed = run_suite(real.replace(old, new), fname)
+        except SyntaxError as exc:
+            print(f"ERROR     {name}: does not compile ({exc})")
+            survivors.append(name)
+            continue
+        print(f"{'killed  ' if killed else 'SURVIVED'}  {name}")
+        if not killed:
+            survivors.append(name)
+    total = len(MUTANTS) + len(FILE_MUTANTS)
     if survivors:
-        print(f"\n{len(survivors)} mutant(s) not killed: {survivors}")
+        print(f"\n{len(survivors)} of {total} mutant(s) not killed: {survivors}")
         return 1
-    print(f"\nAll {len(MUTANTS)} mutants killed.")
+    print(f"\nAll {total} mutants killed.")
     return 0
 
 

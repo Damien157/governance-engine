@@ -33,6 +33,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
+from .store import LifecycleStore, StoreError, open_store
+
 # ---------------------------------------------------------------------------
 # Decisions
 # ---------------------------------------------------------------------------
@@ -471,6 +473,49 @@ class _Record:
     history: List[Tuple[float, str, str]] = field(default_factory=list)
 
 
+def _record_to_dict(r: _Record) -> Dict[str, Any]:
+    ident = lambda i: None if i is None else {"s": i.subject, "p": i.principal, "k": i.kind}  # noqa: E731
+    return {"state": r.state, "proposer": ident(r.proposer), "domain": r.domain, "action": r.action,
+            "content_hash": r.content_hash, "ruleset_hash": r.ruleset_hash,
+            "human_required": r.human_required, "approved_by": ident(r.approved_by),
+            "history": [[t, st, note] for t, st, note in r.history]}
+
+
+def _record_from_dict(d: Any) -> _Record:
+    """Strict: anything unexpected raises StoreError, so a bad store stops start-up."""
+    try:
+        def ident(x):
+            if x is None:
+                return None
+            s, pr, k = _ident(x["s"]), _ident(x["p"]), x["k"]
+            if s is None or pr is None or k not in (AGENT, HUMAN):
+                raise ValueError("bad identity")
+            return Identity(s, pr, k)
+        states = {PROPOSED, APPROVED, EXECUTING, COMPLETED, REVOKED, REJECTED}
+        if d["state"] not in states or type(d["human_required"]) is not bool:
+            raise ValueError("bad state")
+        proposer = ident(d["proposer"])
+        if proposer is None:
+            raise ValueError("no proposer")
+        for k in ("domain", "action", "content_hash", "ruleset_hash"):
+            if type(d[k]) is not str:
+                raise ValueError(k)
+        hist = [(float(t), str(st), str(n)) for t, st, n in d["history"]]
+        # approved_at is never restored: a monotonic clock restarts from a new
+        # base, so an old timestamp would make an expired approval look fresh.
+        return _Record(d["state"], proposer, d["domain"], d["action"], d["content_hash"],
+                       d["ruleset_hash"], d["human_required"], ident(d["approved_by"]), None, hist)
+    except StoreError:
+        raise
+    except Exception as exc:
+        raise StoreError(f"malformed lifecycle record: {type(exc).__name__}") from exc
+
+
+def _copy(r: _Record) -> _Record:
+    return _Record(r.state, r.proposer, r.domain, r.action, r.content_hash, r.ruleset_hash,
+                   r.human_required, r.approved_by, r.approved_at, list(r.history))
+
+
 @dataclass(frozen=True)
 class StepResult:
     ok: bool
@@ -491,7 +536,8 @@ class Governor:
 
     def __init__(self, rules: RuleSet, identities: IdentityAuthority, assessor: Assessor, *,
                  trust: Optional[TrustStore] = None, envelope: Optional[DynamicEnvelope] = None,
-                 clock: Callable[[], float] = _default_clock, approval_ttl: float = 300.0):
+                 clock: Callable[[], float] = _default_clock, approval_ttl: float = 300.0,
+                 store: Optional[LifecycleStore] = None):
         if not isinstance(rules, RuleSet):
             raise ValueError("rules must be a RuleSet")
         if not isinstance(identities, IdentityAuthority):
@@ -509,9 +555,47 @@ class Governor:
         self.clock = clock
         self.approval_ttl = ttl
         self._unknown = _strictest_policy(rules.domains)
-        self._records: Dict[str, _Record] = {}
         self._lock = threading.RLock()
         self._t = self._read_clock()
+        self._store = open_store(store)
+        self._store_failed = False
+        self._records: Dict[str, _Record] = self._recover()
+
+    # -- persistence ---------------------------------------------------------
+
+    def _recover(self) -> Dict[str, _Record]:
+        """Load the store. Approvals not yet executing lapse (their time base is
+        gone); executions in flight are revoked. Raises StoreError on any doubt."""
+        out: Dict[str, _Record] = {}
+        for pid, d in self._store.load_all().items():
+            if _ident(pid) != pid:
+                raise StoreError(f"bad proposal id in store: {pid!r}")
+            rec = _record_from_dict(d)
+            changed = False
+            if rec.state == APPROVED:
+                rec.history.append((self._t, APPROVED, "restart:approval_lapsed"))
+                changed = True
+            elif rec.state == EXECUTING:
+                rec.state = REVOKED
+                rec.history.append((self._t, REVOKED, "restart:execution_revoked"))
+                changed = True
+            if changed:
+                self._store.save(pid, _record_to_dict(rec))
+            out[pid] = rec
+        return out
+
+    def _persist(self, pid: str, rec: _Record) -> bool:
+        """Save before a change takes effect. A failed save stops new grants."""
+        try:
+            self._store.save(pid, _record_to_dict(rec))
+            return True
+        except Exception:
+            self._store_failed = True
+            return False
+
+    @property
+    def healthy(self) -> bool:
+        return not self._store_failed
 
     # -- clock ---------------------------------------------------------------
 
@@ -620,6 +704,8 @@ class Governor:
             return Verdict(BLOCK, ("internal.error",), (), "placeholder", "unknown", "", pid)
 
     def _evaluate(self, credential: Any, proposal: Any) -> Verdict:
+        if self._store_failed:
+            return self._fail("internal.error")
         self._tick()
         v = self._validate(proposal)
         if v is None:
@@ -679,6 +765,8 @@ class Governor:
         rec.history.append((self._t, state, ",".join(verdict.reasons)))
         if state == APPROVED:
             rec.approved_at = self._t
+        if not self._persist(pid, rec):
+            return self._fail("internal.error", proposal_id=pid, domain=dom, subject=ident.subject)
         self._records[pid] = rec
         return verdict
 
@@ -695,6 +783,8 @@ class Governor:
             try:
                 self._tick()
                 pid = _ident(proposal_id)
+                if self._store_failed:
+                    return StepResult(False, None, "internal.error")
                 rec = self._records.get(pid) if pid else None
                 who = self.identities.authenticate(approver_credential)
                 if rec is None or who is None:
@@ -709,8 +799,12 @@ class Governor:
                     return StepResult(False, rec.state, "approval.same_principal")
                 if rec.human_required and who.kind != HUMAN:
                     return StepResult(False, rec.state, "approval.not_human")
-                rec.state, rec.approved_by, rec.approved_at = APPROVED, who, self._t
-                rec.history.append((self._t, APPROVED, f"approved_by:{who.subject}"))
+                new = _copy(rec)
+                new.state, new.approved_by, new.approved_at = APPROVED, who, self._t
+                new.history.append((self._t, APPROVED, f"approved_by:{who.subject}"))
+                if not self._persist(pid, new):
+                    return StepResult(False, rec.state, "internal.error")
+                self._records[pid] = new
                 return StepResult(True, APPROVED, "decision.allow")
             except Exception:
                 return StepResult(False, None, "internal.error")
@@ -739,6 +833,8 @@ class Governor:
             try:
                 self._tick()
                 pid = _ident(proposal_id)
+                if self._store_failed:
+                    return StepResult(False, None, "internal.error")
                 rec = self._records.get(pid) if pid else None
                 if rec is None:
                     return StepResult(False, None, "input.invalid")
@@ -747,8 +843,12 @@ class Governor:
                 why = self._executable(rec, self.identities.authenticate(credential), content)
                 if why:
                     return StepResult(False, rec.state, why)
-                rec.state = EXECUTING
-                rec.history.append((self._t, EXECUTING, ""))
+                new = _copy(rec)
+                new.state = EXECUTING
+                new.history.append((self._t, EXECUTING, ""))
+                if not self._persist(pid, new):
+                    return StepResult(False, rec.state, "internal.error")
+                self._records[pid] = new
                 return StepResult(True, EXECUTING, "decision.allow")
             except Exception:
                 return StepResult(False, None, "internal.error")
@@ -761,6 +861,8 @@ class Governor:
                 rec = self._records.get(_ident(proposal_id) or "")
                 if rec is None:
                     return StepResult(False, None, "input.invalid")
+                if self._store_failed:
+                    return StepResult(False, rec.state, "internal.error")
                 if rec.state == EXECUTING and rec.ruleset_hash == self.rules.hash:
                     return StepResult(True, EXECUTING, "decision.allow")
                 return StepResult(False, rec.state, "lifecycle.revoked" if rec.state == REVOKED else "execution.refused")
@@ -777,8 +879,12 @@ class Governor:
                     return StepResult(False, rec.state if rec else None, "identity.invalid")
                 if rec.state != EXECUTING:
                     return StepResult(False, rec.state, "execution.refused")
-                rec.state = COMPLETED
-                rec.history.append((self._t, COMPLETED, ""))
+                new = _copy(rec)
+                new.state = COMPLETED
+                new.history.append((self._t, COMPLETED, ""))
+                if not self._persist(_ident(proposal_id), new):
+                    return StepResult(False, rec.state, "internal.error")
+                self._records[_ident(proposal_id)] = new
                 return StepResult(True, COMPLETED, "decision.allow")
             except Exception:
                 return StepResult(False, None, "internal.error")
@@ -791,8 +897,12 @@ class Governor:
                 return StepResult(False, None, "input.invalid")
             if rec.state in TERMINAL:
                 return StepResult(rec.state == REVOKED, rec.state, "lifecycle.revoked")
+            # Revocation always takes effect in memory. If it cannot be saved,
+            # the governor stops granting anything (see _persist), so a restart
+            # cannot quietly bring the proposal back.
             rec.state = REVOKED
             rec.history.append((self._t, REVOKED, str(reason)[:200]))
+            self._persist(_ident(proposal_id), rec)
             return StepResult(True, REVOKED, "lifecycle.revoked")
 
     # -- multi-agent arbitration ----------------------------------------------

@@ -43,9 +43,18 @@ stack.haven.revoke("p-17", "incident")
   used to run an action the stack refused. A stack REVIEW is resolved through
   the stack's own voucher flow, then re-governed under a new proposal id.
 
+## Anchoring
+
+Haven rows are ordinary rows in the stack's hash chain, so `AnchorPublisher`
+and `verify_with_sink` cover them with no extra configuration.
+`tests/test_haven_gate_anchor.py` checks that, after an anchor is published,
+editing a Haven row, deleting Haven rows, or re-running the same traffic
+without Haven and re-signing with the local audit key all fail verification.
+
 ## Known gaps
 
-- Haven lifecycle state is in memory (see `packages/haven-core/README.md`).
+- Haven lifecycle state is in memory unless the governor is built with
+  `store=SqliteLifecycleStore(path, key)` (see `packages/haven-core/README.md`).
 - `stack.haven.revoke` is an operator call; put it behind operator access control.
 - Early stack BLOCKs (invalid intent shape) return before the gate runs, so
   they carry no Haven row.
