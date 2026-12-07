@@ -113,7 +113,7 @@ description).
 
 - The v3.1 module and its 79 tests (57 + 22) came from another AI assistant
   that Damien used and are Damien's design and tests.
-- The 10 ported fail-closed attacks were written by Pinky and ported to v3.1
-  by Chief of Staff.
+- The 10 ported fail-closed attacks were written by Pinky and ported to v3.1's
+  fake clock in #67/#68 (tests/test_extra_ported.py).
 - The defect findings D1 to D4, the v3.2 fixes and `test_defects.py` are
   Pinky's.
