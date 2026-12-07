@@ -29,7 +29,7 @@ mcp = ["mcp>=2"]
 where = ["src"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "governed_autonomy/tests"]
 # Put "." before hais so repo tests/ wins over any hais test package.
 pythonpath = [".", "src", "hais", "imprint/src", "haven2/src"]
 

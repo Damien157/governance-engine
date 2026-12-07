@@ -1,6 +1,6 @@
 # Testing
 
-One command runs every test file (`tests/test_*.py`, auto-discovered, via pytest) plus the sub-project folders `haven2/tests`, `imprint/tests` and `hais/hais_tests` (each its own pytest invocation), and prints a per-area summary:
+One command runs every test file (`tests/test_*.py`, auto-discovered, via pytest) plus the sub-project folders `haven2/tests`, `imprint/tests`, `hais/hais_tests` and `governed_autonomy/tests` (each its own pytest invocation), and prints a per-area summary:
 
 ```bash
 python -m venv .venv && .venv/bin/pip install -e '.[dev,mcp]'
@@ -31,7 +31,7 @@ No network and no real sends: stacks use temp audit DBs, mail goes to fake/spool
 | audit | audit projection/soak, HAIS review flag, observability, review ops/path, spectral audit |
 | control_loop_qp | CLF/CBF/QP controller, plant, simulator, OSQP engines, invariants |
 | unified_all_works | unified catalog, all-works smoke, quantum line |
-| haven2 / imprint / hais | sub-project test folders (`EXTRA_PYTEST_DIRS`); `hais_tests` ZK slow tests skip unless `ZK_RUN_SLOW=1` |
+| haven2 / imprint / hais / governed_autonomy | sub-project test folders (`EXTRA_PYTEST_DIRS`); `hais_tests` ZK slow tests skip unless `ZK_RUN_SLOW=1` |
 
 Areas are derived from file names (`AREAS` in the script). **Coverage guard:** a `tests/test_*.py` that matches no area is a coverage error: the runner exits 2 before running anything, and `tests/test_runner_coverage.py` (#25) fails with the same message. A test file therefore cannot be silently left out; add a pattern to `AREAS` when you add a file that does not fit an existing area.
 Plain `pytest` from the repo root also runs everything (paths come from `pyproject.toml`).
