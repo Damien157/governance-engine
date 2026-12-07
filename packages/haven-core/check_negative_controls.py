@@ -92,7 +92,7 @@ MUTANTS = [
      "rec.state = REVOKED\n                rec.history.append((self._t, REVOKED, \"restart:execution_revoked\"))",
      "rec.history.append((self._t, EXECUTING, \"restart:execution_revoked\"))"),
     ("failed save ignored",
-     "            self._store_failed = True\n            return False",
+     "            self._store_failed = True\n            try:\n                self._store.taint()          # the next start must not look clean\n            except Exception:\n                pass\n            return False",
      "            return True"),
     ("store failure does not stop grants",
      "        if self._store_failed:\n            return self._fail(\"internal.error\")\n        self._tick()",
@@ -103,6 +103,14 @@ MUTANTS = [
     ("malformed records accepted",
      "    except Exception as exc:\n        raise StoreError(f\"malformed lifecycle record",
      "    except Exception as exc:\n        return _Record(PROPOSED, Identity('x', 'x', AGENT), '', '', '', '', False)\n        raise StoreError(f\"malformed lifecycle record"),
+    # Review fix: revoke resurrection (finding 2)
+    ("unclean shutdown keeps pending proposals",
+     "if rec.state in (PROPOSED, APPROVED) and not clean:", "if False:"),
+    ("failed save does not taint the store",
+     "self._store.taint()          # the next start must not look clean", "pass"),
+    ("unsaved revoke reported as durable",
+     'return StepResult(False, REVOKED, "internal.error")',
+     'return StepResult(True, REVOKED, "lifecycle.revoked")'),
 ]
 
 # (name, file under src/haven_core, old, new): mutants outside core.py
@@ -112,6 +120,14 @@ FILE_MUTANTS = [
     ("store MAC ignores the proposal id", "store.py",
      'msg = json.dumps([proposal_id, data], separators=(",", ":")).encode()',
      'msg = data.encode()'),
+    ("store clean-shutdown flag ignored", "store.py",
+     'clean = head is None or head["clean"] is True', "clean = True"),
+    ("store marks clean after a lost save", "store.py",
+     "if self._loaded and not self._tainted:", "if self._loaded:"),
+    ("store head MAC not checked", "store.py",
+     "and hmac.compare_digest(self._meta_mac(data), mac)):", "):"),
+    ("store rows without a head accepted", "store.py",
+     "if head is None and rows:", "if False:"),
 ]
 
 

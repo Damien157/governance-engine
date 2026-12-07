@@ -80,11 +80,19 @@ gov = Governor(rules, ids, assessor, store=store)
 - Every lifecycle change is saved **before** it takes effect. If a save fails,
   the change does not happen and the governor stops granting anything
   (`gov.healthy` is False) until it is restarted. Revocation is the exception:
-  it always takes effect in memory, and a failed save still stops new grants.
+  it always takes effect in memory, a failed save still stops new grants, and
+  `revoke()` then returns `ok=False` (`internal.error`) so the caller knows it
+  is not durable.
+- The store keeps a signed head row with a clean-shutdown flag. `close()` sets
+  it only if no save was lost. If the last writer crashed, or any save failed
+  (including a revoke), the next start is **not clean** and every `PROPOSED`
+  or `APPROVED` proposal is revoked (`restart:unclean_shutdown`). A revoke
+  that could not be saved therefore cannot come back after a restart; the cost
+  is that pending reviews are dropped after a crash.
 - Each row is HMAC-SHA256 under the store key, bound to its proposal id. A row
   that fails its MAC or does not parse stops the governor from starting.
-- **On restart**, used proposal ids, revocations, rejections and pending reviews
-  are kept. Approvals not yet executing **lapse**, because the governor's
+- **On a clean restart**, used proposal ids, revocations, rejections and pending
+  reviews are kept. Approvals not yet executing **lapse**, because the governor's
   monotonic clock restarts from a new base and an old approval time could make
   an expired approval look fresh. Executions in flight are **revoked**.
 - Inside `GovernedStack`, the signed audit chain is the evidence; this store

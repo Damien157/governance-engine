@@ -567,14 +567,24 @@ class Governor:
 
     def _recover(self) -> Dict[str, _Record]:
         """Load the store. Approvals not yet executing lapse (their time base is
-        gone); executions in flight are revoked. Raises StoreError on any doubt."""
+        gone); executions in flight are revoked. If the store cannot show a
+        clean shutdown, pending proposals are revoked too. Raises StoreError
+        on any doubt."""
         out: Dict[str, _Record] = {}
-        for pid, d in self._store.load_all().items():
+        rows = self._store.load_all()
+        clean = getattr(self._store, "clean_start", False) is True
+        for pid, d in rows.items():
             if _ident(pid) != pid:
                 raise StoreError(f"bad proposal id in store: {pid!r}")
             rec = _record_from_dict(d)
             changed = False
-            if rec.state == APPROVED:
+            if rec.state in (PROPOSED, APPROVED) and not clean:
+                # The last writer crashed or lost a save (e.g. a revoke whose
+                # save failed): this row may be older than the truth. Drop it.
+                rec.state = REVOKED
+                rec.history.append((self._t, REVOKED, "restart:unclean_shutdown"))
+                changed = True
+            elif rec.state == APPROVED:
                 rec.history.append((self._t, APPROVED, "restart:approval_lapsed"))
                 changed = True
             elif rec.state == EXECUTING:
@@ -593,6 +603,10 @@ class Governor:
             return True
         except Exception:
             self._store_failed = True
+            try:
+                self._store.taint()          # the next start must not look clean
+            except Exception:
+                pass
             return False
 
     @property
@@ -911,11 +925,14 @@ class Governor:
             if rec.state in TERMINAL:
                 return StepResult(rec.state == REVOKED, rec.state, "lifecycle.revoked")
             # Revocation always takes effect in memory. If it cannot be saved,
-            # the governor stops granting anything (see _persist), so a restart
-            # cannot quietly bring the proposal back.
+            # the governor stops granting anything (see _persist) and the store
+            # is tainted, so the next start is not clean and every pending
+            # proposal in it is revoked (see _recover). The caller is told the
+            # revoke is not durable (ok=False).
             rec.state = REVOKED
             rec.history.append((self._t, REVOKED, str(reason)[:200]))
-            self._persist(_ident(proposal_id), rec)
+            if not self._persist(_ident(proposal_id), rec):
+                return StepResult(False, REVOKED, "internal.error")
             return StepResult(True, REVOKED, "lifecycle.revoked")
 
     # -- multi-agent arbitration ----------------------------------------------

@@ -181,8 +181,84 @@ def test_revoke_takes_effect_even_if_save_fails():
     gov.evaluate(a1, P("p1"))
     gov.begin_execution("p1", a1, {"to": "w1"})
     st.fail = True
-    assert gov.revoke("p1", "incident").ok
+    r = gov.revoke("p1", "incident")
+    # In effect at once, but reported as not durable.
+    assert not r.ok and r.state == "REVOKED" and r.reason == "internal.error"
     assert not gov.checkpoint("p1").ok and not gov.healthy
+
+
+def test_revoke_whose_save_failed_does_not_come_back_after_restart(box):
+    """Review fix (finding 2): the row stayed PROPOSED, so after a restart a
+    human could approve it and begin_execution succeeded."""
+    box.trust.set("agent-1", 0.1)
+    assert box.gov.evaluate(box.a1, P("p1")).decision == REVIEW
+    real = box.store.save
+
+    def broken(*a, **k):
+        raise StoreError("disk full")
+    box.store.save = broken
+    r = box.gov.revoke("p1", "incident")
+    assert not r.ok and box.gov.state("p1") == "REVOKED"
+    assert not box.gov.approve("p1", box.human).ok              # this process
+    box.store.save = real
+    box.restart()
+    assert box.gov.state("p1") == "REVOKED"
+    assert not box.gov.approve("p1", box.human).ok              # after restart
+    assert not box.gov.begin_execution("p1", box.a1, {"to": "w1"}).ok
+
+
+def test_save_failure_inside_the_store_also_taints_it(box):
+    box.trust.set("agent-1", 0.1)
+    box.gov.evaluate(box.a1, P("p1"))
+    con = box.store._con
+
+    class Boom:
+        def execute(self, *a, **k):
+            raise sqlite3.OperationalError("disk I/O error")
+    box.store._con = Boom()
+    assert not box.gov.revoke("p1", "incident").ok
+    box.store._con = con
+    box.restart()
+    assert box.gov.state("p1") == "REVOKED"
+    assert not box.gov.approve("p1", box.human).ok
+
+
+def test_crash_without_clean_close_drops_pending_proposals(box):
+    """No clean-shutdown mark: a pending proposal may be older than the truth."""
+    box.trust.set("agent-1", 0.1)
+    box.gov.evaluate(box.a1, P("p1"))
+    box.store._con.close()                  # process dies: no clean close
+    box.store._lockfile.close()
+    box.store = None
+    box.restart()
+    assert box.gov.state("p1") == "REVOKED"
+    assert box.gov._records["p1"].history[-1][2] == "restart:unclean_shutdown"
+    assert not box.gov.approve("p1", box.human).ok
+
+
+def test_store_with_rows_but_no_head_refuses_to_start(box):
+    box.gov.evaluate(box.a1, P("p1"))
+    box.store.close()
+    con = sqlite3.connect(box.path)
+    con.execute("DELETE FROM haven_meta")
+    con.commit()
+    con.close()
+    box.store = None
+    with pytest.raises(StoreError):
+        box.restart()
+
+
+def test_forged_clean_head_refuses_to_start(box):
+    box.gov.evaluate(box.a1, P("p1"))
+    box.store._con.close()
+    box.store._lockfile.close()
+    box.store = None
+    con = sqlite3.connect(box.path)
+    con.execute("UPDATE haven_meta SET data = replace(data, 'false', 'true')")
+    con.commit()
+    con.close()
+    with pytest.raises(StoreError):
+        box.restart()
 
 
 def test_store_key_must_be_long(tmp_path):
