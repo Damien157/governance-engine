@@ -471,6 +471,7 @@ class _Record:
     approved_by: Optional[Identity] = None
     approved_at: Optional[float] = None
     history: List[Tuple[float, str, str]] = field(default_factory=list)
+    verdict: Optional["Verdict"] = None   # the exact Verdict object this governor issued
 
 
 def _record_to_dict(r: _Record) -> Dict[str, Any]:
@@ -513,7 +514,7 @@ def _record_from_dict(d: Any) -> _Record:
 
 def _copy(r: _Record) -> _Record:
     return _Record(r.state, r.proposer, r.domain, r.action, r.content_hash, r.ruleset_hash,
-                   r.human_required, r.approved_by, r.approved_at, list(r.history))
+                   r.human_required, r.approved_by, r.approved_at, list(r.history), r.verdict)
 
 
 @dataclass(frozen=True)
@@ -778,6 +779,7 @@ class Governor:
             rec.approved_at = self._t
         if not self._persist(pid, rec):
             return self._fail("internal.error", proposal_id=pid, domain=dom, subject=ident.subject)
+        rec.verdict = verdict
         self._records[pid] = rec
         return verdict
 
@@ -920,10 +922,11 @@ class Governor:
 
     def arbitrate(self, verdicts: Iterable[Any]) -> Verdict:
         """Combine several agents' verdicts on one action: the strictest wins."""
-        try:
-            return self._arbitrate(verdicts)
-        except Exception:
-            return self._last_resort(None)
+        with self._lock:
+            try:
+                return self._arbitrate(verdicts)
+            except Exception:
+                return self._last_resort(None)
 
     def _arbitrate(self, verdicts: Iterable[Any]) -> Verdict:
         try:
@@ -934,6 +937,13 @@ class Governor:
             return self._fail("arbitration.empty")
         if any(v.ruleset_hash != self.rules.hash for v in vs):
             return self._fail("arbitration.ruleset_mismatch")
+        # Only verdicts this governor issued count: a Verdict is a public class,
+        # so anyone can build Verdict(ALLOW, ...) with the (public) rule-set hash.
+        recs = [self._records.get(v.proposal_id) if type(v.proposal_id) is str else None for v in vs]
+        if any(r is None or r.verdict is not v for r, v in zip(recs, vs)):
+            return self._fail("input.invalid")
+        if any(r.state == REVOKED for r in recs):
+            return self._fail("lifecycle.revoked")
         fired = [(v.decision, r) for v in vs for r in v.reasons]
         out = self._verdict(fired)
         return out if out.decision == strictest(v.decision for v in vs) else self._fail("internal.error")

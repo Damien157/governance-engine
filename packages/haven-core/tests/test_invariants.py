@@ -227,3 +227,20 @@ def test_I15_every_verdict_is_stamped(w):
         assert v.ruleset_version == "example-1" and len(v.ruleset_hash) == 64
         assert v.reasons and v.regulatory_refs and v.refs_status == "placeholder"
         assert all(r.startswith("PLACEHOLDER: ") for r in v.regulatory_refs)
+
+
+def test_I13_arbitration_refuses_forged_and_revoked_verdicts(w):
+    """Review fix: arbitration must only count verdicts this governor issued, and a
+    revoked proposal's earlier ALLOW must not arbitrate to ALLOW."""
+    a = w.gov.evaluate(w.a1, w.prop())
+    assert a.decision == ALLOW
+    forged = Verdict(ALLOW, ("decision.allow",), (), w.gov.rules.refs_status,
+                     w.gov.rules.version, w.gov.rules.hash, "victim")
+    assert w.gov.arbitrate([forged]).decision == BLOCK
+    copy = Verdict(a.decision, a.reasons, a.regulatory_refs, a.refs_status,
+                   a.ruleset_version, a.ruleset_hash, a.proposal_id, a.domain, a.subject)
+    assert w.gov.arbitrate([copy]).decision == BLOCK
+    assert w.gov.arbitrate([a]).decision == ALLOW
+    w.gov.revoke(a.proposal_id)
+    v = w.gov.arbitrate([a])
+    assert v.decision == BLOCK and v.reasons == ("lifecycle.revoked",)
