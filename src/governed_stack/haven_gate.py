@@ -25,8 +25,21 @@ id the chain shows revoked or used stays revoked whatever the store says, and
 a durable store that is behind the chain (rolled back) or is not the store the
 chain last used (replaced) halts the governor. One lifecycle store per audit
 chain. This relies on the audit chain itself not being rolled back: the local
-signed head anchor (verify_chain) catches that on this box; the off-box
-AnchorPublisher / verify_with_sink check is not run here.
+signed head anchor (verify_chain) catches that on this box. If an off-box
+anchor is configured on the governor (governor.offbox_anchor, see
+haven_anchor.OffboxAnchorCheck), the gate then runs main's verify_with_sink
+(plus the Rekor rollback reference and the high-water mark if given) BEFORE
+replaying, and halts the governor (reason "anchor:...") if the off-box anchor
+is ahead of or not on the local chain, an anchor or receipt fails, or the
+high-water mark went backwards. No off-box anchor configured: status
+"unanchored". An unreachable sink halts unless on_unreachable="continue".
+
+Direct governor mutations: once attached, the governor's mutating methods
+(approve, begin_execution, complete, revoke, rotate_rules) called on the
+governor object itself are routed through the gate, so they are logged like
+stack.haven.<step>. evaluate, replay_chain, replay_rule_manifests and
+mark_rules_anchored called directly halt the governor
+("direct_governor_mutation:<name>") and do nothing.
 
 Rule manifests (rule-set history): every rule change is logged as a
 result="haven_rules" row carrying the full manifest (version, hash, prev_hash
@@ -52,6 +65,7 @@ Usage:
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from typing import Any, Dict, Mapping, Optional
 
@@ -69,6 +83,9 @@ class HavenGate:
         self._hc = haven_core
         self.governor = governor
         self.stack = stack
+        self._gate_calls = threading.local()
+        self.offbox_anchor_status: Dict[str, Any] = {"status": "unchecked", "reasons": []}
+        self._guard_governor(governor)
         self.engine_version = f"{ENGINE_VERSION_PREFIX} {haven_core.__version__}"
         self._replay_from_chain()
 
@@ -87,8 +104,11 @@ class HavenGate:
                 "WHERE result IN ('haven_gate', 'haven_lifecycle', 'haven_rules') "
                 "ORDER BY timestamp ASC, rowid ASC").fetchall()
             parsed = [(r[0], json.loads(r[1])) for r in rows]
-            self.governor.replay_chain([m for res, m in parsed if res != "haven_rules"])
-            new = self.governor.replay_rule_manifests([m for res, m in parsed if res == "haven_rules"])
+            if not self._check_offbox_anchor(storage):
+                return                                   # governor already halted
+            self._orig("replay_chain")([m for res, m in parsed if res != "haven_rules"])
+            new = self._orig("replay_rule_manifests")(
+                                      [m for res, m in parsed if res == "haven_rules"])
             if new is None:
                 return                                   # governor already halted
             for m in new:
@@ -97,6 +117,20 @@ class HavenGate:
                     return
         except Exception:
             self.governor.halt("chain_replay_error")
+
+    def _check_offbox_anchor(self, storage: Any) -> bool:
+        """Compare the local chain with the newest off-box anchor before the
+        replay. Returns False after halting the governor."""
+        from .haven_anchor import check_offbox_anchor
+
+        cfg = getattr(self.governor, "offbox_anchor", None)
+        res = check_offbox_anchor(cfg, storage)
+        self.offbox_anchor_status = res
+        if res.get("status") == "halt":
+            reasons = res.get("reasons") or ["anchor:check_error"]
+            self.governor.halt(",".join(reasons)[:200])
+            return False
+        return True
 
     def _log_manifest(self, manifest: Any, why: str) -> bool:
         try:
@@ -137,7 +171,7 @@ class HavenGate:
     def _revoke_quietly(self, pid: Optional[str], why: str) -> None:
         try:
             if pid and self.governor.state(pid) not in (None, *self._hc.TERMINAL):
-                self.governor.revoke(pid, why)
+                self._orig("revoke")(pid, why)
         except Exception:
             pass
 
@@ -154,7 +188,7 @@ class HavenGate:
             pid = pid_in if isinstance(pid_in, str) and pid_in.strip() else f"stack-{uuid.uuid4()}"
             action = intent.get("action") if isinstance(intent, Mapping) else None
             proposal = self._hc.Proposal(pid, h.get("domain"), action, self.content_for(intent))
-            v = self.governor.evaluate(h.get("credential"), proposal)
+            v = self._orig("evaluate")(h.get("credential"), proposal)
             pid = v.proposal_id or pid.strip().lower()
             final = tighten(stack_decision, v.decision)
 
@@ -247,11 +281,11 @@ class HavenGate:
 
     def approve(self, proposal_id: Any, approver_credential: Any) -> Dict[str, Any]:
         return self._step("approve", proposal_id,
-                          lambda: self.governor.approve(proposal_id, approver_credential), must_log=True)
+                          lambda: self._orig("approve")(proposal_id, approver_credential), must_log=True)
 
     def begin_execution(self, proposal_id: Any, credential: Any, content: Any) -> Dict[str, Any]:
         return self._step("begin_execution", proposal_id,
-                          lambda: self.governor.begin_execution(proposal_id, credential, content),
+                          lambda: self._orig("begin_execution")(proposal_id, credential, content),
                           must_log=True)
 
     def checkpoint(self, proposal_id: Any) -> Dict[str, Any]:
@@ -264,7 +298,7 @@ class HavenGate:
 
     def complete(self, proposal_id: Any, credential: Any) -> Dict[str, Any]:
         return self._step("complete", proposal_id,
-                          lambda: self.governor.complete(proposal_id, credential), must_log=False)
+                          lambda: self._orig("complete")(proposal_id, credential), must_log=False)
 
     def rotate_rules(self, new_rules: Any) -> Dict[str, Any]:
         """Tighten-only rule rotation, recorded in the signed chain with the old
@@ -278,7 +312,7 @@ class HavenGate:
             before = self.governor.rule_manifest.hash
         except Exception:
             before = None
-        result = self._step("rotate_rules", None, lambda: self.governor.rotate_rules(new_rules),
+        result = self._step("rotate_rules", None, lambda: self._orig("rotate_rules")(new_rules),
                             must_log=False, extra=prev)
         try:
             m = self.governor.rule_manifest
@@ -299,7 +333,7 @@ class HavenGate:
             entry_id = self._log(summary={"haven_rules": "proof", "hash": manifest_hash, "receipt": receipt},
                                  decision=ALLOW, result="haven_rules",
                                  reasons=["haven_rules:proof"], risk=0.0)
-            self.governor.mark_rules_anchored(manifest_hash, receipt)
+            self._orig("mark_rules_anchored")(manifest_hash, receipt)
             return {"ok": True, "audit_entry_id": entry_id,
                     "rules_anchored": self.governor.rules_anchored}
         except Exception as exc:
@@ -321,7 +355,63 @@ class HavenGate:
 
     def revoke(self, proposal_id: Any, reason: str = "") -> Dict[str, Any]:
         return self._step("revoke", proposal_id,
-                          lambda: self.governor.revoke(proposal_id, reason), must_log=False)
+                          lambda: self._orig("revoke")(proposal_id, reason), must_log=False)
+
+    # -- direct governor mutations ------------------------------------------
+
+    # Routed through the gate (logged): lifecycle steps and rule rotation.
+    _ROUTED = ("approve", "begin_execution", "complete", "revoke", "rotate_rules")
+    # Refused and halts the governor: proposals, replays and anchoring flags.
+    _REFUSED = ("evaluate", "replay_chain", "replay_rule_manifests", "mark_rules_anchored")
+
+    def _orig(self, name: str):
+        """The governor's own (unwrapped) method."""
+        orig = self._governor_originals.get(name)
+        return orig if orig is not None else getattr(self.governor, name)
+
+    def _guard_governor(self, governor: Any) -> None:
+        self._governor_originals: Dict[str, Any] = {}
+        if not isinstance(governor, self._hc.Governor):
+            return
+        for name in self._ROUTED + self._REFUSED:
+            orig = getattr(governor, name, None)
+            if orig is None or getattr(orig, "__haven_gate_guard__", False):
+                continue
+            self._governor_originals[name] = orig
+            setattr(governor, name, self._make_guard(name, orig, name in self._ROUTED))
+
+    def _make_guard(self, name: str, orig: Any, routed: bool):
+        gate = self
+
+        def guarded(*args: Any, **kwargs: Any):
+            if getattr(gate._gate_calls, "inside", False):
+                return orig(*args, **kwargs)
+            if routed:
+                return gate._route_direct(name, orig, *args, **kwargs)
+            gate._orig("halt")(f"direct_governor_mutation:{name}")
+            if name == "evaluate":
+                return orig(*args, **kwargs)      # halted: BLOCK internal.error
+            if name == "replay_chain":
+                return False
+            return None
+
+        guarded.__haven_gate_guard__ = True  # type: ignore[attr-defined]
+        return guarded
+
+    def _route_direct(self, name: str, orig: Any, *args: Any, **kwargs: Any) -> Any:
+        """A direct governor.<step>() goes through the gate's logged step."""
+        self._gate_calls.inside = True
+        try:
+            out = getattr(HavenGate, name)(self, *args, **kwargs)
+        except Exception:
+            self._orig("halt")(f"direct_governor_mutation_unlogged:{name}")
+            return self._hc.StepResult(False, None, "internal.error")
+        finally:
+            self._gate_calls.inside = False
+        if not isinstance(out, Mapping):
+            self._orig("halt")(f"direct_governor_mutation_unlogged:{name}")
+            return self._hc.StepResult(False, None, "internal.error")
+        return self._hc.StepResult(out.get("ok") is True, out.get("state"), str(out.get("reason")))
 
 
 def rekor_rule_proof_verifier(anchor_public_pem: bytes, rekor_public_pem: Optional[bytes] = None):
