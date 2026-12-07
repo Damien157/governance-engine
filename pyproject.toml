@@ -31,7 +31,7 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests", "governed_autonomy/tests"]
 # Put "." before hais so repo tests/ wins over any hais test package.
-pythonpath = [".", "src", "hais", "imprint/src", "haven2/src"]
+pythonpath = [".", "src", "hais", "imprint/src", "haven2/src", "packages/haven-core/src"]
 
 # Sketch packages live at repo root; importable via ensure_import_paths / PYTHONPATH="." .
 # Optional install mapping (does not remove src packages):
