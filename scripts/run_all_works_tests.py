@@ -38,6 +38,8 @@ ROOT = Path(__file__).resolve().parents[1]
 AREAS: list[tuple[str, str]] = [
     # Mathematics suite (docs/MATH_TESTS.md); listed first so it wins over the generic patterns below.
     ("mathematics", r"test_math_(?!cores)"),
+    # Meta layers: collapse analytics + governance topology (docs/META_LAYERS.md).
+    ("meta_layers", r"test_meta_"),
     # Cross-gate invariant/property suite (bio policy, connectors, bus).
     ("governance_invariants", r"advanced_properties"),
     ("sealed_mail", r"sealed_mail"),
