@@ -200,3 +200,17 @@ def test_new_ruleset_invalidates_old_approvals(w):
     w.gov.evaluate(w.a1, p)
     w.gov.rules = example_ruleset("example-2")    # an operator swapped rules in place
     assert w.gov.begin_execution(p.proposal_id, w.a1, p.content).reason == "execution.refused"
+
+
+def test_unknown_domain_policy_follows_a_swapped_rule_set(w):
+    """Review fix: after an in-place rule swap, unknown domains must be held to the
+    strictest limits of the NEW rule set, not the one the governor was built with."""
+    import dataclasses
+    strict = example_ruleset("example-strict")
+    strict = type(strict)("example-strict",
+                          tuple(dataclasses.replace(d, max_risk=0.001) for d in strict.domains),
+                          trace=strict.trace)
+    w.gov.rules = strict
+    w.gov.assessor = lambda p, i: Assessment(risk=0.01, legality=1.0, safety=1.0, confidence=1.0)
+    v = w.gov.evaluate(w.a1, w.prop(domain="not-a-domain"))
+    assert v.decision == BLOCK and "risk.max" in v.reasons

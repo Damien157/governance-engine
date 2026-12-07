@@ -555,6 +555,7 @@ class Governor:
         self.clock = clock
         self.approval_ttl = ttl
         self._unknown = _strictest_policy(rules.domains)
+        self._unknown_for = rules.hash             # the rule set _unknown was built from
         self._lock = threading.RLock()
         self._t = self._read_clock()
         self._store = open_store(store)
@@ -657,8 +658,14 @@ class Governor:
         return ident if ident is not None and ident.kind == AGENT else None
 
     def _policy(self, domain: str) -> Tuple[DomainPolicy, bool]:
-        p = self.rules.domain(domain)
-        return (p, True) if p is not None else (self._unknown, False)
+        rules = self.rules
+        p = rules.domain(domain)
+        if p is not None:
+            return p, True
+        if self._unknown_for != rules.hash:        # rules swapped in place: rebuild
+            self._unknown = _strictest_policy(rules.domains)
+            self._unknown_for = rules.hash
+        return self._unknown, False
 
     def _trust(self, ident: Identity) -> float:
         v = _unit(self.trust.get(ident.subject))
