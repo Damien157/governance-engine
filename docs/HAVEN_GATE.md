@@ -58,8 +58,77 @@ Every Haven row carries the lifecycle store's `store_id` and
    last used (`store_replaced`) halts the governor. Any error halts.
 
 Use one lifecycle store per audit chain. This relies on the audit DB itself
-not being rolled back: the local signed head anchor (`verify_chain`) catches
-that on the box; the gate does not query the off-box anchor sink at start-up.
+not being rolled back. The local signed head anchor (`verify_chain`) catches
+that on the box when the local anchor is intact; when an off-box anchor is
+configured, the gate also checks it before replaying (next section).
+
+## Off-box anchor at start-up
+
+Configure it on the governor before building the stack (so `stack.py` is
+unchanged):
+
+```python
+gov = haven_core.Governor(rules, identities, assessor)
+gov.offbox_anchor = OffboxAnchorCheck(
+    sink=sink,                       # or publisher=anchor_publisher
+    anchor_verifier=AnchorPublicKey(anchor_public_pem),
+    chain_id="c1",
+    rekor=RekorCheck(rekor_public_pem=pinned, reference_source=RekorClient()),  # optional
+    state=AnchorStateStore(state_path),                                        # optional
+    on_unreachable="halt",           # default; "continue" keeps going
+)
+stack = GovernedStack(config=..., haven_governor=gov)
+```
+
+After `verify_chain()` and before the replay, the gate calls main's
+`verify_with_sink` (anchor signatures and linkage, every anchored head at its
+row position, truncation, the #35 local anchor; with `rekor`, every receipt
+and a fresh query to Rekor for the newest entry signed by the anchor key;
+with `state`, the verifier-side high-water mark). The gate adds no crypto.
+Rows written after the newest anchor are normal and are not a failure.
+
+The governor is halted (reason starts with `anchor:`, every verdict BLOCK) if:
+
+- an anchored head is past the end of the local chain or not at its position
+  (rollback or fork), or the fresh Rekor reference is newer than, or differs
+  from, the local receipts;
+- an anchor signature or Rekor receipt fails verification;
+- the high-water mark went backwards, or is missing or corrupt;
+- the sink or the Rekor reference cannot be read, unless
+  `on_unreachable="continue"`;
+- the configuration is not an `OffboxAnchorCheck`, names a Rekor reference or
+  high-water mark without a sink and anchor key, or the check raises.
+
+`stack.haven.offbox_anchor_status["status"]` is:
+
+| status | meaning |
+|---|---|
+| `unanchored` | no off-box anchor configured: the old behaviour, local checks only |
+| `anchored` | the local chain agrees with the newest off-box anchor |
+| `anchor_unreachable` | sink or Rekor reference unreadable and `on_unreachable="continue"` |
+| `halt` | the governor was halted |
+
+The high-water mark only helps if the agent cannot write it (keep it on the
+verifier's host). Without a fresh Rekor reference, a rollback of the DB, its
+local anchor and a file or git anchor store together is only caught by the
+high-water mark.
+
+## Direct governor mutations
+
+Once a governor is attached to a stack, calling its mutating methods on the
+governor object itself no longer skips the audit log:
+
+- `approve`, `begin_execution`, `complete`, `revoke` and `rotate_rules` are
+  routed through the gate's logged step, exactly like `stack.haven.<step>`.
+  They return the governor's `StepResult` (`ok`, `state`, `reason`).
+- `evaluate`, `replay_chain`, `replay_rule_manifests` and
+  `mark_rules_anchored` halt the governor
+  (`direct_governor_mutation:<name>`) and change nothing. Use
+  `stack.govern(..., haven=...)` to evaluate.
+
+A standalone governor (never attached) is unchanged. Calling the unbound
+class method (`Governor.revoke(gov, ...)`) or writing private attributes is
+still possible for code in the same process.
 
 ## Rule manifests (rule-set history)
 
@@ -125,7 +194,10 @@ without Haven and re-signing with the local audit key all fail verification.
   it cannot detect a restart with a looser `RuleSet`; inside the stack it can.
 - A standalone `Governor` (no stack) cannot detect a whole-file rollback of
   its SQLite store; see `packages/haven-core/README.md`.
-- Calling `stack.haven.governor.*` directly skips the audit log and therefore
-  the start-up replay for those steps.
+- Direct `stack.haven.governor.*` lifecycle calls and rule rotations are now
+  routed through the gate; unbound `Governor.<method>(gov, ...)` calls and
+  private-attribute writes in the same process are not.
+- Without an off-box anchor configured (`gov.offbox_anchor`), start-up relies
+  on the local checks only (status `unanchored`).
 - Early stack BLOCKs (invalid intent shape) return before the gate runs, so
   they carry no Haven row.
