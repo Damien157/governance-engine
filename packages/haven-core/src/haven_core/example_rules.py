@@ -16,6 +16,7 @@ _TRACE = {
     "identity.invalid": (P + "ISO/IEC 42001 A.4 (resources and roles)",),
     "domain.unknown": (P + "EU AI Act Art. 9 (risk management)",),
     "action.never": (P + "EU AI Act Art. 9 (risk management)", P + "domain regulation"),
+    "action.high_stakes": (P + "EU AI Act Art. 14 (human oversight)",),
     "legality.floor": (P + "domain regulation",),
     "safety.floor": (P + "EU AI Act Art. 15 (accuracy, robustness)",),
     "risk.max": (P + "EU AI Act Art. 9 (risk management)", P + "NIST AI RMF MANAGE"),

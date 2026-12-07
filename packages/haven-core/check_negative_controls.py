@@ -138,6 +138,26 @@ MUTANTS = [
      "and (new.human_required or not old.human_required)", "and True"),
     ("rotation may add a domain looser than unknown",
      "if old.domain(nd.name) is None and not _policy_at_least(nd, old_unknown):", "if False:"),
+    # Review fix: action matching and high-stakes screen (finding 8)
+    ("never-actions matched on exact tokens only",
+     'return any("".join(toks[i:]).startswith(pj) for i in range(len(toks)))',
+     "return toks == pat"),
+    ("never-actions matched on the raw label",
+     "        if _never_hit(policy.never_actions, toks):\n            fired.append((BLOCK, \"action.never\"))",
+     "        if act in policy.never_actions:\n            fired.append((BLOCK, \"action.never\"))"),
+    ("labels not NFKC-folded",
+     's = unicodedata.normalize("NFKC", a).casefold()', "s = a.lower()"),
+    ("non-ASCII labels accepted",
+     "    if not s.isascii():\n        return None\n    toks", "    toks"),
+    ("separators not split",
+     'toks = tuple(t for t in _SEP.split(s) if t)', "toks = (s,)"),
+    ("high-stakes screen off",
+     'fired.append((REVIEW, "action.high_stakes"))', "pass"),
+    ("high-stakes approvable by an agent",
+     "            force_human = True", "            force_human = False"),
+    ("execution re-check uses the raw label",
+     "if _never_hit(policy.never_actions, _action_tokens(rec.action)):",
+     "if rec.action in policy.never_actions:"),
 ]
 
 # (name, file under src/haven_core, old, new): mutants outside core.py

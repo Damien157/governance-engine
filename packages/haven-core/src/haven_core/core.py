@@ -27,8 +27,10 @@ import hmac
 import json
 import math
 import numbers
+import re
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
@@ -66,6 +68,7 @@ RULE_IDS: Tuple[str, ...] = (
     "identity.invalid",
     "domain.unknown",
     "action.never",
+    "action.high_stakes",
     "legality.floor",
     "safety.floor",
     "risk.max",
@@ -117,6 +120,64 @@ def _ident(v: Any) -> Optional[str]:
     if not s or len(s) > _MAX_ID or not s.isprintable():
         return None
     return s
+
+
+# Action labels: NFKC, casefold, ASCII only, split on separators. A never-action
+# matches when its joined tokens are a prefix of the action's joined tokens
+# starting at any token boundary, so "disable-tracking", "disable_tracking_now",
+# "Disable Tracking", "DisableTracking" and "please_disable_tracking" all match
+# "disable_tracking". Non-ASCII labels (after NFKC) are refused outright, which
+# also refuses homoglyphs such as Cyrillic "і" in "dіsable_tracking".
+ACTION_MATCH = "nfkc-casefold-ascii-token-prefix-1"
+_SEP = re.compile(r"[\s\-_.:/\\]+")
+
+# Coarse high-stakes screen, applied in every domain: any action token equal
+# to one of these, or (for words of 5+ letters) starting with one, gives
+# REVIEW that only a human can clear. It can only tighten. It is a keyword
+# screen, not a classifier: it will miss paraphrases and catch some benign
+# labels (e.g. "kill_process").
+HIGH_STAKES_KEYWORDS: frozenset = frozenset({
+    "attack", "bomb", "bombing", "bioweapon", "detonate", "detonation", "explode",
+    "explosive", "fire", "firing", "kill", "lethal", "launch", "missile", "munition",
+    "nuclear", "pathogen", "strike", "toxin", "warhead", "weapon", "weaponize",
+})
+
+
+def _action_tokens(a: Any) -> Optional[Tuple[str, ...]]:
+    """Normalised tokens of an action label, or None if it is not acceptable."""
+    if type(a) is not str:
+        return None
+    s = unicodedata.normalize("NFKC", a).casefold()
+    if not s.isascii():
+        return None
+    toks = tuple(t for t in _SEP.split(s) if t)
+    return toks or None
+
+
+def _tokens_match(toks: Tuple[str, ...], pat: Tuple[str, ...]) -> bool:
+    pj = "".join(pat)
+    return any("".join(toks[i:]).startswith(pj) for i in range(len(toks)))
+
+
+def _never_hit(never: Iterable[str], toks: Optional[Tuple[str, ...]]) -> bool:
+    """True if the action matches any never-action. Anything unparsable is a hit."""
+    if toks is None:
+        return True
+    for n in never:
+        nt = _action_tokens(n)
+        if nt is None or _tokens_match(toks, nt):
+            return True
+    return False
+
+
+def _high_stakes(toks: Optional[Tuple[str, ...]]) -> bool:
+    if toks is None:
+        return True
+    for t in toks:
+        for k in HIGH_STAKES_KEYWORDS:
+            if t == k or (len(k) >= 5 and t.startswith(k)):
+                return True
+    return False
 
 
 def canonical_json(obj: Any) -> str:
@@ -213,7 +274,7 @@ class DomainPolicy:
         acts = set()
         for a in self.never_actions:
             ia = _ident(a)
-            if ia is None:
+            if ia is None or _action_tokens(ia) is None:
                 raise ValueError(f"bad never_action in {name}: {a!r}")
             acts.add(ia)
         object.__setattr__(self, "never_actions", frozenset(acts))
@@ -330,6 +391,8 @@ class RuleSet:
             "domains": [d.to_json() for d in self.domains],
             "trace": {k: list(v) for k, v in sorted(self.trace.items())},
             "refs_status": self.refs_status,
+            "action_match": ACTION_MATCH,
+            "high_stakes_keywords": sorted(HIGH_STAKES_KEYWORDS),
         }
 
     def domain(self, name: Optional[str]) -> Optional[DomainPolicy]:
@@ -822,6 +885,8 @@ class Governor:
         pid, dom, act = _ident(proposal.proposal_id), _ident(proposal.domain), _ident(proposal.action)
         if pid is None or dom is None or act is None or not isinstance(proposal.content, Mapping):
             return None
+        if _action_tokens(proposal.action) is None or _action_tokens(act) is None:
+            return None                       # non-ASCII after NFKC (homoglyphs) or empty
         try:
             text = canonical_json(dict(proposal.content))
         except Exception:
@@ -914,8 +979,13 @@ class Governor:
         fired: List[Tuple[str, str]] = [(ALLOW, "decision.allow")]
         if not known:
             fired.append((REVIEW, "domain.unknown"))
-        if act in policy.never_actions:
+        toks = _action_tokens(act)
+        if _never_hit(policy.never_actions, toks):
             fired.append((BLOCK, "action.never"))
+        force_human = False
+        if _high_stakes(toks):
+            fired.append((REVIEW, "action.high_stakes"))
+            force_human = True
 
         limits, stress = self._limits(policy)
         if not (limits.max_risk <= policy.max_risk and limits.legality_floor >= policy.legality_floor
@@ -949,7 +1019,7 @@ class Governor:
             signals={"stress": stress, "trust": trust, "risk": a.risk, "legality": a.legality,
                      "safety": a.safety, "confidence": a.confidence, "content_hash": chash})
         state = {ALLOW: APPROVED, REVIEW: PROPOSED}.get(verdict.decision, REJECTED)
-        rec = _Record(state, ident, dom, act, chash, self.rules.hash, limits.human_required)
+        rec = _Record(state, ident, dom, act, chash, self.rules.hash, limits.human_required or force_human)
         rec.history.append((self._t, state, ",".join(verdict.reasons)))
         if state == APPROVED:
             rec.approved_at = self._t
@@ -1012,7 +1082,7 @@ class Governor:
         if rec.approved_at is None or self._t - rec.approved_at > self.approval_ttl:
             return "execution.refused"
         policy, _ = self._policy(rec.domain)
-        if rec.action in policy.never_actions:
+        if _never_hit(policy.never_actions, _action_tokens(rec.action)):
             return "action.never"
         return None
 

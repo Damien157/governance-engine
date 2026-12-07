@@ -62,6 +62,20 @@ is yours: a model, a rules engine or a person. It must not be the proposing agen
   calls never raise; they refuse.
 - **Domain and action names are normalised** (case, surrounding spaces), so
   `" OVERRIDE_SCRAM"` is still a never-action.
+- **Never-actions match on normalised tokens.** Action labels are NFKC-folded
+  and casefolded, then split on separators (space, `-`, `_`, `.`, `:`, `/`).
+  A never-action matches if its joined tokens are a prefix of the action's
+  joined tokens from any token boundary: `disable-tracking`,
+  `disable_tracking_now`, `Disable Tracking`, `DisableTracking` and
+  `please_disable_tracking` all match `disable_tracking`. This can over-match
+  (tighten only). Labels that are not ASCII after NFKC are refused
+  (`input.invalid`), which also refuses homoglyphs such as Cyrillic `і`.
+- **High-stakes keyword screen** (`HIGH_STAKES_KEYWORDS`, every domain): an
+  action token such as `launch`, `strike`, `fire`, `weapon`, `missile`,
+  `detonate` or `pathogen` gives REVIEW (`action.high_stakes`) that only a human
+  can clear. It is a coarse keyword screen, not a classifier: it misses
+  paraphrases and catches some benign labels (`kill_process`). The matching
+  scheme and keyword list are part of the rule-set hash.
 - **Unknown domains** are held to every domain's never-list and the strictest
   limit of every domain, take the highest stress of any domain, and always
   need review.
