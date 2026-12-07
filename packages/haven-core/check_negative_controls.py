@@ -1,0 +1,130 @@
+"""Negative controls: the suite must FAIL on every deliberately broken governor.
+
+Each mutant is core.py with one safety property broken. If the suite passes on
+any of them, the suite has a gap: this script exits 1 and names it.
+A mutant that does not compile, or whose anchor text is not found exactly
+once, is an error, not a kill.
+
+Run:  python check_negative_controls.py
+"""
+from __future__ import annotations
+
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent
+CORE = ROOT / "src" / "haven_core" / "core.py"
+REAL = CORE.read_text()
+
+MUTANTS = [
+    ("strictest picks the most lenient",
+     "if out is None or SEVERITY[d] > SEVERITY[out]:",
+     "if out is None or SEVERITY[d] < SEVERITY[out]:"),
+    ("unknown domain ignores never-lists",
+     "never_actions=frozenset().union(*(d.never_actions for d in ds)) if ds else frozenset(),",
+     "never_actions=frozenset(),"),
+    ("unknown domain gets lenient limits",
+     "max_risk=min((d.max_risk for d in ds), default=0.0),",
+     "max_risk=max((d.max_risk for d in ds), default=0.0),"),
+    ("unknown domain allowed without review",
+     'fired.append((REVIEW, "domain.unknown"))', "pass"),
+    ("trust taken as full for everyone",
+     "return 0.0 if v is None else v", "return 1.0"),
+    ("self-approval allowed",
+     'return StepResult(False, rec.state, "approval.self")', "pass"),
+    ("sibling agents may approve each other",
+     'return StepResult(False, rec.state, "approval.same_principal")', "pass"),
+    ("agent may clear a human-required review",
+     'return StepResult(False, rec.state, "approval.not_human")', "pass"),
+    ("blocked proposals can be approved",
+     "if rec.state != PROPOSED or rec.ruleset_hash != self.rules.hash:",
+     "if rec.ruleset_hash != self.rules.hash:"),
+    ("envelope loosens under stress",
+     "max_risk=p.max_risk * (1.0 - t),", "max_risk=p.max_risk * (1.0 + t),"),
+    ("incidents do not tighten",
+     "self._s[d] = s + sev * (1.0 - s)", "self._s[d] = s"),
+    ("recovery cap removed",
+     "q = math.exp(-self.k_down * min(dt, self.max_recovery_dt))",
+     "q = math.exp(-self.k_down * dt)"),
+    ("failed assessment not flagged",
+     'fired.append((BLOCK, "assessment.failed"))', "pass"),
+    ("float-subclass assessment trusted",
+     "return Assessment(*vals), True",
+     "return a, True"),
+    ("last resort allows",
+     'return Verdict(BLOCK, ("internal.error",), refs, self.rules.refs_status,',
+     'return Verdict(ALLOW, ("internal.error",), refs, self.rules.refs_status,'),
+    ("content swap allowed at execution",
+     "if chash != rec.content_hash:\n            return \"execution.refused\"",
+     "if False:\n            return \"execution.refused\""),
+    ("approvals never expire",
+     "if rec.approved_at is None or self._t - rec.approved_at > self.approval_ttl:",
+     "if rec.approved_at is None:"),
+    ("revocation ignored at checkpoint",
+     "if rec.state == EXECUTING and rec.ruleset_hash == self.rules.hash:",
+     "if rec.state in (EXECUTING, REVOKED) and rec.ruleset_hash == self.rules.hash:"),
+    ("ids not normalised (spelling dodges rules)",
+     "s = v.strip().lower()", "s = v"),
+    ("trace coverage not enforced",
+     "if keys != _RULE_SET:", "if not keys <= _RULE_SET:"),
+    ("hash ignores thresholds",
+     '"domains": [d.to_json() for d in self.domains],', '"domains": [d.name for d in self.domains],'),
+    ("policy human review ignored",
+     'fired.append((REVIEW, "human.required"))', "pass"),
+    ("clock rollback earns time",
+     "if now > self._t:\n            self.envelope.relax(now - self._t)\n            self._t = now",
+     "self.envelope.relax(now - self._t)\n        self._t = now"),
+    ("duplicate proposal ids re-evaluated",
+     "if existing is not None:", "if existing is not None and existing.state == REVOKED:"),
+    ("human credentials may propose",
+     "return ident if ident is not None and ident.kind == AGENT else None",
+     "return ident"),
+    ("arbitration ignores ruleset mismatch",
+     "if any(v.ruleset_hash != self.rules.hash for v in vs):", "if False:"),
+]
+
+
+def run_suite(source: str) -> bool:
+    """True if the suite fails on this core.py (the mutant is killed)."""
+    compile(source, "<core under test>", "exec")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = pathlib.Path(tmp)
+        shutil.copytree(ROOT / "src", tmp / "src", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(ROOT / "tests", tmp / "tests", ignore=shutil.ignore_patterns("__pycache__"))
+        (tmp / "src" / "haven_core" / "core.py").write_text(source)
+        r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", "tests"],
+                           cwd=tmp, capture_output=True, text=True, timeout=600)
+        return r.returncode != 0
+
+
+def main() -> int:
+    if run_suite(REAL):
+        print("ERROR: the suite fails on the real core.py; fix that first")
+        return 2
+    survivors = []
+    for name, old, new in MUTANTS:
+        if REAL.count(old) != 1:
+            print(f"ERROR     {name}: anchor text not found exactly once")
+            survivors.append(name)
+            continue
+        try:
+            killed = run_suite(REAL.replace(old, new))
+        except SyntaxError as exc:
+            print(f"ERROR     {name}: does not compile ({exc})")
+            survivors.append(name)
+            continue
+        print(f"{'killed  ' if killed else 'SURVIVED'}  {name}")
+        if not killed:
+            survivors.append(name)
+    if survivors:
+        print(f"\n{len(survivors)} mutant(s) not killed: {survivors}")
+        return 1
+    print(f"\nAll {len(MUTANTS)} mutants killed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

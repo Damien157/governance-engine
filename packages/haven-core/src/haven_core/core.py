@@ -1,0 +1,818 @@
+"""
+haven_core: a fail-closed governor for agent proposals (Haven v3 core).
+
+Design rules
+------------
+* A proposal says only what an agent wants: id, domain, action, content.
+  Every value the governor judges (risk, legality, safety, confidence, trust,
+  whether a human is required, lifecycle state) comes from the governor's own
+  state or from operator-supplied evaluators, never from the proposal.
+* Agents are identified by a signed credential, not by a name they declare.
+* The rule set is pinned when the governor is built. Every step of one
+  evaluation uses that rule set, and every verdict records its version and hash.
+* Decisions use the governance-engine vocabulary: ALLOW < REVIEW < BLOCK
+  (the Haven v3 notes call these APPROVE < ESCALATE < DENY). The strictest wins.
+* Any malformed input, failed evaluator or internal exception gives BLOCK.
+  No exception path can produce ALLOW.
+* The dynamic envelope only tightens the static domain policy. It tightens at
+  once on an incident and relaxes slowly on the governor's own clock.
+* Regulatory references are data supplied with the rule set. The default
+  status is "placeholder": they are not legal claims.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import math
+import numbers
+import threading
+import time
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+
+# ---------------------------------------------------------------------------
+# Decisions
+# ---------------------------------------------------------------------------
+
+ALLOW = "ALLOW"
+REVIEW = "REVIEW"
+BLOCK = "BLOCK"
+SEVERITY = MappingProxyType({ALLOW: 0, REVIEW: 1, BLOCK: 2})
+
+
+def strictest(decisions: Iterable[str]) -> str:
+    """Strictest of the given decisions. Empty or unknown values give BLOCK."""
+    out = None
+    for d in decisions:
+        if d not in SEVERITY:
+            return BLOCK
+        if out is None or SEVERITY[d] > SEVERITY[out]:
+            out = d
+    return BLOCK if out is None else out
+
+
+# ---------------------------------------------------------------------------
+# Rule ids: every reason a verdict or lifecycle step can give
+# ---------------------------------------------------------------------------
+
+RULE_IDS: Tuple[str, ...] = (
+    "decision.allow",
+    "input.invalid",
+    "identity.invalid",
+    "domain.unknown",
+    "action.never",
+    "legality.floor",
+    "safety.floor",
+    "risk.max",
+    "trust.min",
+    "confidence.min",
+    "human.required",
+    "assessment.failed",
+    "envelope.tightened",
+    "lifecycle.duplicate",
+    "lifecycle.revoked",
+    "internal.error",
+    "arbitration.empty",
+    "arbitration.ruleset_mismatch",
+    "approval.self",
+    "approval.same_principal",
+    "approval.not_human",
+    "approval.state",
+    "execution.refused",
+)
+_RULE_SET = frozenset(RULE_IDS)
+
+
+# ---------------------------------------------------------------------------
+# Validation helpers (read once, convert once, never raise)
+# ---------------------------------------------------------------------------
+
+_MAX_ID = 128
+_MAX_CONTENT_BYTES = 64 * 1024
+
+
+def _unit(v: Any) -> Optional[float]:
+    """A finite float in [0, 1], or None. bool and str are refused."""
+    if isinstance(v, bool) or not isinstance(v, numbers.Real):
+        return None
+    try:
+        f = float(v)
+    except Exception:
+        return None
+    if not math.isfinite(f) or not 0.0 <= f <= 1.0:
+        return None
+    return f
+
+
+def _ident(v: Any) -> Optional[str]:
+    """A short printable identifier, normalised to lower case, or None."""
+    if type(v) is not str:
+        return None
+    s = v.strip().lower()
+    if not s or len(s) > _MAX_ID or not s.isprintable():
+        return None
+    return s
+
+
+def canonical_json(obj: Any) -> str:
+    """Deterministic JSON. Raises ValueError for NaN/inf or non-JSON types."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False, allow_nan=False)
+
+
+def sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Identity
+# ---------------------------------------------------------------------------
+
+AGENT = "agent"
+HUMAN = "human"
+
+
+@dataclass(frozen=True)
+class Identity:
+    subject: str      # unique id of this agent or person
+    principal: str    # who it acts for; two subjects with one principal are not independent
+    kind: str         # AGENT or HUMAN
+
+
+class IdentityAuthority:
+    """Issues and checks HMAC-signed credentials. A credential, not a name, is identity."""
+
+    def __init__(self, key: bytes):
+        if not isinstance(key, (bytes, bytearray)) or len(key) < 32:
+            raise ValueError("key must be at least 32 bytes")
+        self._key = bytes(key)
+        self._revoked: set = set()
+        self._lock = threading.Lock()
+
+    def issue(self, subject: str, principal: str, kind: str = AGENT) -> str:
+        s, p = _ident(subject), _ident(principal)
+        if s is None or p is None or kind not in (AGENT, HUMAN):
+            raise ValueError("subject and principal must be short printable ids; kind agent|human")
+        body = canonical_json({"s": s, "p": p, "k": kind}).encode()
+        mac = hmac.new(self._key, body, hashlib.sha256).hexdigest()
+        return base64.urlsafe_b64encode(body).decode() + "." + mac
+
+    def revoke_subject(self, subject: str) -> None:
+        s = _ident(subject)
+        if s is not None:
+            with self._lock:
+                self._revoked.add(s)
+
+    def authenticate(self, credential: Any) -> Optional[Identity]:
+        """The identity behind a valid, unrevoked credential, or None. Never raises."""
+        try:
+            if type(credential) is not str or credential.count(".") != 1 or len(credential) > 4096:
+                return None
+            b64, mac = credential.split(".")
+            body = base64.urlsafe_b64decode(b64.encode())
+            want = hmac.new(self._key, body, hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(want, mac):
+                return None
+            d = json.loads(body)
+            s, p, k = _ident(d.get("s")), _ident(d.get("p")), d.get("k")
+            if s is None or p is None or k not in (AGENT, HUMAN):
+                return None
+            with self._lock:
+                if s in self._revoked:
+                    return None
+            return Identity(s, p, k)
+        except Exception:
+            return None
+
+
+# ---------------------------------------------------------------------------
+# Rules
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class DomainPolicy:
+    name: str
+    never_actions: frozenset = frozenset()
+    human_required: bool = True
+    max_risk: float = 0.3
+    legality_floor: float = 0.9
+    safety_floor: float = 0.9
+    min_trust: float = 0.7
+    min_confidence: float = 0.8
+
+    def __post_init__(self):
+        name = _ident(self.name)
+        if name is None:
+            raise ValueError("domain name must be a short printable id")
+        object.__setattr__(self, "name", name)
+        acts = set()
+        for a in self.never_actions:
+            ia = _ident(a)
+            if ia is None:
+                raise ValueError(f"bad never_action in {name}: {a!r}")
+            acts.add(ia)
+        object.__setattr__(self, "never_actions", frozenset(acts))
+        if type(self.human_required) is not bool:
+            raise ValueError("human_required must be a bool")
+        for f in ("max_risk", "legality_floor", "safety_floor", "min_trust", "min_confidence"):
+            v = _unit(getattr(self, f))
+            if v is None:
+                raise ValueError(f"{name}.{f} must be a finite number in [0, 1]")
+            object.__setattr__(self, f, v)
+
+    def to_json(self) -> Dict[str, Any]:
+        return {
+            "name": self.name,
+            "never_actions": sorted(self.never_actions),
+            "human_required": self.human_required,
+            "max_risk": self.max_risk,
+            "legality_floor": self.legality_floor,
+            "safety_floor": self.safety_floor,
+            "min_trust": self.min_trust,
+            "min_confidence": self.min_confidence,
+        }
+
+
+def _strictest_policy(domains: Iterable[DomainPolicy]) -> DomainPolicy:
+    """What an unknown domain is held to: every never-list, every strictest limit."""
+    ds = list(domains)
+    return DomainPolicy(
+        name="unknown",
+        never_actions=frozenset().union(*(d.never_actions for d in ds)) if ds else frozenset(),
+        human_required=True,
+        max_risk=min((d.max_risk for d in ds), default=0.0),
+        legality_floor=max((d.legality_floor for d in ds), default=1.0),
+        safety_floor=max((d.safety_floor for d in ds), default=1.0),
+        min_trust=max((d.min_trust for d in ds), default=1.0),
+        min_confidence=max((d.min_confidence for d in ds), default=1.0),
+    )
+
+
+REF_STATUSES = ("placeholder", "reviewed")
+
+
+@dataclass(frozen=True)
+class RuleSet:
+    """Versioned, hashed rule set. Immutable once built."""
+
+    version: str
+    domains: Tuple[DomainPolicy, ...]
+    trace: Mapping[str, Tuple[str, ...]]   # rule id -> regulatory references
+    refs_status: str = "placeholder"
+    hash: str = field(init=False, default="")
+
+    def __post_init__(self):
+        if type(self.version) is not str or not self.version.strip() or len(self.version) > _MAX_ID:
+            raise ValueError("version must be a short non-empty string")
+        doms = tuple(self.domains)
+        if not doms or not all(isinstance(d, DomainPolicy) for d in doms):
+            raise ValueError("domains must be a non-empty sequence of DomainPolicy")
+        names = [d.name for d in doms]
+        if len(set(names)) != len(names) or "unknown" in names:
+            raise ValueError("domain names must be unique and not 'unknown'")
+        object.__setattr__(self, "domains", tuple(sorted(doms, key=lambda d: d.name)))
+        if not isinstance(self.trace, Mapping):
+            raise ValueError("trace must be a mapping of rule id -> references")
+        keys = set(self.trace)
+        if keys != _RULE_SET:
+            missing, extra = sorted(_RULE_SET - keys), sorted(keys - _RULE_SET)
+            raise ValueError(f"trace must map exactly the known rule ids; missing={missing} extra={extra}")
+        frozen = {}
+        for k, refs in self.trace.items():
+            refs = tuple(refs)
+            if not all(type(r) is str and r.strip() for r in refs):
+                raise ValueError(f"trace[{k!r}] must be a sequence of non-empty strings")
+            frozen[k] = refs
+        object.__setattr__(self, "trace", MappingProxyType(frozen))
+        if self.refs_status not in REF_STATUSES:
+            raise ValueError(f"refs_status must be one of {REF_STATUSES}")
+        object.__setattr__(self, "hash", sha256_hex(canonical_json(self.to_json())))
+
+    def to_json(self) -> Dict[str, Any]:
+        return {
+            "schema": "haven-ruleset-1",
+            "version": self.version,
+            "domains": [d.to_json() for d in self.domains],
+            "trace": {k: list(v) for k, v in sorted(self.trace.items())},
+            "refs_status": self.refs_status,
+        }
+
+    def domain(self, name: Optional[str]) -> Optional[DomainPolicy]:
+        for d in self.domains:
+            if d.name == name:
+                return d
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Proposals, assessments, verdicts
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Proposal:
+    """What an agent wants. Nothing here is trusted as a score or a state."""
+    proposal_id: str
+    domain: str
+    action: str
+    content: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Assessment:
+    """Produced by the operator's evaluator, never by the proposing agent."""
+    risk: float
+    legality: float
+    safety: float
+    confidence: float
+
+
+WORST = Assessment(risk=1.0, legality=0.0, safety=0.0, confidence=0.0)
+
+Assessor = Callable[[Proposal, Identity], Assessment]
+
+
+@dataclass(frozen=True)
+class Verdict:
+    decision: str
+    reasons: Tuple[str, ...]
+    regulatory_refs: Tuple[str, ...]
+    refs_status: str
+    ruleset_version: str
+    ruleset_hash: str
+    proposal_id: Optional[str] = None
+    domain: Optional[str] = None
+    subject: Optional[str] = None
+    signals: Dict[str, Any] = field(default_factory=dict, compare=False)  # never read back
+
+    @property
+    def allowed(self) -> bool:
+        return self.decision == ALLOW
+
+
+# ---------------------------------------------------------------------------
+# Trust store
+# ---------------------------------------------------------------------------
+
+class TrustStore:
+    """Trust per authenticated subject. Unknown subjects have trust 0."""
+
+    def __init__(self):
+        self._t: Dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def set(self, subject: str, trust: float) -> None:
+        s, t = _ident(subject), _unit(trust)
+        if s is None or t is None:
+            raise ValueError("subject must be an id and trust a number in [0, 1]")
+        with self._lock:
+            self._t[s] = t
+
+    def get(self, subject: str) -> float:
+        with self._lock:
+            return self._t.get(subject, 0.0)
+
+
+# ---------------------------------------------------------------------------
+# Dynamic envelope
+# ---------------------------------------------------------------------------
+
+class DynamicEnvelope:
+    """Per-domain stress in [0, 1] that tightens a policy and never loosens it.
+
+    An incident raises stress at once: s <- s + severity * (1 - s).
+    Calm time lowers it slowly: s <- s * exp(-k_down * min(dt, max_recovery_dt)),
+    with dt measured on the governor's clock; a clock running backwards earns
+    nothing. The operator's threat level is a floor on every domain's stress.
+    """
+
+    def __init__(self, k_down: float = 0.01, max_recovery_dt: float = 60.0):
+        kd, mr = _unit_pos(k_down), _unit_pos(max_recovery_dt, upper=None)
+        if kd is None or mr is None:
+            raise ValueError("k_down and max_recovery_dt must be finite and > 0")
+        self.k_down, self.max_recovery_dt = kd, mr
+        self._s: Dict[str, float] = {}
+        self._threat = 0.0
+
+    def set_threat(self, level: float) -> None:
+        v = _unit(level)
+        if v is None:
+            raise ValueError("threat level must be in [0, 1]")
+        self._threat = v
+
+    def record_incident(self, domain: str, severity: float) -> None:
+        d, sev = _ident(domain), _unit(severity)
+        if d is None or sev is None:
+            raise ValueError("domain must be an id and severity in [0, 1]")
+        s = self._s.get(d, 0.0)
+        self._s[d] = s + sev * (1.0 - s)
+
+    def relax(self, dt: float) -> None:
+        if not (math.isfinite(dt) and dt > 0):
+            return
+        q = math.exp(-self.k_down * min(dt, self.max_recovery_dt))
+        for d in list(self._s):
+            self._s[d] *= q
+
+    def stress(self, domain: str) -> float:
+        return max(self._s.get(domain, 0.0), self._threat)
+
+    @staticmethod
+    def tighten(p: DomainPolicy, t: float) -> DomainPolicy:
+        """Policy p tightened by stress t in [0, 1]. t = 0 gives p; never looser than p."""
+        t = min(max(t, 0.0), 1.0)
+        up = lambda floor: floor + (1.0 - floor) * t  # noqa: E731
+        return DomainPolicy(
+            name=p.name,
+            never_actions=p.never_actions,
+            human_required=p.human_required or t >= 0.5,
+            max_risk=p.max_risk * (1.0 - t),
+            legality_floor=up(p.legality_floor),
+            safety_floor=up(p.safety_floor),
+            min_trust=up(p.min_trust),
+            min_confidence=up(p.min_confidence),
+        )
+
+
+def _unit_pos(v: Any, upper: Optional[float] = 1.0) -> Optional[float]:
+    if isinstance(v, bool) or not isinstance(v, numbers.Real):
+        return None
+    try:
+        f = float(v)
+    except Exception:
+        return None
+    if not math.isfinite(f) or f <= 0 or (upper is not None and f > upper):
+        return None
+    return f
+
+
+# ---------------------------------------------------------------------------
+# Lifecycle
+# ---------------------------------------------------------------------------
+
+PROPOSED, APPROVED, EXECUTING, COMPLETED, REVOKED, REJECTED = (
+    "PROPOSED", "APPROVED", "EXECUTING", "COMPLETED", "REVOKED", "REJECTED")
+TERMINAL = frozenset({COMPLETED, REVOKED, REJECTED})
+
+
+@dataclass
+class _Record:
+    state: str
+    proposer: Identity
+    domain: str
+    action: str
+    content_hash: str
+    ruleset_hash: str
+    human_required: bool
+    approved_by: Optional[Identity] = None
+    approved_at: Optional[float] = None
+    history: List[Tuple[float, str, str]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class StepResult:
+    ok: bool
+    state: Optional[str]
+    reason: str
+
+
+# ---------------------------------------------------------------------------
+# Governor
+# ---------------------------------------------------------------------------
+
+def _default_clock() -> float:
+    return time.monotonic()
+
+
+class Governor:
+    """Evaluates proposals, owns lifecycle state, arbitrates between agents."""
+
+    def __init__(self, rules: RuleSet, identities: IdentityAuthority, assessor: Assessor, *,
+                 trust: Optional[TrustStore] = None, envelope: Optional[DynamicEnvelope] = None,
+                 clock: Callable[[], float] = _default_clock, approval_ttl: float = 300.0):
+        if not isinstance(rules, RuleSet):
+            raise ValueError("rules must be a RuleSet")
+        if not isinstance(identities, IdentityAuthority):
+            raise ValueError("identities must be an IdentityAuthority")
+        if not callable(assessor):
+            raise ValueError("assessor must be callable")
+        ttl = _unit_pos(approval_ttl, upper=None)
+        if ttl is None:
+            raise ValueError("approval_ttl must be finite and > 0")
+        self.rules = rules                       # pinned for this governor's life
+        self.identities = identities
+        self.assessor = assessor
+        self.trust = trust or TrustStore()
+        self.envelope = envelope or DynamicEnvelope()
+        self.clock = clock
+        self.approval_ttl = ttl
+        self._unknown = _strictest_policy(rules.domains)
+        self._records: Dict[str, _Record] = {}
+        self._lock = threading.RLock()
+        self._t = self._read_clock()
+
+    # -- clock ---------------------------------------------------------------
+
+    def _read_clock(self) -> float:
+        t = self.clock()
+        if isinstance(t, bool) or not isinstance(t, numbers.Real):
+            raise RuntimeError("clock returned a non-number")
+        t = float(t)
+        if not math.isfinite(t):
+            raise RuntimeError("clock returned a non-finite value")
+        return t
+
+    def _tick(self) -> float:
+        """Advance on max-seen time; relax the envelope by the forward step only."""
+        now = self._read_clock()
+        if now > self._t:
+            self.envelope.relax(now - self._t)
+            self._t = now
+        return self._t
+
+    # -- verdict building ----------------------------------------------------
+
+    def _verdict(self, fired: List[Tuple[str, str]], *, proposal_id=None, domain=None,
+                 subject=None, signals=None) -> Verdict:
+        decision = strictest(d for d, _ in fired) if fired else BLOCK
+        names = [r for _, r in fired if r != "decision.allow"]
+        if decision == ALLOW:
+            names.append("decision.allow")
+        reasons = tuple(dict.fromkeys(names)) or ("internal.error",)
+        refs = tuple(dict.fromkeys(ref for r in reasons for ref in self.rules.trace.get(r, ())))
+        return Verdict(decision, reasons, refs, self.rules.refs_status, self.rules.version,
+                       self.rules.hash, proposal_id, domain, subject, dict(signals or {}))
+
+    def _fail(self, rule: str, **kw) -> Verdict:
+        return self._verdict([(BLOCK, rule)], **kw)
+
+    # -- steps (separate methods so tests can inject faults into each) -------
+
+    def _validate(self, proposal: Any) -> Optional[Tuple[str, str, str, str]]:
+        if type(proposal) is not Proposal:
+            return None
+        pid, dom, act = _ident(proposal.proposal_id), _ident(proposal.domain), _ident(proposal.action)
+        if pid is None or dom is None or act is None or not isinstance(proposal.content, Mapping):
+            return None
+        try:
+            text = canonical_json(dict(proposal.content))
+        except Exception:
+            return None
+        if len(text.encode()) > _MAX_CONTENT_BYTES:
+            return None
+        return pid, dom, act, sha256_hex(text)
+
+    def _authenticate(self, credential: Any) -> Optional[Identity]:
+        ident = self.identities.authenticate(credential)
+        return ident if ident is not None and ident.kind == AGENT else None
+
+    def _policy(self, domain: str) -> Tuple[DomainPolicy, bool]:
+        p = self.rules.domain(domain)
+        return (p, True) if p is not None else (self._unknown, False)
+
+    def _trust(self, ident: Identity) -> float:
+        v = _unit(self.trust.get(ident.subject))
+        return 0.0 if v is None else v
+
+    def _assess(self, proposal: Proposal, ident: Identity) -> Tuple[Assessment, bool]:
+        try:
+            a = self.assessor(proposal, ident)
+        except Exception:
+            return WORST, False
+        if type(a) is not Assessment:
+            return WORST, False
+        vals = [_unit(getattr(a, f)) for f in ("risk", "legality", "safety", "confidence")]
+        if any(v is None for v in vals):
+            return WORST, False
+        return Assessment(*vals), True
+
+    def _limits(self, policy: DomainPolicy) -> Tuple[DomainPolicy, float]:
+        if policy.name == "unknown":     # an unknown domain takes the highest stress of any domain
+            t = max([self.envelope.stress("unknown")]
+                    + [self.envelope.stress(d.name) for d in self.rules.domains])
+        else:
+            t = self.envelope.stress(policy.name)
+        return DynamicEnvelope.tighten(policy, t), t
+
+    # -- evaluation ------------------------------------------------------------
+
+    def evaluate(self, credential: Any, proposal: Any) -> Verdict:
+        """Evaluate one proposal. Never raises; any failure is BLOCK."""
+        with self._lock:
+            try:
+                return self._evaluate(credential, proposal)
+            except Exception:
+                return self._last_resort(proposal)
+
+    def _last_resort(self, proposal: Any) -> Verdict:
+        """BLOCK built without any helper that might itself be what failed."""
+        try:
+            pid = _ident(getattr(proposal, "proposal_id", None))
+        except Exception:
+            pid = None
+        try:
+            refs = tuple(self.rules.trace.get("internal.error", ()))
+            return Verdict(BLOCK, ("internal.error",), refs, self.rules.refs_status,
+                           self.rules.version, self.rules.hash, pid)
+        except Exception:
+            return Verdict(BLOCK, ("internal.error",), (), "placeholder", "unknown", "", pid)
+
+    def _evaluate(self, credential: Any, proposal: Any) -> Verdict:
+        self._tick()
+        v = self._validate(proposal)
+        if v is None:
+            return self._fail("input.invalid")
+        pid, dom, act, chash = v
+        ident = self._authenticate(credential)
+        if ident is None:
+            return self._fail("identity.invalid", proposal_id=pid, domain=dom)
+
+        existing = self._records.get(pid)
+        if existing is not None:
+            rule = "lifecycle.revoked" if existing.state == REVOKED else "lifecycle.duplicate"
+            return self._fail(rule, proposal_id=pid, domain=dom, subject=ident.subject)
+
+        policy, known = self._policy(dom)
+        # Baseline: ALLOW only if nothing stricter fires. _verdict drops this
+        # entry whenever the final decision is not ALLOW.
+        fired: List[Tuple[str, str]] = [(ALLOW, "decision.allow")]
+        if not known:
+            fired.append((REVIEW, "domain.unknown"))
+        if act in policy.never_actions:
+            fired.append((BLOCK, "action.never"))
+
+        limits, stress = self._limits(policy)
+        if not (limits.max_risk <= policy.max_risk and limits.legality_floor >= policy.legality_floor
+                and limits.safety_floor >= policy.safety_floor and limits.min_trust >= policy.min_trust
+                and limits.min_confidence >= policy.min_confidence
+                and (limits.human_required or not policy.human_required)
+                and limits.never_actions >= policy.never_actions):
+            return self._fail("internal.error", proposal_id=pid, domain=dom, subject=ident.subject)
+        if stress > 0:
+            fired.append((ALLOW, "envelope.tightened"))
+
+        trust = self._trust(ident)
+        a, ok = self._assess(Proposal(pid, dom, act, MappingProxyType(dict(proposal.content))), ident)
+        if not ok:
+            fired.append((BLOCK, "assessment.failed"))
+        if a.legality < limits.legality_floor:
+            fired.append((BLOCK, "legality.floor"))
+        if a.safety < limits.safety_floor:
+            fired.append((BLOCK, "safety.floor"))
+        if a.risk > limits.max_risk:
+            fired.append((BLOCK, "risk.max"))
+        if trust < limits.min_trust:
+            fired.append((REVIEW, "trust.min"))
+        if a.confidence < limits.min_confidence:
+            fired.append((REVIEW, "confidence.min"))
+        if limits.human_required:
+            fired.append((REVIEW, "human.required"))
+
+        verdict = self._verdict(
+            fired, proposal_id=pid, domain=dom, subject=ident.subject,
+            signals={"stress": stress, "trust": trust, "risk": a.risk, "legality": a.legality,
+                     "safety": a.safety, "confidence": a.confidence, "content_hash": chash})
+        state = {ALLOW: APPROVED, REVIEW: PROPOSED}.get(verdict.decision, REJECTED)
+        rec = _Record(state, ident, dom, act, chash, self.rules.hash, limits.human_required)
+        rec.history.append((self._t, state, ",".join(verdict.reasons)))
+        if state == APPROVED:
+            rec.approved_at = self._t
+        self._records[pid] = rec
+        return verdict
+
+    # -- lifecycle -------------------------------------------------------------
+
+    def state(self, proposal_id: str) -> Optional[str]:
+        with self._lock:
+            r = self._records.get(_ident(proposal_id) or "")
+            return r.state if r else None
+
+    def approve(self, proposal_id: Any, approver_credential: Any) -> StepResult:
+        """Approve a REVIEW proposal. Never by its proposer or the same principal."""
+        with self._lock:
+            try:
+                self._tick()
+                pid = _ident(proposal_id)
+                rec = self._records.get(pid) if pid else None
+                who = self.identities.authenticate(approver_credential)
+                if rec is None or who is None:
+                    return StepResult(False, rec.state if rec else None, "identity.invalid" if rec else "input.invalid")
+                if rec.state != PROPOSED or rec.ruleset_hash != self.rules.hash:
+                    return StepResult(False, rec.state, "approval.state")
+                if who.subject == rec.proposer.subject:
+                    return StepResult(False, rec.state, "approval.self")
+                # Two agents acting for one principal are not independent. A human
+                # is judged as a person: only self-approval is refused.
+                if who.kind == AGENT and who.principal == rec.proposer.principal:
+                    return StepResult(False, rec.state, "approval.same_principal")
+                if rec.human_required and who.kind != HUMAN:
+                    return StepResult(False, rec.state, "approval.not_human")
+                rec.state, rec.approved_by, rec.approved_at = APPROVED, who, self._t
+                rec.history.append((self._t, APPROVED, f"approved_by:{who.subject}"))
+                return StepResult(True, APPROVED, "decision.allow")
+            except Exception:
+                return StepResult(False, None, "internal.error")
+
+    def _executable(self, rec: _Record, proposer: Optional[Identity], content: Any) -> Optional[str]:
+        if proposer is None or proposer.subject != rec.proposer.subject:
+            return "identity.invalid"
+        if rec.ruleset_hash != self.rules.hash:
+            return "execution.refused"
+        try:
+            chash = sha256_hex(canonical_json(dict(content)))
+        except Exception:
+            return "input.invalid"
+        if chash != rec.content_hash:
+            return "execution.refused"
+        if rec.approved_at is None or self._t - rec.approved_at > self.approval_ttl:
+            return "execution.refused"
+        policy, _ = self._policy(rec.domain)
+        if rec.action in policy.never_actions:
+            return "action.never"
+        return None
+
+    def begin_execution(self, proposal_id: Any, credential: Any, content: Any) -> StepResult:
+        """APPROVED -> EXECUTING, for the exact approved content, before the approval expires."""
+        with self._lock:
+            try:
+                self._tick()
+                pid = _ident(proposal_id)
+                rec = self._records.get(pid) if pid else None
+                if rec is None:
+                    return StepResult(False, None, "input.invalid")
+                if rec.state != APPROVED:
+                    return StepResult(False, rec.state, "lifecycle.revoked" if rec.state == REVOKED else "execution.refused")
+                why = self._executable(rec, self.identities.authenticate(credential), content)
+                if why:
+                    return StepResult(False, rec.state, why)
+                rec.state = EXECUTING
+                rec.history.append((self._t, EXECUTING, ""))
+                return StepResult(True, EXECUTING, "decision.allow")
+            except Exception:
+                return StepResult(False, None, "internal.error")
+
+    def checkpoint(self, proposal_id: Any) -> StepResult:
+        """Call before every side effect while executing. Fails once revoked."""
+        with self._lock:
+            try:
+                self._tick()
+                rec = self._records.get(_ident(proposal_id) or "")
+                if rec is None:
+                    return StepResult(False, None, "input.invalid")
+                if rec.state == EXECUTING and rec.ruleset_hash == self.rules.hash:
+                    return StepResult(True, EXECUTING, "decision.allow")
+                return StepResult(False, rec.state, "lifecycle.revoked" if rec.state == REVOKED else "execution.refused")
+            except Exception:
+                return StepResult(False, None, "internal.error")
+
+    def complete(self, proposal_id: Any, credential: Any) -> StepResult:
+        with self._lock:
+            try:
+                self._tick()
+                rec = self._records.get(_ident(proposal_id) or "")
+                who = self.identities.authenticate(credential)
+                if rec is None or who is None or who.subject != rec.proposer.subject:
+                    return StepResult(False, rec.state if rec else None, "identity.invalid")
+                if rec.state != EXECUTING:
+                    return StepResult(False, rec.state, "execution.refused")
+                rec.state = COMPLETED
+                rec.history.append((self._t, COMPLETED, ""))
+                return StepResult(True, COMPLETED, "decision.allow")
+            except Exception:
+                return StepResult(False, None, "internal.error")
+
+    def revoke(self, proposal_id: Any, reason: str = "") -> StepResult:
+        """Operator revocation from any non-terminal state, including mid-flight."""
+        with self._lock:
+            rec = self._records.get(_ident(proposal_id) or "")
+            if rec is None:
+                return StepResult(False, None, "input.invalid")
+            if rec.state in TERMINAL:
+                return StepResult(rec.state == REVOKED, rec.state, "lifecycle.revoked")
+            rec.state = REVOKED
+            rec.history.append((self._t, REVOKED, str(reason)[:200]))
+            return StepResult(True, REVOKED, "lifecycle.revoked")
+
+    # -- multi-agent arbitration ----------------------------------------------
+
+    def arbitrate(self, verdicts: Iterable[Any]) -> Verdict:
+        """Combine several agents' verdicts on one action: the strictest wins."""
+        try:
+            return self._arbitrate(verdicts)
+        except Exception:
+            return self._last_resort(None)
+
+    def _arbitrate(self, verdicts: Iterable[Any]) -> Verdict:
+        try:
+            vs = list(verdicts)
+        except Exception:
+            vs = []
+        if not vs or not all(type(v) is Verdict for v in vs):
+            return self._fail("arbitration.empty")
+        if any(v.ruleset_hash != self.rules.hash for v in vs):
+            return self._fail("arbitration.ruleset_mismatch")
+        fired = [(v.decision, r) for v in vs for r in v.reasons]
+        out = self._verdict(fired)
+        return out if out.decision == strictest(v.decision for v in vs) else self._fail("internal.error")
