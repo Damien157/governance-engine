@@ -172,8 +172,9 @@ def load_cases() -> List[Case]:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from mutation_cases import CASES  # noqa: E402
     from mutation_cases_anchor_state import CASES as ANCHOR_STATE_CASES  # noqa: E402
+    from mutation_cases_meta_layers import CASES as META_LAYER_CASES  # noqa: E402
 
-    return [Case(**c) for c in [*CASES, *ANCHOR_STATE_CASES]]
+    return [Case(**c) for c in [*CASES, *ANCHOR_STATE_CASES, *META_LAYER_CASES]]
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
