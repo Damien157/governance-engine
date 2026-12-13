@@ -105,6 +105,7 @@ class PolicyEntry:
 class PolicyRegistry:
     """Which policies were approved, and when. Supplied by the operator."""
     engine_thresholds: Tuple[PolicyEntry, ...] = ()
+    haven_rulesets: Tuple[PolicyEntry, ...] = ()
     approver_roles: Optional[frozenset] = None
     digest: str = ""
 
@@ -112,7 +113,7 @@ class PolicyRegistry:
     def from_json(cls, doc: Any) -> "PolicyRegistry":
         if not isinstance(doc, dict):
             raise TrustInputError("policy registry must be a JSON object")
-        unknown = set(doc) - {"engine_thresholds", "approver_roles"}
+        unknown = set(doc) - {"engine_thresholds", "haven_ruleset_hashes", "approver_roles"}
         if unknown:
             raise TrustInputError(f"unknown policy registry fields: {sorted(unknown)}")
 
@@ -136,6 +137,10 @@ class PolicyRegistry:
                     out.append(PolicyEntry(it))
             return tuple(out)
 
+        def is_digest(v: Any) -> None:
+            if not (isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v)):
+                raise TrustInputError("rule-set hashes must be 64 lowercase hex characters")
+
         def is_thresholds(v: Any) -> None:
             if not isinstance(v, dict) or not v:
                 raise TrustInputError("engine thresholds must be non-empty objects")
@@ -148,6 +153,7 @@ class PolicyRegistry:
             roles = frozenset(roles)
         canon = json.dumps(doc, sort_keys=True, separators=(",", ":"), allow_nan=False)
         return cls(entries("engine_thresholds", is_thresholds),
+                   entries("haven_ruleset_hashes", is_digest),
                    roles, hashlib.sha256(canon.encode()).hexdigest())
 
 

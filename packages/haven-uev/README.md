@@ -1,4 +1,4 @@
-# haven-uev 0.1: Unified Evidence Verifier
+# haven-uev 0.2: Unified Evidence Verifier
 
 A read-only verifier for Haven governance evidence. It answers one question from the evidence and
 separately supplied trust inputs, without trusting the engine's word: do the records support the
@@ -15,7 +15,7 @@ call it independent until an external engineer has evaluated it.
 | Independent trust inputs | Audit keys, anchor keys, checkpoints and the policy registry are arguments. Nothing trusted is read from the evidence. The package does not import the engine, haven-core or governed_stack (enforced by a test). |
 | Fail-closed | Every check is PASS, FAIL or INDETERMINATE. Missing evidence or a missing trust input is INDETERMINATE, never PASS. Any FAIL makes the overall result FAIL. |
 | Signed reports | Ed25519 key of the verifier's own (the engine uses RSA and ECDSA keys, so they can't be confused). The report names the evidence digest, trust-input digest, key ids and the verifier's build digest. |
-| Adversarial tests | Real engine evidence, deliberately damaged; each defect must produce its failure code. Mutation-checked on 14 detection rules: disabling any one of them makes a test fail. |
+| Adversarial tests | Real engine evidence, deliberately damaged; each defect must produce its failure code. Mutation-checked on 28 detection rules (14 engine, 14 Haven): disabling any one of them makes a test fail. |
 
 ## Checks
 
@@ -23,9 +23,9 @@ call it independent until an external engineer has evaluated it.
 |---|---|---|
 | UEV-01 audit chain | **yes** | `AUDIT_HASH_MISMATCH`, `AUDIT_SIGNATURE_INVALID`, `AUDIT_SEQUENCE_GAP`, `AUDIT_SCHEMA_INVALID`, `AUDIT_ORDER_INVALID`, `AUDIT_DUPLICATE` |
 | UEV-02 external anchor | **yes** | `AUDIT_TRUNCATED`, `ANCHOR_HEAD_MISMATCH`, `ANCHOR_UNTRUSTED`, `ANCHOR_SIGNATURE_INVALID`, `ANCHOR_CHAIN_MISMATCH`, `ANCHOR_LINK_BROKEN`, `ANCHOR_FORK`, `UNANCHORED_ROWS`, `ANCHOR_STALE` (exact and prefix modes) |
-| UEV-05 decision replay | **yes** (engine rule table) | `DECISION_LOOSER_THAN_RULE`, `VOUCHER_WITHOUT_APPROVAL`, `DECISION_INVALID` |
-| UEV-06 policy | **partial** | `POLICY_UNKNOWN` (substitution), `POLICY_NOT_EFFECTIVE` |
-| UEV-10 approvals | **yes** | `APPROVAL_REUSED`, `APPROVAL_OVERRODE_BLOCK`, `APPROVAL_EXPIRED`, `APPROVAL_INTENT_MISMATCH`, `APPROVAL_UNAUTHORIZED`, `APPROVAL_INVALID` |
+| UEV-05 decision replay | **yes** (engine rule table; #71 gate: tighten-only rule and stack link) | `DECISION_LOOSER_THAN_RULE`, `VOUCHER_WITHOUT_APPROVAL`, `DECISION_INVALID`, `DECISION_EVIDENCE_MISSING`, `HAVEN_LINK_INVALID` |
+| UEV-06 policy | **partial** | `POLICY_UNKNOWN` (substitution), `POLICY_NOT_EFFECTIVE`; #71: `POLICY_NOT_MANIFESTED` (rule set not the latest manifest in the chain), `HAVEN_MANIFEST_INVALID`, `POLICY_BINDING_MISMATCH` |
+| UEV-10 approvals | **yes** (engine vouchers; #71 lifecycle) | `APPROVAL_REUSED`, `APPROVAL_OVERRODE_BLOCK`, `APPROVAL_EXPIRED`, `APPROVAL_INTENT_MISMATCH`, `APPROVAL_UNAUTHORIZED`, `APPROVAL_INVALID`; #71: `EXECUTION_DUPLICATE`, `EXECUTION_UNAUTHORIZED`, `EXECUTION_AFTER_REVOKE`, `EXECUTION_WITHOUT_DECISION` |
 | UEV-03, 04, 07, 08, 09, 11, 12 | INDETERMINATE | each names the evidence that doesn't exist yet |
 
 On today's system the overall result is **INDETERMINATE** by design. `implemented_scope.status`
@@ -40,9 +40,13 @@ gives the result over the five implemented checks.
   catches it against an earlier external checkpoint (tested).
 - **Rekor inclusion proofs aren't verified in v0.1**; the anchor record's ECDSA signature is.
 - **Key validity periods aren't recorded**, so a row signed by a later-retired key still passes.
-- **Only engine decision rows are replayed.** Rows written by the haven-core gate of #71 aren't
-  understood yet: an ALLOW among them makes UEV-05/06 INDETERMINATE. Teaching the verifier #71's
-  row format is the first v0.2 item, once #71 is merged.
+- **#71 gate rows**: the verifier checks the tighten-only rule, the link to the stack row, that each
+  decision's rule set is the latest manifest in the chain, manifest hashes and links, and the
+  lifecycle order (approval before execution of a REVIEW, one execution, none after revoke or
+  under a changed rule set). It does not re-run Haven's own rules (content is stored as a hash)
+  or re-judge whether a rotation was really tighten-only.
+- **#71 approve rows don't record the approver**, so approver authority for Haven approvals is
+  INDETERMINATE until #71 logs the approver's subject and kind.
 - **Approver authority** is checked against the role the engine verified from the reviewer's own
   token at resolution time (`resolve_review(reviewer_token=...)`, signed into the row) and the
   roles you trust. Resolutions without a reviewer token give INDETERMINATE. There is no revocation
@@ -68,6 +72,7 @@ Exit codes: 0 PASS, 1 FAIL, 2 INDETERMINATE or error. `--mode prefix --max-unanc
 
 ```json
 {
+  "haven_ruleset_hashes": ["<64 hex: a #71 RuleSet hash>"],
   "engine_thresholds": [{"integrity_block_threshold": 0.5, "risk_block_threshold": 0.85,
                          "risk_review_threshold": 0.6, "flow_review_utilization": 0.9},
                         {"value": {"...": "a later approved set"}, "valid_from": 1765584000}],
@@ -77,7 +82,7 @@ Exit codes: 0 PASS, 1 FAIL, 2 INDETERMINATE or error. `--mode prefix --max-unanc
 
 ## Roadmap (from the INDETERMINATE reasons)
 
-1. **#71 rows**: replay and policy checks for haven-core gate rows (rule-set hash, manifests).
+1. **#71 approver**: log the approver's subject and kind on Haven approve rows, then check it.
 2. **UEV-07**: integrate GovernanceGate v1.1.0 so veto inputs, thresholds and config fingerprint
    are recorded per decision.
 3. **UEV-09**: put the govkit commitment's record hash in the engine row (convergence step 3).
@@ -89,4 +94,4 @@ Exit codes: 0 PASS, 1 FAIL, 2 INDETERMINATE or error. `--mode prefix --max-unanc
 
 ## Tests
 
-`python -m pytest packages/haven-uev -q`: 62 tests, on evidence produced by the real engine.
+`python -m pytest packages/haven-uev -q`: 83 tests: 62 on engine evidence, 21 on evidence from `GovernedStack` with the #71 haven-core governor (skipped when #71's haven-core isn't installed). Mutation-checked: 14 engine rules and 14 Haven rules.
