@@ -5,8 +5,8 @@ score and governance score into an autonomy level `A` in {0, 1, 2, 3}. It has
 no runtime dependencies (standard library only) and is independent of
 `governed_stack`. It is not on the live `GovernedStack` decision path.
 
-This package supersedes v3.1. The repo-root `governed_autonomy/` folder is a
-separate copy of v3.1 and is untouched by this change.
+This package supersedes v3.1. The repo-root `governed_autonomy/` copy of v3.1 has
+been removed (D1, D3 and D4 were reproduced on it); this package is the only one.
 
 ## Behaviour
 
