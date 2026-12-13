@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "haven-uev"
+version = "0.1.0"
+description = "Read-only verifier for Haven governance evidence: audit chain, anchors, decision replay, policy, approvals"
+requires-python = ">=3.10"
+# Deliberately no dependency on the governance engine: the verifier must not
+# trust the engine's code to check the engine's evidence.
+dependencies = ["cryptography>=42"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.4"]
+
+[project.scripts]
+haven-uev = "haven_uev.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Tests use the real engine to PRODUCE evidence; src/ never imports it.
+pythonpath = ["src", "../..", "../../src"]
