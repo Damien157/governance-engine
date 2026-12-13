@@ -32,6 +32,8 @@ jobs:
         run: |
           python scripts/lint_no_bypass.py --self-check
           python scripts/lint_no_bypass.py
+      - name: Fail-open decision compares (src)
+        run: python tools/find_exact_decision_compares.py src/
       - name: Ruff (governed_stack)
         run: ruff check src/governed_stack
       - name: Mypy (governed_stack)
