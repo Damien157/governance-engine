@@ -36,6 +36,8 @@ jobs:
         run: ruff check src/governed_stack
       - name: Mypy (governed_stack)
         run: mypy src/governed_stack
+      - name: Engine self-test
+        run: python certified_governance_unified.py
       - name: Run all-works suite
         run: python scripts/run_all_works_tests.py
 

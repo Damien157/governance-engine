@@ -3694,12 +3694,22 @@ async def _self_test() -> int:
                 intent, token, approval_voucher=voucher
             )
             check(r2.get("result", {}).get("decision") == "ALLOW", "voucher ALLOW")
+            allows_before = eng.storage.conn.execute(
+                "SELECT COUNT(*) FROM audit_log WHERE decision = 'ALLOW'"
+            ).fetchone()[0]
             r3 = await eng.execute_governed_action(
                 intent, token, approval_voucher=voucher
             )
+            allows_after = eng.storage.conn.execute(
+                "SELECT COUNT(*) FROM audit_log WHERE decision = 'ALLOW'"
+            ).fetchone()[0]
+            # Judged by outcome, not error wording: errors carry only a keyed
+            # digest (no raw text) since the error-digest change.
             check(
-                r3.get("status") == "error" and "revoked" in r3.get("error", "").lower(),
-                "voucher single-use (second use rejected)",
+                r3.get("status") == "error"
+                and r3.get("result", {}).get("decision") != "ALLOW"
+                and allows_after == allows_before,
+                "voucher single-use (second use rejected, nothing allowed or logged as ALLOW)",
             )
 
         st = eng.storage.verify_chain()
