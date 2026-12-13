@@ -63,6 +63,5 @@ jobs:
           pip install -e ".[dev]"
       - name: Test (governed-autonomy)
         run: pytest -q
-      # Negative-control step: PENDING. check_negative_controls.py and
-      # tests/test_regressions.py are to be supplied by Damien. When added, this job
-      # must REQUIRE the suite to fail on negative_controls/governed_autonomy_alt.py.
+      - name: Negative controls (every control and mutant must fail the suite)
+        run: python check_negative_controls.py
