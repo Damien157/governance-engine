@@ -45,7 +45,7 @@ pip install -e ".[dev]"
 pytest
 ```
 
-103 tests, all against `governed_autonomy`:
+136 tests, all against `governed_autonomy`:
 
 | File | Tests | Notes |
 |---|---|---|
@@ -53,10 +53,12 @@ pytest
 | `test_soft_limit.py` | 22 | soft gate, pinned revocation lag, revoke points |
 | `test_extra_ported.py` | 10 | fail-closed attacks ported to the fake clock |
 | `test_defects.py` | 14 | regressions for D1 to D4; v3.1 fails them, v3.2 passes |
+| `test_extra_v2_port.py` | 20 | the reviewer's v2 attacks as ported to v3.1, moved here from the repo-root `governed_autonomy/tests/test_extra.py` (11 of them have no counterpart in the other files) |
+| `test_regressions.py` | 13 | holes found by `check_negative_controls.py` (see below) |
 
 These tests are not collected by `scripts/run_all_works_tests.py`; they run in
 their own CI job (`governed-autonomy` in `.github/workflows/ci.yml`, Python
-3.12 and 3.13, pytest only).
+3.12 and 3.13): pytest, then `check_negative_controls.py`.
 
 ## Negative control
 
@@ -68,7 +70,7 @@ show that the test suite can tell a weaker implementation from the reference.
 It is unsafe and must not be used. It is not Damien's work.
 
 Run by hand as the module under test (copy it to a scratch directory as
-`governed_autonomy.py`, with `tests/` beside it) it fails 11 of the 103 tests:
+`governed_autonomy.py`, with `tests/` beside it) it failed 11 of the 103 tests that existed before `test_extra_v2_port.py` and `test_regressions.py`:
 
 - D1: `test_D1_huge_int_must_fail_closed_not_raise` for `x`, `u`, `capability`
   and `governance` (raises `OverflowError`), and
@@ -85,8 +87,30 @@ Run by hand as the module under test (copy it to a scratch directory as
   failure is a reason-string difference, not a D4 defect).
 - `test_soft_limit.py::test_revocation_lag[20.5-False-46.83]` (revokes at 46.80).
 
-CI does not yet enforce that the suite fails on the control (see the PR
-description).
+### Enforced in CI
+
+`check_negative_controls.py` runs the whole suite against the reference module,
+which must pass, and then against:
+
+- every file in `negative_controls/`: the look-alike above, and
+  `governed_autonomy_v3_1.py`, the v3.1 module from the repo-root copy
+  (sha256 `7a9f4cf9…`), kept so the D1 to D4 tests stay proven;
+- 16 single-property mutants of `src/governed_autonomy.py`: risk as a signed
+  sum, soft gate off, no poisoning, bad input not fail-closed, recovery cap
+  off, rising stress capped, no dwell, no revoke, predicate ignored, tier 3
+  unreachable, `k_up = 0` accepted, supervisor re-reading raw input, and D1,
+  D2, D3 and D4 each put back.
+
+Each must make at least one test fail. A mutant whose anchor text is missing or
+appears twice, or that does not compile, is an error, not a catch. If anything
+survives, the step exits 1 and names it.
+
+Its first run found three survivors (signed-sum risk, `k_up = 0` accepted,
+supervisor re-reading raw input). `tests/test_regressions.py` now catches all
+three: 18 of 18. When a new defect is found, add a test that fails on it, add a
+mutant or control that reproduces it, and check that the script catches it.
+Mutant anchors are exact text, so a change to an anchored line must update the
+mutant in the same commit.
 
 ## Known gaps
 
