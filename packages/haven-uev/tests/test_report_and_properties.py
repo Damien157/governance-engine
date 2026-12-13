@@ -149,7 +149,7 @@ def test_report_names_its_inputs_and_build(world: World):
     i = rep["inputs"]
     assert i["audit_rows"] == len(load(world.db).rows)
     assert len(i["evidence_content_digest"]) == 64 and len(i["trust_inputs_digest"]) == 64
-    assert rep["verifier"]["version"] == "0.1.0" and len(rep["verifier"]["build_digest"]) == 64
+    assert rep["verifier"]["version"] == "0.2.0" and len(rep["verifier"]["build_digest"]) == 64
     assert "not independently reviewed" in rep["disclaimer"]
 
 

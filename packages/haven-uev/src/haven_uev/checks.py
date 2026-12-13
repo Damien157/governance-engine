@@ -292,6 +292,9 @@ def _validate_local(a: Dict[str, Any], i: int, n: int, hashes: List[str],
 # ---------------------------------------------------------------------------
 
 def kind_of(row: Row) -> str:
+    if str(row.raw.get("engine_version") or "").startswith("haven-core") and row.raw.get("result") in (
+            "haven_gate", "haven_lifecycle", "haven_rules"):
+        return str(row.raw["result"])        # checked in haven.py
     intent = row.intent
     if isinstance(intent, dict) and set(intent) == {"review_resolution_for"}:
         return "resolution"
@@ -352,7 +355,8 @@ def replay_engine_rule(inputs: Dict[str, Any], t: Dict[str, Any]) -> str:
 
 def check_decision_replay(ev: Evidence) -> CheckResult:
     res = CheckResult("UEV-05", "Decision replay")
-    counts = {"engine": 0, "resolution": 0, "other": 0}
+    counts = {"engine": 0, "resolution": 0, "other": 0,
+              "haven_gate": 0, "haven_lifecycle": 0, "haven_rules": 0}
     unreplayable_allows: List[str] = []
     for row in ev.rows:
         k = kind_of(row)
@@ -378,9 +382,11 @@ def check_decision_replay(ev: Evidence) -> CheckResult:
     if not ev.rows:
         res.indeterminate("evidence contains no audit rows")
     res.stats["rows_by_kind"] = counts
-    res.notes.append("Engine rows: rule table re-implemented from the documented order. Rows "
-                     "written by other components (e.g. the haven-core gate of #71) are not "
-                     "replayed yet; an ALLOW among them makes this check INDETERMINATE.")
+    res.notes.append("Engine rows: rule table re-implemented from the documented order. Haven "
+                     "gate rows: the tighten-only rule (final = strictest of stack and Haven) and "
+                     "the link to the stack row. Haven's own rules are not re-run (content is "
+                     "stored as a hash). Rows of any other kind are not replayed; an ALLOW among "
+                     "them makes this check INDETERMINATE.")
     res.notes.append("Stability-verdict replay needs the raw telemetry measurements, which are not "
                      "recorded yet (see UEV-03).")
     return res
@@ -549,6 +555,8 @@ def not_yet(cid: str, name: str, why: str) -> CheckResult:
 
 
 def run_all(ev: Evidence, trust: TrustInputs, clock: Callable[[], float] = time.time) -> List[CheckResult]:
+    from . import haven  # here, not at module level: haven imports this module
+
     now = float(clock())
     results = {
         "UEV-01": check_audit_chain(ev, trust),
@@ -557,6 +565,9 @@ def run_all(ev: Evidence, trust: TrustInputs, clock: Callable[[], float] = time.
         "UEV-06": check_policy(ev, trust),
         "UEV-10": check_approvals(ev, trust),
     }
+    haven.replay(ev, results["UEV-05"])
+    haven.policy(ev, trust, results["UEV-06"])
+    haven.lifecycle(ev, results["UEV-10"])
     for cid, name, why in NOT_YET:
         results[cid] = not_yet(cid, name, why)
     return [results[k] for k in sorted(results)]
