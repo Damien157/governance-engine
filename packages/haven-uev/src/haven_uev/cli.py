@@ -4,10 +4,13 @@
     haven-uev verify --db audit.db --audit-key audit.pub.pem \\
         [--anchor-key anchor.pub.pem] [--anchors anchors.json] [--chain-id ID] \\
         [--mode exact|prefix --max-unanchored-rows N --max-unanchored-age S] \\
-        [--policy policy.json] --report-key verifier.pem --out report.json
+        [--policy policy.json] [--require all|implemented|UEV-01,...] [--workdir DIR] \
+        --report-key verifier.pem --out report.json
     haven-uev check-report report.json --verifier-key verifier.pub.pem
+    haven-uev summary report.json [--verifier-key verifier.pub.pem]
 
-Exit codes: 0 PASS, 1 FAIL, 2 INDETERMINATE or error.
+Exit codes, from the REQUIRED checks (default: all twelve): 0 PASS, 1 FAIL,
+2 INDETERMINATE or error. The report's overall result always covers all twelve.
 """
 from __future__ import annotations
 
@@ -24,7 +27,9 @@ from .report import (
     generate_keypair,
     load_report_public_key,
     load_signing_key,
+    parse_required,
     sign_report,
+    summary,
     verify_report,
 )
 from .trust import AnchorKey, AuditKey, PolicyRegistry, TrustInputError, TrustInputs, load_pems
@@ -62,12 +67,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     v.add_argument("--max-unanchored-rows", type=int, default=0)
     v.add_argument("--max-unanchored-age", type=float)
     v.add_argument("--policy", help="trusted policy registry (JSON)")
+    v.add_argument("--require", default="all",
+                   help="checks that set the exit code: all (default), implemented, or ids "
+                        "like UEV-01,UEV-02. Recorded in the signed report.")
+    v.add_argument("--workdir", help="where to put the private snapshot (needs ~2x the DB size)")
     v.add_argument("--report-key", required=True, help="verifier Ed25519 private key (PEM)")
     v.add_argument("--out", required=True)
 
     c = sub.add_parser("check-report", help="check a report's signature")
     c.add_argument("report")
     c.add_argument("--verifier-key", required=True)
+
+    sm = sub.add_parser("summary", help="print a readable summary of a report")
+    sm.add_argument("report")
+    sm.add_argument("--verifier-key", help="also check the report's signature")
 
     a = ap.parse_args(argv)
     try:
@@ -84,8 +97,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not verify_report(rep, pub):
                 print("report signature INVALID", file=sys.stderr)
                 return 2
-            print(f"report signature valid; overall {rep.get('overall')}")
-            return exit_code(rep.get("overall"))
+            print(f"report signature valid; overall {rep.get('overall')}; "
+                  f"required {_required_status(rep)}")
+            return exit_code(_required_status(rep))
+        if a.cmd == "summary":
+            with open(a.report, "r", encoding="utf-8") as fh:
+                rep = json.load(fh)
+            sig = "not checked"
+            if a.verifier_key:
+                with open(a.verifier_key, "rb") as fh:
+                    sig = "valid" if verify_report(rep, load_report_public_key(fh.read())) else "INVALID"
+            print(summary(rep, signature=sig))
+            return 2 if sig == "INVALID" else exit_code(_required_status(rep))
         # verify
         policy = None
         if a.policy:
@@ -100,16 +123,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         with open(a.report_key, "rb") as fh:
             key = load_signing_key(fh.read())
-        rep = sign_report(assess(load(a.db), trust), key)
+        required = parse_required(a.require)
+        with load(a.db, workdir=a.workdir) as ev:
+            rep = sign_report(assess(ev, trust, required=required), key)
         _write_new(a.out, json.dumps(rep, indent=2, sort_keys=True).encode(), 0o644)
         for chk in rep["checks"]:
             extra = ",".join(chk["codes"]) or "; ".join(chk["missing_evidence"])
             print(f"{chk['id']} {chk['status']:<13} {extra}")
-        print(f"overall: {rep['overall']} (implemented checks: {rep['implemented_scope']['status']})")
-        return exit_code(rep["overall"])
+        print(f"overall: {rep['overall']} (implemented checks: {rep['implemented_scope']['status']}; "
+              f"required: {rep['required']['status']})")
+        return exit_code(rep["required"]["status"])
     except (EvidenceError, TrustInputError, TypeError, ValueError, OSError) as exc:
         print(f"haven-uev: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
+
+
+def _required_status(rep: dict) -> Optional[str]:
+    req = rep.get("required")
+    return req.get("status") if isinstance(req, dict) else rep.get("overall")
 
 
 if __name__ == "__main__":  # pragma: no cover
