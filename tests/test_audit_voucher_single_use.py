@@ -193,3 +193,74 @@ def test_one_voucher_one_allow_across_processes(tmp):
     results = [q.get(timeout=5) for _ in range(n)]
     assert results.count("ALLOW") == 1, results
     assert _count(eng.storage.db_path, "SELECT COUNT(*) FROM token_blacklist") == 1
+
+
+# --- approval evidence for offline verification ---------------------------
+
+def test_voucher_allow_records_id_and_expiry(tmp):
+    eng = _engine(tmp)
+    token, v = _approved_voucher(eng)
+    r = _run(eng, INTENT, token, approval_voucher=v)
+    md = json.loads(eng.storage.conn.execute(
+        "SELECT metadata FROM audit_log WHERE id = ?", (r["entry_id"],)).fetchone()[0])
+    jti = eng.storage.conn.execute("SELECT jti FROM token_blacklist").fetchone()[0]
+    assert md["approval_voucher_jti"] == jti
+    assert isinstance(md["approval_voucher_expires_at"], int)
+
+
+def _review(eng):
+    token = eng.security.generate_token("agent", "operator")
+    r = _run(eng, INTENT, token)
+    assert r["decision"] == "REVIEW"
+    return r["entry_id"]
+
+
+def _resolution_md(eng, res):
+    return json.loads(eng.storage.conn.execute(
+        "SELECT metadata FROM audit_log WHERE id = ?", (res["resolution_entry_id"],)).fetchone()[0])
+
+
+def test_verified_reviewer_role_is_recorded(tmp):
+    eng = _engine(tmp)
+    tok = eng.security.generate_token("aoife", "reviewer")
+    res = eng.resolve_review(_review(eng), "aoife", True, reviewer_token=tok,
+                             approver_roles={"reviewer"})
+    ev = _resolution_md(eng, res)["reviewer_evidence"]
+    assert ev["role"] == "reviewer" and ev["authenticated_by"] == "engine-token"
+    assert ev["token_id"]
+
+
+def test_resolution_without_token_records_no_evidence(tmp):
+    eng = _engine(tmp)
+    res = eng.resolve_review(_review(eng), "auditor", True)
+    assert _resolution_md(eng, res)["reviewer_evidence"] is None
+
+
+@pytest.mark.parametrize("case", ["other_user", "wrong_role", "forged", "voucher", "system",
+                                  "roles_without_token"])
+def test_bad_reviewer_credentials_are_refused_and_nothing_written(tmp, case):
+    eng = _engine(tmp)
+    rid = _review(eng)
+    n = _count(eng.storage.db_path, "SELECT COUNT(*) FROM audit_log")
+    kw = {"approver_roles": {"reviewer"}}
+    who = "aoife"
+    if case == "other_user":
+        kw["reviewer_token"] = eng.security.generate_token("mallory", "reviewer")
+    elif case == "wrong_role":
+        kw["reviewer_token"] = eng.security.generate_token("aoife", "operator")
+    elif case == "forged":
+        kw["reviewer_token"] = cg.CryptoEngine(private_key_path=None).encode_jwt(
+            {"user": "aoife", "role": "reviewer", "exp": 4102444800})
+    elif case == "voucher":
+        _, v = _approved_voucher(eng)
+        rid = _review(eng)
+        n = _count(eng.storage.db_path, "SELECT COUNT(*) FROM audit_log")
+        kw["reviewer_token"] = v
+    elif case == "system":
+        who = "system"
+        kw["reviewer_token"] = eng.security.generate_token("system", "reviewer")
+    with pytest.raises(cg.GovernanceAuthError):
+        eng.resolve_review(rid, who, True, **kw)
+    assert _count(eng.storage.db_path, "SELECT COUNT(*) FROM audit_log") == n
+    assert _count(eng.storage.db_path,
+                  f"SELECT COUNT(*) FROM review_queue WHERE entry_id='{rid}' AND status='PENDING'") == 1
