@@ -40,6 +40,14 @@ jobs:
         run: python certified_governance_unified.py
       - name: Run all-works suite
         run: python scripts/run_all_works_tests.py
+      - name: Ruff + mypy (haven-uev)
+        run: |
+          ruff check packages/haven-uev
+          mypy packages/haven-uev/src --ignore-missing-imports
+      - name: Package tests (haven-uev)
+        run: |
+          pip install -e "packages/haven-uev[dev]"
+          python -m pytest packages/haven-uev -q
 
   governed-autonomy:
     # Standalone package (packages/governed-autonomy): no runtime deps, its own tests,
