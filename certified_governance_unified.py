@@ -176,6 +176,98 @@ def _audit_hash_body(row: Dict[str, Any], schema: Any) -> bytes:
     return _audit_c14n(base).encode()
 
 # ============================================================================
+# DECISION REPLAY
+# ============================================================================
+# A second, separately written implementation of the decision rule table in
+# CertifiedGovernanceEngine._decide (plus the audit-truncation and voucher
+# paths in execute_governed_action). Every input it needs is recorded in the
+# row's signed metadata, so:
+#   * at decision time, the engine compares its own decision with the replay
+#     and takes the stricter of the two (tighten-only), recording any mismatch;
+#   * at audit time, AuditStorage.replay_decisions() recomputes every row from
+#     its signed inputs and reports any decision looser than the rule allows.
+# Invalid inputs (wrong types, NaN, inf, unknown hint or circuit state) replay
+# as BLOCK. If you change the rule table, change both implementations; the
+# equivalence test in tests/test_audit_decision_replay.py will tell you if
+# they drift apart.
+
+DECISION_RULE_ID = "governance-rule-table/v1"
+DECISION_FLOW_REVIEW_UTILIZATION = 0.9
+_DECISION_RANK = {"ALLOW": 0, "REVIEW": 1, "BLOCK": 2}
+_POLICY_HINTS = ("ALLOW", "REVIEW", "BLOCK")
+_CIRCUIT_STATES = ("CLOSED", "OPEN", "HALF_OPEN")
+
+
+def _json_number(x: Any) -> Any:
+    """A finite number as-is; anything else as a string (NaN/inf aren't JSON).
+    Replay treats the string as invalid, so it can only tighten."""
+    if type(x) in (int, float) and math.isfinite(x):
+        return x
+    return repr(x)
+
+
+def stricter_decision(a: str, b: str) -> str:
+    """The stricter of two decisions; anything unrecognised counts as BLOCK."""
+    ra, rb = _DECISION_RANK.get(a), _DECISION_RANK.get(b)
+    if ra is None or rb is None:
+        return "BLOCK"
+    return a if ra >= rb else b
+
+
+def replay_decision(inputs: Dict[str, Any], thresholds: Dict[str, Any]) -> str:
+    """Recompute ALLOW / REVIEW / BLOCK from recorded inputs. Never raises."""
+    def flag(key: str) -> bool:
+        v = inputs.get(key)
+        if type(v) is not bool:
+            raise ValueError(key)
+        return v
+
+    def num(d: Dict[str, Any], key: str) -> float:
+        v = d.get(key)
+        if type(v) not in (int, float) or not math.isfinite(v):
+            raise ValueError(key)
+        return v
+
+    try:
+        truncated = flag("audit_truncated")
+        voucher = flag("voucher")
+        rate_exceeded = flag("user_rate_exceeded")
+        circuit = inputs.get("circuit_state")
+        hint = inputs.get("policy_hint")
+        if circuit not in _CIRCUIT_STATES or hint not in _POLICY_HINTS:
+            raise ValueError("enum")
+        integrity = num(inputs, "integrity_signal")
+        risk = num(inputs, "risk_signal")
+        flow = num(inputs, "flow_utilization")
+        t_integrity = num(thresholds, "integrity_block_threshold")
+        t_block = num(thresholds, "risk_block_threshold")
+        t_review = num(thresholds, "risk_review_threshold")
+        t_flow = num(thresholds, "flow_review_utilization")
+    except (ValueError, TypeError, AttributeError):
+        return "BLOCK"
+
+    # Hard gates: apply even with a human-approval voucher.
+    if truncated or circuit == "OPEN" or rate_exceeded:
+        return "BLOCK"
+    if integrity > t_integrity:
+        return "BLOCK"
+    if voucher:
+        return "ALLOW"
+    # Documented order: a policy hint is applied before the risk thresholds.
+    if hint == "BLOCK":
+        return "BLOCK"
+    if hint == "REVIEW":
+        return "REVIEW"
+    if risk > t_block:
+        return "BLOCK"
+    if risk > t_review:
+        return "REVIEW"
+    if flow > t_flow:
+        return "REVIEW"
+    return "ALLOW"
+
+
+# ============================================================================
 # MATHEMATICAL SIGNALS (HEURISTIC, DECISION-SUPPORT ONLY)
 # ============================================================================
 
@@ -1227,6 +1319,61 @@ class AuditStorage:
             "integrity_pressure": integrity_pressure,
             "anchor_ok": anchor_ok,
             "anchor_reason": anchor_reason,
+        }
+
+    def replay_decisions(self) -> Dict[str, Any]:
+        """Recompute every replayable row's decision from its signed inputs.
+
+        Runs only on a chain that verifies (signatures, links, anchor), so
+        the inputs and decisions read here are the signed ones. Reports:
+          * ``looser``: rows whose logged decision is less strict than the
+            rule table gives for their own inputs (the serious case);
+          * ``recorded_mismatches``: rows where engine and replay disagreed at
+            decision time (already tightened, listed for follow-up);
+          * ``risk_column_mismatches``: rows whose unsigned ``risk_signal``
+            column differs from the signed input value.
+        Rows written before decision replay (or by paths that don't record
+        inputs) are counted in ``not_replayable``. ``valid`` is False if the
+        chain fails or any row is looser or has a mismatched risk column.
+        """
+        chain = self.verify_chain()
+        if not chain.get("valid"):
+            return {"valid": False, "reason": "chain_invalid", "chain": chain}
+        rows = self.conn.execute(
+            "SELECT id, decision, risk_signal, metadata, hash_schema FROM audit_log "
+            "ORDER BY timestamp ASC, rowid ASC"
+        ).fetchall()
+        looser, recorded, risk_cols = [], [], []
+        checked = not_replayable = 0
+        for r in rows:
+            try:
+                md = json.loads(r["metadata"]) if r["metadata"] else {}
+            except (TypeError, ValueError):
+                md = {}
+            inputs = md.get("decision_inputs") if isinstance(md, dict) else None
+            thresholds = md.get("decision_thresholds") if isinstance(md, dict) else None
+            if r["hash_schema"] != 2 or not isinstance(inputs, dict) or not isinstance(thresholds, dict):
+                not_replayable += 1
+                continue
+            checked += 1
+            replayed = replay_decision(inputs, thresholds)
+            if _DECISION_RANK.get(r["decision"], -1) < _DECISION_RANK[replayed]:
+                looser.append({"id": r["id"], "logged": r["decision"], "rule_gives": replayed})
+            rec = md.get("decision_replay") or {}
+            if rec.get("engine") != rec.get("replay"):
+                recorded.append({"id": r["id"], "engine": rec.get("engine"), "replay": rec.get("replay")})
+            signed_risk = inputs.get("risk_signal")
+            col = r["risk_signal"]
+            if type(signed_risk) in (int, float) and (col is None or float(col) != float(signed_risk)):
+                risk_cols.append({"id": r["id"], "column": col, "signed": signed_risk})
+        return {
+            "valid": not looser and not risk_cols,
+            "rule": DECISION_RULE_ID,
+            "checked": checked,
+            "not_replayable": not_replayable,
+            "looser": looser,
+            "recorded_mismatches": recorded,
+            "risk_column_mismatches": risk_cols,
         }
 
     def stats(self, hours: int = 24) -> Dict[str, Any]:
@@ -2533,6 +2680,35 @@ class CertifiedGovernanceEngine:
                 if user_rate_exceeded:
                     policy_reasons = list(policy_reasons) + ["rate_limit:user_exceeded"]
 
+                # Decision replay (tighten-only). Record every input the rule
+                # used, in the signed metadata, and recompute the decision with
+                # the separately written rule table. Disagreement never
+                # loosens: the stricter decision wins and the mismatch is
+                # logged as a policy reason.
+                decision_thresholds = {
+                    "integrity_block_threshold": _json_number(self.config["integrity_block_threshold"]),
+                    "risk_block_threshold": _json_number(self.config["risk_block_threshold"]),
+                    "risk_review_threshold": _json_number(self.config["risk_review_threshold"]),
+                    "flow_review_utilization": DECISION_FLOW_REVIEW_UTILIZATION,
+                }
+                decision_inputs = {
+                    "audit_truncated": bool(audit_truncated),
+                    "voucher": voucher_claims is not None,
+                    "circuit_state": circuit_state,
+                    "user_rate_exceeded": bool(user_rate_exceeded),
+                    "integrity_signal": _json_number(integrity_signal),
+                    "policy_hint": policy_hint,
+                    "risk_signal": _json_number(risk_signal),
+                    "flow_utilization": _json_number(flow_utilization),
+                }
+                engine_decision = final_decision
+                replayed_decision = replay_decision(decision_inputs, decision_thresholds)
+                final_decision = stricter_decision(engine_decision, replayed_decision)
+                if replayed_decision != engine_decision:
+                    policy_reasons = list(policy_reasons) + [
+                        f"decision_replay_mismatch:{engine_decision}->{replayed_decision}"
+                    ]
+
                 metadata = {
                     "user": user_id,
                     "role": role,
@@ -2542,6 +2718,13 @@ class CertifiedGovernanceEngine:
                     "integrity_signal": integrity_signal,
                     "user_rate_count_last_hour": user_rate_status["count_last_hour"],
                     "user_rate_limit": user_rate_status["limit"],
+                    "decision_inputs": decision_inputs,
+                    "decision_thresholds": decision_thresholds,
+                    "decision_replay": {
+                        "rule": DECISION_RULE_ID,
+                        "engine": engine_decision,
+                        "replay": replayed_decision,
+                    },
                 }
                 if voucher_claims is not None:
                     metadata["approval_voucher_entry_id"] = voucher_claims.get("entry_id")
@@ -2733,7 +2916,7 @@ class CertifiedGovernanceEngine:
         if risk_signal > cfg["risk_review_threshold"]:
             return "REVIEW"
 
-        if flow_utilization > 0.9:
+        if flow_utilization > DECISION_FLOW_REVIEW_UTILIZATION:
             return "REVIEW"
 
         return "ALLOW"
