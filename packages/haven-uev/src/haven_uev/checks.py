@@ -239,12 +239,52 @@ def check_anchor(ev: Evidence, trust: TrustInputs, now: float) -> CheckResult:
                 if type(oldest) in (int, float) and now - oldest > trust.max_unanchored_age_s:
                     res.fail("ANCHOR_STALE", oldest_unanchored_age_s=round(now - oldest, 3),
                              limit_s=trust.max_unanchored_age_s)
-        if any("rekor" in a for a in external):
-            res.notes.append("Rekor receipts are attached but their inclusion proofs are not "
-                             "verified in v0.1; the anchor record signature is.")
+        _check_rekor(external, trust, res)
         res.notes.append("Rollback is judged against the newest checkpoint supplied. Supply one "
                          "obtained independently (e.g. a fresh Rekor query), not from the host.")
     return res
+
+
+def _check_rekor(external: List[Dict[str, Any]], trust: TrustInputs, res: CheckResult) -> None:
+    """Rekor receipts on the (already signature-checked) external anchors."""
+    from .rekor import verify_receipt  # local: keeps cryptography imports lazy
+
+    with_receipt = [a for a in external if "rekor" in a]
+    if trust.require_rekor and len(with_receipt) < len(external):
+        res.indeterminate("an anchor has no Rekor receipt (required)")
+    if not with_receipt:
+        return
+    if not trust.rekor_keys:
+        msg = "no Rekor public key supplied, so Rekor receipts were not checked"
+        if trust.require_rekor:
+            res.indeterminate(msg)
+        else:
+            res.notes.append(msg + "; trust rests on the anchor key alone")
+        return
+    verified = 0
+    last_index = -1
+    for a in with_receipt:   # external is in row_count order
+        akey = next(k for k in trust.anchor_keys if k.kid == a["key_id"])
+        problems: List[str] = []
+        for rk in trust.rekor_keys:
+            problems = verify_receipt(a["rekor"], anchor_key=akey.key, rekor_key=rk.key,
+                                      expected_head=a["chain_head_hash"])
+            if not problems:
+                break
+        if problems:
+            res.fail("REKOR_RECEIPT_INVALID", row_count=a["row_count"], problems=problems[:8])
+            continue
+        verified += 1
+        gidx = a["rekor"]["logIndex"]
+        if gidx <= last_index:
+            res.fail("REKOR_ORDER_REGRESSED", row_count=a["row_count"], log_index=gidx,
+                     detail="a later checkpoint was logged at an earlier Rekor index")
+        last_index = max(last_index, gidx)
+    res.stats.update(rekor_verified=verified, rekor_latest_log_index=last_index if verified else None)
+    if verified:
+        res.notes.append("Rekor receipts verified offline: the anchored heads were recorded in "
+                         "the public log. Whether a NEWER entry exists for the anchor key needs a "
+                         "fresh Rekor query: supply your newest checkpoint.")
 
 
 def _validate_external(a: Dict[str, Any], i: int, trust: TrustInputs, res: CheckResult) -> bool:

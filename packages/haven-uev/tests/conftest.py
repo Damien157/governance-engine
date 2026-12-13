@@ -24,6 +24,7 @@ from governed_stack.audit_anchor import AnchorPublisher, LocalAppendOnlyFileSink
 
 logging.disable(logging.CRITICAL)
 
+ROOT_DIR = Path(__file__).resolve().parents[3]   # the governance-engine repo
 ENGINE_INTENT = {"action": "export", "scope": "partial"}
 SECOND_INTENT = {"action": "export", "scope": "quarterly"}
 BLOCKED_INTENT = {"action": "shell", "command": "rm -rf /"}

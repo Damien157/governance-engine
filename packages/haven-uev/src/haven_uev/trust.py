@@ -65,6 +65,21 @@ class AuditKey:
 
 
 @dataclass(frozen=True)
+class RekorKey:
+    """A Rekor transparency log's public key (ECDSA P-256), e.g. pinned from
+    the Sigstore TUF trusted root."""
+    key: ec.EllipticCurvePublicKey
+    kid: str
+
+    @classmethod
+    def from_pem(cls, pem: bytes) -> "RekorKey":
+        k = _load_public(pem)
+        if not isinstance(k, ec.EllipticCurvePublicKey) or k.curve.name != "secp256r1":
+            raise TrustInputError("Rekor key must be ECDSA P-256")
+        return cls(k, key_id(k))
+
+
+@dataclass(frozen=True)
 class AnchorKey:
     """ECDSA P-256 public key that signs off-box anchor records."""
     key: ec.EllipticCurvePublicKey
@@ -167,6 +182,8 @@ class TrustInputs:
     anchor_mode: str = "exact"                  # "exact" or "prefix"
     max_unanchored_rows: int = 0                # prefix mode only
     max_unanchored_age_s: Optional[float] = None
+    rekor_keys: List[RekorKey] = field(default_factory=list)
+    require_rekor: bool = False
 
     def __post_init__(self) -> None:
         if self.anchor_mode not in ("exact", "prefix"):
@@ -178,6 +195,8 @@ class TrustInputs:
         a = self.max_unanchored_age_s
         if a is not None and (type(a) not in (int, float) or not math.isfinite(a) or a <= 0):
             raise TrustInputError("max_unanchored_age_s must be a positive number")
+        if type(self.require_rekor) is not bool:
+            raise TrustInputError("require_rekor must be true or false")
         if not all(isinstance(x, dict) for x in self.anchors):
             raise TrustInputError("each anchor must be a JSON object")
         audit_ids = {k.kid for k in self.audit_keys}
@@ -194,6 +213,8 @@ class TrustInputs:
             "anchor_mode": self.anchor_mode,
             "max_unanchored_rows": self.max_unanchored_rows,
             "max_unanchored_age_s": self.max_unanchored_age_s,
+            "rekor_keys": sorted(k.kid for k in self.rekor_keys),
+            "require_rekor": self.require_rekor,
         }
         return hashlib.sha256(_c14n(doc)).hexdigest()
 
