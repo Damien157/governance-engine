@@ -270,3 +270,18 @@ def test_registry_rejects_bad_haven_hashes():
     from haven_uev.trust import TrustInputError
     with pytest.raises(TrustInputError):
         PolicyRegistry.from_json({"haven_ruleset_hashes": ["xyz"]})
+
+
+def test_sql_prefilter_never_hides_a_haven_row(h: H, monkeypatch):
+    """The Haven passes read through a SQL pre-filter for speed. With the
+    filter switched off the results must be identical, on genuine and on
+    forged evidence."""
+    import haven_uev.haven as hv
+    h.step("begin_execution", "p1")                       # a defect to find
+    h.craft("haven_gate", dict(h.gate_row("p3"), final_decision="ALLOW"), "ALLOW")
+    with_filter = h.check()
+    monkeypatch.setattr(hv, "HAVEN_WHERE", None)
+    without = h.check()
+    for cid in ("UEV-05", "UEV-06", "UEV-10"):
+        assert with_filter[cid]["codes"] == without[cid]["codes"], cid
+        assert with_filter[cid]["findings"] == without[cid]["findings"], cid

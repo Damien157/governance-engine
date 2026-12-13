@@ -1,9 +1,9 @@
-"""haven-uev: read-only verifier for Haven governance evidence (v0.2).
+"""haven-uev: read-only verifier for Haven governance evidence (v0.3).
 
 Separately implemented; not independently reviewed. Does not import the
 governance engine.
 """
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 from .checks import FAIL, INDETERMINATE, PASS, CheckResult, run_all  # noqa: E402
 from .evidence import Evidence, EvidenceError, load  # noqa: E402

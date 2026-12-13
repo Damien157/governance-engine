@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "haven-uev"
-version = "0.2.0"
+version = "0.3.0"
 description = "Read-only verifier for Haven governance evidence: audit chain, anchors, decision replay, policy, approvals"
 requires-python = ">=3.10"
 # Deliberately no dependency on the governance engine: the verifier must not

@@ -25,6 +25,9 @@ _RANK = {"ALLOW": 0, "REVIEW": 1, "BLOCK": 2}
 _HEX = set("0123456789abcdef")
 
 HAVEN_KINDS = ("haven_gate", "haven_lifecycle", "haven_rules")
+# SQL pre-filter: a superset of haven rows (LIKE is case-insensitive), so no
+# haven row is skipped; haven_kind() re-checks every row exactly.
+HAVEN_WHERE = "o.engine_version LIKE 'haven-core%'"
 
 
 def haven_kind(row: Row) -> Optional[str]:
@@ -50,9 +53,8 @@ def _strictest(a: Any, b: Any) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 def replay(ev: Evidence, res: CheckResult) -> None:
-    by_id = ev.by_id()
     n = 0
-    for row in ev.rows:
+    for row in ev.iter_rows(HAVEN_WHERE):
         if haven_kind(row) != "haven_gate":
             continue
         n += 1
@@ -69,7 +71,7 @@ def replay(ev: Evidence, res: CheckResult) -> None:
         elif row.decision != final:
             res.fail("DECISION_INVALID", entry_id=row.id, detail="row decision differs from final_decision")
         link_id = md.get("haven_for")
-        link = by_id.get(link_id) if isinstance(link_id, str) else None
+        link = ev.get(link_id)
         if link is None or link.index >= row.index:
             res.fail("HAVEN_LINK_INVALID", entry_id=row.id, detail="stack row missing or later")
         elif link.decision not in _RANK or _RANK[str(stack)] < _RANK[link.decision]:
@@ -88,7 +90,7 @@ def policy(ev: Evidence, trust: TrustInputs, res: CheckResult) -> None:
     manifests = 0
     unregistered_note = False
     reg = trust.policy
-    for row in ev.rows:
+    for row in ev.iter_rows(HAVEN_WHERE):
         k = haven_kind(row)
         if k is None:
             continue
@@ -148,17 +150,19 @@ def _manifest_problem(m: Any, prev: Optional[str], last_version: int) -> Optiona
 # ---------------------------------------------------------------------------
 
 def lifecycle(ev: Evidence, res: CheckResult) -> None:
-    gates: Dict[str, List[Row]] = {}
+    # Two passes so memory holds only proposals that have lifecycle steps,
+    # not every gate verdict in the chain.
     steps: Dict[str, List[Row]] = {}
-    for row in ev.rows:
-        k = haven_kind(row)
+    for row in ev.iter_rows(HAVEN_WHERE):
         pid = row.md().get("proposal_id")
-        if not isinstance(pid, str):
-            continue
-        if k == "haven_gate":
-            gates.setdefault(pid, []).append(row)
-        elif k == "haven_lifecycle":
-            steps.setdefault(pid, []).append(row)
+        if isinstance(pid, str) and haven_kind(row) == "haven_lifecycle":
+            steps.setdefault(pid, []).append(row.slim())
+    gates: Dict[str, List[Row]] = {}
+    if steps:
+        for row in ev.iter_rows(HAVEN_WHERE):
+            pid = row.md().get("proposal_id")
+            if isinstance(pid, str) and pid in steps and haven_kind(row) == "haven_gate":
+                gates.setdefault(pid, []).append(row.slim())
     approvals = executions = 0
     for pid, rows in steps.items():
         ok = [r for r in rows if r.md().get("ok") is True and r.decision == "ALLOW"]
