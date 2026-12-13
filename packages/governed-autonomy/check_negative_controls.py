@@ -9,7 +9,10 @@ Runs the whole package suite (tests/) against:
      least one test FAIL.
 
 A mutant whose anchor text is missing or ambiguous, or that does not compile,
-is an ERROR, never "caught". Exit status: 0 if everything behaves, 1 otherwise.
+is an ERROR, never "caught". A candidate counts as caught only when pytest
+reports genuine test failures; a collection or import error, a crash or any
+other non-zero exit is an ERROR. Before checking anything, a self-check runs
+probe modules through the same classifier and exits 1 if one is misclassified. Exit status: 0 if everything behaves, 1 otherwise.
 
 When a new defect is found: add a test that fails on it, add a mutant or a
 control here that reproduces it, and check that this script reports it caught.
@@ -19,6 +22,7 @@ Usage: python check_negative_controls.py [-v]
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -84,8 +88,36 @@ MUTANTS: list[tuple[str, str, str]] = [
 ]
 
 
-def _run_suite(module_text: str) -> tuple[str, str]:
-    """Return (status, detail). status is 'pass', 'fail' or 'error'."""
+def _pytest(root: Path, target: Path, *extra: str) -> tuple[str, str]:
+    """One pytest run. 'fail' only for exit 1 whose summary says 'N failed'.
+
+    A collection error, import error, usage error, crash, kill or empty run is
+    'error'. (With -x, pytest turns a collection error into exit 1, so a module
+    that cannot even be imported would otherwise look like a catch.)
+    """
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    env.pop("PYTHONPATH", None)
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+         "--rootdir", str(root), *extra, str(target)],
+        cwd=root, env=env, capture_output=True, text=True, timeout=600)
+    tail = (proc.stdout.strip().splitlines() or [""])[-1]
+    if proc.returncode == 0:
+        return "pass", tail
+    if proc.returncode == 1 and re.search(r"\b\d+ failed\b", tail):
+        return "fail", tail
+    return "error", f"pytest exit {proc.returncode}, not a plain test failure: {tail}"
+
+
+def _run_suite(module_text: str, whole: bool = False) -> tuple[str, str]:
+    """Return (status, detail). status is 'pass', 'fail' or 'error'.
+
+    whole=True: run the suite in one go (used for the reference, which must pass).
+    Otherwise run each test file on its own with -x: the result is 'fail' if at
+    least one file has a genuine test failure. Files that cannot be imported
+    under the candidate are reported but never count as a catch, and one
+    file's collection error cannot mask or fake another's result.
+    """
     try:
         compile(module_text, "governed_autonomy.py", "exec")
     except SyntaxError as exc:
@@ -96,18 +128,46 @@ def _run_suite(module_text: str) -> tuple[str, str]:
         (root / "src" / "governed_autonomy.py").write_text(module_text)
         shutil.copytree(TESTS, root / "tests",
                         ignore=shutil.ignore_patterns("__pycache__"))
-        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-        env.pop("PYTHONPATH", None)
-        proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
-             "--rootdir", str(root), str(root / "tests")],
-            cwd=root, env=env, capture_output=True, text=True, timeout=600)
-        tail = (proc.stdout.strip().splitlines() or [""])[-1]
-        if proc.returncode == 0:
-            return "pass", tail
-        if proc.returncode == 1:
-            return "fail", tail
-        return "error", f"pytest exit {proc.returncode}: {tail}"
+        if whole:
+            return _pytest(root, root / "tests")
+        files = sorted((root / "tests").glob("test_*.py"))
+        if not files:
+            return "error", "no test files found"
+        results = [(f.name, *_pytest(root, f, "-x")) for f in files]
+        failed = [r for r in results if r[1] == "fail"]
+        if failed:
+            n_err = sum(r[1] == "error" for r in results)
+            return "fail", (f"{failed[0][0]}: {failed[0][2]}"
+                            + (f"; {n_err} file(s) errored" if n_err else ""))
+        if all(r[1] == "pass" for r in results):
+            return "pass", "all files pass"
+        bad = [f"{n}: {d}" for n, s, d in results if s == "error"]
+        return "error", "; ".join(bad[:2])
+
+
+# (probe module text, status it must get). Guards the classifier itself: a
+# control that cannot be imported must be an ERROR, not a catch.
+SELF_CHECK: list[tuple[str, str, str]] = [
+    ("reference itself", None, "pass"),
+    ("raises ImportError at import", 'raise ImportError("probe")\n', "error"),
+    ("reference plus a NameError at import", "REFERENCE\nraise NameError('probe')\n", "error"),
+    ("empty module", "", "error"),
+    ("os._exit(1) at import", "import os\nos._exit(1)\n", "error"),
+]
+
+
+def _self_check(ref: str) -> int:
+    bad = 0
+    for name, text, want in SELF_CHECK:
+        if text is None:
+            text = ref
+        else:
+            text = text.replace("REFERENCE", ref)
+        got, detail = _run_suite(text)
+        if got != want:
+            bad += 1
+            print(f"ERROR    self-check {name}: got {got}, expected {want}  ({detail})")
+    return bad
 
 
 def main() -> int:
@@ -115,7 +175,11 @@ def main() -> int:
     ref = SRC.read_text()
     bad = 0
 
-    status, detail = _run_suite(ref)
+    if _self_check(ref):
+        print("FAIL: the checker's own classifier misclassified a probe")
+        return 1
+
+    status, detail = _run_suite(ref, whole=True)
     print(f"reference  src/governed_autonomy.py: {status}  ({detail})")
     if status != "pass":
         print("FAIL: the reference module must pass the suite")
