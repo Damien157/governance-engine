@@ -1,5 +1,5 @@
 """
-Governed autonomy v3.1.
+Governed autonomy v3.2.
 
 Autonomy level A in {0,1,2,3} for an agent with state x and action u.
 
@@ -24,10 +24,16 @@ Theorem (tested): 0 <= s_n <= max(s_0, 2 s_max, max_k target_k), because each
 supervisor update is a convex combination of the old s and a finite target.
 This is a no-blow-up bound, not a fixed ceiling; if Phi holds at every step,
 s <= max(s_0, (w_v*theta + w_r*epsilon)/decay).
+
+v3.2: overflowing or lying numeric inputs fail closed (A = 0); iteration of
+x and u is bounded and exception-safe; promotion dwell is measured from
+max-seen time. Gate behaviour, lag figures, reason strings and the
+supervisor bound are otherwise unchanged.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields
+import itertools
 import math
 import numbers
 import time
@@ -41,20 +47,53 @@ def _is_real(v) -> bool:
 
 
 def _finite_real(v) -> bool:
-    return _is_real(v) and math.isfinite(v)
+    if not _is_real(v):
+        return False
+    try:
+        return math.isfinite(v)
+    except Exception:
+        return False
+
+
+def _freeze_real(v) -> float | None:
+    """Convert a scalar to a finite float, or None. Never raises.
+
+    bool and str are rejected on the original object, before conversion.
+    The value returned (when not None) is the only value later gates see.
+    """
+    if isinstance(v, bool) or not isinstance(v, numbers.Real):
+        return None
+    try:
+        f = float(v)
+    except Exception:
+        return None
+    if not math.isfinite(f):
+        return None
+    return f
 
 
 def _freeze_vector(v, dim: int) -> tuple[float, ...] | None:
-    """Read v exactly once. Return a tuple of `dim` finite reals, or None."""
+    """Read v exactly once. Return a tuple of `dim` finite reals, or None.
+
+    Iteration is bounded at dim+1 elements so an unbounded iterator cannot
+    exhaust memory. Any exception while materialising the iterable, or while
+    converting an element, is fail-closed.
+    """
     if isinstance(v, (str, bytes)) or v is None:
         return None
     try:
-        out = tuple(v)
-    except TypeError:
+        out = tuple(itertools.islice(iter(v), dim + 1))
+    except Exception:
         return None
-    if len(out) != dim or not all(_finite_real(a) for a in out):
+    if len(out) != dim:
         return None
-    return tuple(float(a) for a in out)
+    frozen: list[float] = []
+    for a in out:
+        f = _freeze_real(a)
+        if f is None:
+            return None
+        frozen.append(f)
+    return tuple(frozen)
 
 
 # ---------- Parameters ----------
@@ -221,19 +260,28 @@ class AutonomyGovernor:
 
     def _read_clock(self) -> float:
         t = self.clock()
-        if not _finite_real(t):
+        try:
+            if isinstance(t, bool) or not isinstance(t, numbers.Real):
+                raise RuntimeError("clock returned a non-finite value")
+            f = float(t)
+        except Exception as exc:
+            raise RuntimeError("clock returned a non-finite value") from exc
+        if not math.isfinite(f):
             raise RuntimeError("clock returned a non-finite value")
-        return float(t)
+        return f
 
     def decide(self, x, u, capability, governance) -> Decision:
         # Read every input exactly once; all gates below use these frozen copies.
         xv = _freeze_vector(x, self.x_dim)
         uv = _freeze_vector(u, self.u_dim)
-        scores_ok = _finite_real(capability) and _finite_real(governance)
+        cap_f = _freeze_real(capability)
+        gov_f = _freeze_real(governance)
+        scores_ok = cap_f is not None and gov_f is not None
 
         now = self._read_clock()
         dt = now - self._last_t
-        self._last_t = max(self._last_t, now)       # a clock going backwards earns nothing
+        mono = max(self._last_t, now)               # a clock going backwards earns nothing
+        self._last_t = mono
 
         ceilings: list[tuple[int, str]] = []
         if xv is None or uv is None or not scores_ok:
@@ -242,8 +290,8 @@ class AutonomyGovernor:
         else:
             if dt > 0:
                 self.sup.step(xv, uv, dt)
-            cap = min(max(float(capability), 0.0), 1.0)
-            gov = min(max(float(governance), 0.0), 1.0)
+            cap = min(max(cap_f, 0.0), 1.0)
+            gov = min(max(gov_f, 0.0), 1.0)
             if not governance_predicate(xv, uv, self.lim):
                 ceilings.append((0, "slash:governance_predicate"))
             # Instant soft gate: above theta_soft, cap at 2 on this call. It only
@@ -255,14 +303,15 @@ class AutonomyGovernor:
             tier = _tier_ceiling(cap, gov, self.level, self.lim)
             ceilings.append((tier, f"tier:{tier}"))
             # Up slow: one tier at a time, and only after a dwell on the governor's clock.
-            dwelt = now - self._level_since >= self.promote_dwell - 1e-9
+            dwelt = mono - self._level_since >= self.promote_dwell - 1e-9
             ceilings.append((self.level + 1 if dwelt else self.level,
                              "slew:one_tier_up" if dwelt else "slew:dwell"))
 
         level = min(c for c, _ in ceilings)
         reasons = tuple(r for c, r in ceilings if c == level)
         if level != self.level:
-            self._level_since = now
+            # Never move _level_since backwards; dwell is measured on max-seen time.
+            self._level_since = mono
         self.level = level
 
         # Signals are computed after the decision and never read back.
