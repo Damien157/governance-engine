@@ -18,7 +18,12 @@ from typing import Any, Dict, List, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from .decision_norm import canonical_decision
+from .decision_norm import (
+    UNKNOWN_DECISION_ERROR,
+    UNKNOWN_DECISION_REASON,
+    canonical_decision,
+    normalize_decision,
+)
 
 # ---------------------------------------------------------------------------
 # Stable error codes
@@ -471,6 +476,34 @@ class DecisionEnvelope(BaseModel):
     solver: Optional[Dict[str, Any]] = None
     audit: Optional[Dict[str, Any]] = None
     notes: Optional[List[str]] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalise_decision(cls, data: Any) -> Any:
+        """Fail closed on the decision, once, at construction.
+
+        BLOCK in any case/whitespace is BLOCK. Anything else that is not an
+        exactly spelled decision (unknown word, "review", "allow", "", None, a
+        non-string) becomes BLOCK, with the reason appended and error_code set
+        only when the envelope has none (a hard-block code is kept). Runs
+        before field validation, so a None / non-str decision is BLOCK rather
+        than a ValidationError. The caller's dict and reason list are not
+        mutated. Assigning decision on an existing instance is not re-checked.
+        """
+        if not isinstance(data, dict) or "decision" not in data:
+            return data
+        decision, ok = normalize_decision(data["decision"])
+        out = dict(data)
+        out["decision"] = decision
+        if not ok:
+            reasons = out.get("reasons")
+            if reasons is None:
+                out["reasons"] = [UNKNOWN_DECISION_REASON]
+            elif isinstance(reasons, (list, tuple)):
+                out["reasons"] = [*reasons, UNKNOWN_DECISION_REASON]
+            if out.get("error_code") is None:
+                out["error_code"] = UNKNOWN_DECISION_ERROR
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -1124,6 +1157,8 @@ def normalize_envelope(raw: dict) -> Dict[str, Any]:
                 dumped[k] = v
         return dumped
     except ValidationError:
+        # Still never hand back a raw decision string.
+        out["decision"] = canonical_decision(out.get("decision"))
         return out
 
 
