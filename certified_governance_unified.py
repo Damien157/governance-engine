@@ -119,6 +119,10 @@ class GovernanceAuthError(ValueError):
 class VoucherMismatchError(ValueError):
     """A valid voucher that is bound to a different intent."""
 
+
+class VoucherAlreadyUsedError(GovernanceAuthError):
+    """A voucher whose single use was already recorded (atomically, in the DB)."""
+
 GENESIS_HASH = "0" * 64
 
 # Audit row hash-body versions (column audit_log.hash_schema).
@@ -723,6 +727,17 @@ class AuditStorage:
         cur.execute(
             "CREATE INDEX IF NOT EXISTS idx_review_status ON review_queue(status, created_at)"
         )
+        # Same table SecurityLayer creates. Created here too so a voucher
+        # can be consumed inside the audit transaction (log_decision
+        # consume_voucher_jti) even when AuditStorage is used on its own.
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS token_blacklist (
+                jti TEXT PRIMARY KEY,
+                revoked_at REAL
+            )
+            """
+        )
         self.conn.commit()
 
         # Prefer insertion order (rowid) over timestamp when seeding tip —
@@ -928,9 +943,17 @@ class AuditStorage:
         engine_version: str = "CertifiedGovernanceEngine v1.0",
         environment_id: str = "default",
         enqueue_review: bool = True,
+        consume_voucher_jti: Optional[str] = None,
     ) -> str:
         """
         Log a governed decision into the audit chain.
+
+        ``consume_voucher_jti`` records a single-use approval voucher as used
+        in the SAME transaction as this row: a plain INSERT into
+        ``token_blacklist`` whose PRIMARY KEY makes the use atomic, also
+        across processes sharing the DB. If the jti is already there, nothing
+        is written and ``VoucherAlreadyUsedError`` is raised; if the row
+        fails to commit, the voucher is not consumed.
 
         ``enqueue_review=False`` records a REVIEW row *without* adding it to
         ``review_queue`` (atomic: no PENDING window). Use it for terminal
@@ -976,60 +999,19 @@ class AuditStorage:
             signature = base64.b64encode(self.crypto.sign(body)).decode()
 
             cur = self.conn.cursor()
-            cur.execute(
-                """
-                INSERT INTO audit_log
-                (id, timestamp, decision, result, verification_score, risk_signal,
-                 anomaly_signal, policy_reasons, metadata, trace_id,
-                 intent_envelope, prev_hash, entry_hash, signature,
-                 engine_version, environment_id, hash_schema)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    entry_id,
-                    ts,
-                    decision,
-                    result,
-                    verification_score,
-                    risk_signal,
-                    anomaly_signal,
-                    policy_reasons_json,
-                    metadata_json,
-                    trace_id or "",
-                    json.dumps(envelope),
-                    prev_hash,
-                    entry_hash,
-                    signature,
-                    engine_version,
-                    environment_id,
-                    AUDIT_HASH_SCHEMA,
-                ),
-            )
-            if cur.execute(
-                "SELECT 1 FROM audit_meta WHERE key = ?", (self._CUTOVER_KEY,)
-            ).fetchone() is None:
-                # First v2 row in this DB: record the signed boundary in the
-                # same transaction, so it commits iff the row does.
-                cur.execute(
-                    "INSERT INTO audit_meta (key, value, signature) VALUES (?, ?, ?)",
-                    (
-                        self._CUTOVER_KEY,
-                        _audit_c14n({"first_v2_id": entry_id}),
-                        base64.b64encode(
-                            self.crypto.sign(self._cutover_payload(entry_id))
-                        ).decode(),
-                    ),
+            try:
+                self._append_row_locked(
+                    cur, entry_id, ts, decision, result, verification_score,
+                    risk_signal, anomaly_signal, policy_reasons_json, metadata_json,
+                    trace_id, envelope, prev_hash, entry_hash, signature,
+                    engine_version, environment_id, enqueue_review,
+                    consume_voucher_jti,
                 )
-            if decision == "REVIEW" and enqueue_review:
-                # Same connection, same transaction as the INSERT above --
-                # committed together, so the audit log and the review
-                # queue can never disagree about whether this entry is
-                # pending human review.
-                cur.execute(
-                    "INSERT INTO review_queue (entry_id, status, created_at) VALUES (?, 'PENDING', ?)",
-                    (entry_id, ts),
-                )
-            self.conn.commit()
+                self.conn.commit()
+            except BaseException:
+                # Leave nothing half-written on the shared connection.
+                self.conn.rollback()
+                raise
             self._last_hash = entry_hash
             self._last_ts = ts
             self._seq += 1
@@ -1040,6 +1022,79 @@ class AuditStorage:
                 # only guards a shorter prefix), so do not fail the append.
                 logger.warning("audit anchor update failed: %s", _digest_tag(error_digest(e)))
         return entry_id
+
+    def _append_row_locked(
+        self, cur, entry_id, ts, decision, result, verification_score,
+        risk_signal, anomaly_signal, policy_reasons_json, metadata_json,
+        trace_id, envelope, prev_hash, entry_hash, signature,
+        engine_version, environment_id, enqueue_review, consume_voucher_jti,
+    ) -> None:
+        """Statements of one append; caller holds _chain_lock and commits."""
+        if consume_voucher_jti is not None:
+            if not isinstance(consume_voucher_jti, str) or not consume_voucher_jti:
+                raise ValueError("consume_voucher_jti must be a non-empty string")
+            try:
+                cur.execute(
+                    "INSERT INTO token_blacklist (jti, revoked_at) VALUES (?, ?)",
+                    (consume_voucher_jti, ts),
+                )
+            except sqlite3.IntegrityError:
+                raise VoucherAlreadyUsedError(
+                    "approval voucher has already been used"
+                ) from None
+        cur.execute(
+            """
+            INSERT INTO audit_log
+            (id, timestamp, decision, result, verification_score, risk_signal,
+             anomaly_signal, policy_reasons, metadata, trace_id,
+             intent_envelope, prev_hash, entry_hash, signature,
+             engine_version, environment_id, hash_schema)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                entry_id,
+                ts,
+                decision,
+                result,
+                verification_score,
+                risk_signal,
+                anomaly_signal,
+                policy_reasons_json,
+                metadata_json,
+                trace_id or "",
+                json.dumps(envelope),
+                prev_hash,
+                entry_hash,
+                signature,
+                engine_version,
+                environment_id,
+                AUDIT_HASH_SCHEMA,
+            ),
+        )
+        if cur.execute(
+            "SELECT 1 FROM audit_meta WHERE key = ?", (self._CUTOVER_KEY,)
+        ).fetchone() is None:
+            # First v2 row in this DB: record the signed boundary in the
+            # same transaction, so it commits iff the row does.
+            cur.execute(
+                "INSERT INTO audit_meta (key, value, signature) VALUES (?, ?, ?)",
+                (
+                    self._CUTOVER_KEY,
+                    _audit_c14n({"first_v2_id": entry_id}),
+                    base64.b64encode(
+                        self.crypto.sign(self._cutover_payload(entry_id))
+                    ).decode(),
+                ),
+            )
+        if decision == "REVIEW" and enqueue_review:
+            # Same connection, same transaction as the INSERT above --
+            # committed together, so the audit log and the review
+            # queue can never disagree about whether this entry is
+            # pending human review.
+            cur.execute(
+                "INSERT INTO review_queue (entry_id, status, created_at) VALUES (?, 'PENDING', ?)",
+                (entry_id, ts),
+            )
 
     def enqueue_pending_review(self, entry_id: str) -> bool:
         """Queue an existing audit entry for human REVIEW if not already queued.
@@ -2740,23 +2795,43 @@ class CertifiedGovernanceEngine:
                 # Log — also breaker-guarded, since this is a real DB write
                 # + RSA-PSS sign. If it fails, we must NOT report the
                 # decision as if it had been durably, verifiably recorded.
+                # F-04: a voucher-backed ALLOW consumes the voucher in the
+                # same DB transaction as its audit row (atomic single use,
+                # also across processes). A voucher whose use is already
+                # recorded turns this into a logged BLOCK.
+                consume_jti: Optional[str] = None
+                if voucher_claims is not None and final_decision == "ALLOW":
+                    consume_jti = voucher_claims.get("jti") or None
+                    if consume_jti is None:
+                        final_decision = "BLOCK"
+                        policy_reasons = list(policy_reasons) + ["approval_voucher_missing_jti"]
                 try:
                     async def _write_log():
-                        return self.storage.log_decision(
-                            intent=redacted_intent,
-                            decision=final_decision,
-                            result=self._result_status(final_decision),
-                            verification_score=0.9 if final_decision == "ALLOW" else 0.3,
-                            risk_signal=risk_signal,
-                            anomaly_signal=anomaly_signal["anomaly_signal"],
-                            policy_reasons=policy_reasons,
-                            metadata=metadata,
-                            trace_id=trace_id,
-                            engine_version="CertifiedGovernanceEngine v1.0",
-                            environment_id=environment_id,
-                        )
+                        def _log(decision_, reasons_, jti_):
+                            return self.storage.log_decision(
+                                intent=redacted_intent,
+                                decision=decision_,
+                                result=self._result_status(decision_),
+                                verification_score=0.9 if decision_ == "ALLOW" else 0.3,
+                                risk_signal=risk_signal,
+                                anomaly_signal=anomaly_signal["anomaly_signal"],
+                                policy_reasons=reasons_,
+                                metadata=metadata,
+                                trace_id=trace_id,
+                                engine_version="CertifiedGovernanceEngine v1.0",
+                                environment_id=environment_id,
+                                consume_voucher_jti=jti_,
+                            )
+                        try:
+                            return _log(final_decision, policy_reasons, consume_jti), None
+                        except VoucherAlreadyUsedError:
+                            reasons_ = list(policy_reasons) + ["approval_voucher_already_used"]
+                            return _log("BLOCK", reasons_, None), reasons_
 
-                    entry_id = await self.breaker.call(_write_log)
+                    entry_id, used_reasons = await self.breaker.call(_write_log)
+                    if used_reasons is not None:
+                        final_decision = "BLOCK"
+                        policy_reasons = used_reasons
                     logged = True
                 except Exception as e:
                     # Fail closed: an ALLOW that never made it into the
@@ -2778,19 +2853,10 @@ class CertifiedGovernanceEngine:
 
                 self._update_business_metrics(final_decision, user_id, intent)
 
-                # F-04: single-use approval vouchers. Revoke the voucher's
-                # jti only after a successful ALLOW that was durably logged.
-                # If hard safety gates forced BLOCK (circuit open, rate
-                # limit, integrity pressure) or the audit write failed, the
-                # voucher is left intact so the caller can retry.
-                if (
-                    voucher_claims is not None
-                    and final_decision == "ALLOW"
-                    and logged
-                ):
-                    voucher_jti = voucher_claims.get("jti")
-                    if voucher_jti:
-                        self.security.revoke_token(voucher_jti)
+                # F-04: the voucher was consumed inside the ALLOW row's
+                # transaction above (log_decision consume_voucher_jti). If
+                # hard safety gates forced BLOCK or the audit write failed,
+                # nothing was consumed and the caller can retry.
 
                 result = {
                     "status": "success" if logged else "degraded",
