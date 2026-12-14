@@ -1,4 +1,4 @@
-# haven-uev 0.3: Unified Evidence Verifier
+# haven-uev 0.4: Unified Evidence Verifier
 
 A read-only verifier for Haven governance evidence. It answers one question from the evidence and
 separately supplied trust inputs, without trusting the engine's word: do the records support the
@@ -19,10 +19,10 @@ call it independent until an external engineer has evaluated it.
 
 ## Checks
 
-| Check | v0.1 | Detects |
+| Check | Implemented | Detects |
 |---|---|---|
 | UEV-01 audit chain | **yes** | `AUDIT_HASH_MISMATCH`, `AUDIT_SIGNATURE_INVALID`, `AUDIT_SEQUENCE_GAP`, `AUDIT_SCHEMA_INVALID`, `AUDIT_ORDER_INVALID`, `AUDIT_DUPLICATE` |
-| UEV-02 external anchor | **yes** | `AUDIT_TRUNCATED`, `ANCHOR_HEAD_MISMATCH`, `ANCHOR_UNTRUSTED`, `ANCHOR_SIGNATURE_INVALID`, `ANCHOR_CHAIN_MISMATCH`, `ANCHOR_LINK_BROKEN`, `ANCHOR_FORK`, `UNANCHORED_ROWS`, `ANCHOR_STALE` (exact and prefix modes) |
+| UEV-02 external anchor | **yes** | `AUDIT_TRUNCATED`, `ANCHOR_HEAD_MISMATCH`, `ANCHOR_UNTRUSTED`, `ANCHOR_SIGNATURE_INVALID`, `ANCHOR_CHAIN_MISMATCH`, `ANCHOR_LINK_BROKEN`, `ANCHOR_FORK`, `UNANCHORED_ROWS`, `ANCHOR_STALE` (exact and prefix modes); Rekor receipts: `REKOR_RECEIPT_INVALID`, `REKOR_ORDER_REGRESSED` |
 | UEV-05 decision replay | **yes** (engine rule table; #71 gate: tighten-only rule and stack link) | `DECISION_LOOSER_THAN_RULE`, `VOUCHER_WITHOUT_APPROVAL`, `DECISION_INVALID`, `DECISION_EVIDENCE_MISSING`, `HAVEN_LINK_INVALID` |
 | UEV-06 policy | **partial** | `POLICY_UNKNOWN` (substitution), `POLICY_NOT_EFFECTIVE`; #71: `POLICY_NOT_MANIFESTED` (rule set not the latest manifest in the chain), `HAVEN_MANIFEST_INVALID`, `POLICY_BINDING_MISMATCH` |
 | UEV-10 approvals | **yes** (engine vouchers; #71 lifecycle) | `APPROVAL_REUSED`, `APPROVAL_OVERRODE_BLOCK`, `APPROVAL_EXPIRED`, `APPROVAL_INTENT_MISMATCH`, `APPROVAL_UNAUTHORIZED`, `APPROVAL_INVALID`; #71: `EXECUTION_DUPLICATE`, `EXECUTION_UNAUTHORIZED`, `EXECUTION_AFTER_REVOKE`, `EXECUTION_WITHOUT_DECISION` |
@@ -38,7 +38,9 @@ gives the result over the five implemented checks.
   host. The on-box anchor alone gives INDETERMINATE: it is signed with the audit key itself.
 - **Someone holding the audit key can rewrite and re-sign history**: UEV-01 passes, and UEV-02
   catches it against an earlier external checkpoint (tested).
-- **Rekor inclusion proofs aren't verified in v0.1**; the anchor record's ECDSA signature is.
+- **Rekor receipts are verified offline** (`--rekor-key`, see below), which shows each anchored
+  head was recorded in the public log. That can't show no newer entry exists: rollback still needs
+  a fresh Rekor query for your newest checkpoint. Consistency between Rekor tree heads isn't checked.
 - **Key validity periods aren't recorded**, so a row signed by a later-retired key still passes.
 - **#71 gate rows**: the verifier checks the tighten-only rule, the link to the stack row, that each
   decision's rule set is the latest manifest in the chain, manifest hashes and links, and the
@@ -90,6 +92,7 @@ Example: hourly, alert on exit code 1 (tampering found) or 2 (missing evidence/e
 haven-uev verify --db /var/lib/haven/audit.db --require implemented \
   --audit-key /etc/haven-uev/audit.pub.pem \
   --anchor-key /etc/haven-uev/anchor.pub.pem --anchors /var/lib/haven-uev/latest-checkpoint.json \
+  --rekor-key /etc/haven-uev/rekor.sigstore.dev.pub --require-rekor \
   --chain-id prod-eu-1 --policy /etc/haven-uev/policy.json \
   --report-key /etc/haven-uev/verifier.pem --workdir /var/tmp \
   --out /var/lib/haven-uev/reports/$(date -u +%Y%m%dT%H%M%SZ).json
@@ -103,6 +106,26 @@ showed at that time.
 check, every failure code with how many rows and the first one affected, and what evidence is
 missing, after checking the report's signature.
 
+## Rekor receipts
+
+Anchors published through the engine's `RekorAnchorSink` carry the receipt Sigstore's Rekor log
+returned. With `--rekor-key` (Rekor's public key, pinned from the Sigstore TUF trusted root; this
+repo has it at `config/rekor/rekor.sigstore.dev.pub`), each receipt is checked offline:
+
+- the entry is a hashedrekord over exactly the anchor's chain-head hash, with the anchor's own key
+  and a valid signature by it;
+- the log id matches the Rekor key, and the uuid matches the entry's leaf hash;
+- the inclusion proof leads to the tree root, and Rekor's signed checkpoint commits to that root;
+- Rekor's signed entry timestamp covers the entry, its time and its index;
+- later checkpoints sit at later Rekor indexes.
+
+So an anchor can't be forged after the fact by someone holding only the anchor key: the public log
+would have to contain it. `--require-rekor` makes an anchor without a verified receipt
+INDETERMINATE. Without `--rekor-key`, receipts are noted but unchecked.
+
+Checked against a real receipt from rekor.sigstore.dev (`tests/fixtures/rekor_live`), against the
+engine's own Rekor sink, and the Merkle proof against a brute-force tree.
+
 ## Use
 
 ```bash
@@ -111,6 +134,7 @@ haven-uev keygen --out-private verifier.pem --out-public verifier.pub.pem
 haven-uev verify --db audit.db \
   --audit-key audit.pub.pem \
   --anchor-key anchor.pub.pem --anchors anchors.json --chain-id prod-eu-1 \
+  --rekor-key rekor.sigstore.dev.pub --require-rekor \
   --policy policy.json \
   --report-key verifier.pem --out report.json
 haven-uev check-report report.json --verifier-key verifier.pub.pem
@@ -151,8 +175,8 @@ the other four values, so keep a separate entry without the ceiling for them.
    device-key history.
 5. **UEV-11/12**: an execution layer that records envelopes, nonces and actuator outcomes, plus an
    external inventory of effects.
-6. Rekor receipt verification; key validity periods; signed policy-rotation history.
+6. Rekor tree-head consistency proofs; key validity periods; signed policy-rotation history.
 
 ## Tests
 
-`python -m pytest packages/haven-uev -q`: 101 tests: 79 on engine evidence (including bounded memory, snapshot clean-up, monitoring exit codes and the summary), 22 on evidence from `GovernedStack` with the #71 haven-core governor (skipped when #71's haven-core isn't installed). Mutation-checked: 14 engine rules, 14 Haven rules and the never-silence rule.
+`python -m pytest packages/haven-uev -q`: 133 tests: 32 on Rekor receipts (real Sigstore receipt, the engine's Rekor sink, brute-force Merkle trees), 79 on engine evidence (including bounded memory, snapshot clean-up, monitoring exit codes and the summary), 22 on evidence from `GovernedStack` with the #71 haven-core governor (skipped when #71's haven-core isn't installed). Mutation-checked: 14 engine rules, 14 Haven rules, 13 Rekor rules and the never-silence rule.

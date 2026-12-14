@@ -3,6 +3,7 @@
     haven-uev keygen --out-private verifier.pem --out-public verifier.pub.pem
     haven-uev verify --db audit.db --audit-key audit.pub.pem \\
         [--anchor-key anchor.pub.pem] [--anchors anchors.json] [--chain-id ID] \\
+        [--rekor-key rekor.pub.pem [--require-rekor]] \\
         [--mode exact|prefix --max-unanchored-rows N --max-unanchored-age S] \\
         [--policy policy.json] [--require all|implemented|UEV-01,...] [--workdir DIR] \
         --report-key verifier.pem --out report.json
@@ -38,7 +39,15 @@ from .report import (
     summary,
     verify_report,
 )
-from .trust import AnchorKey, AuditKey, PolicyRegistry, TrustInputError, TrustInputs, load_pems
+from .trust import (
+    AnchorKey,
+    AuditKey,
+    PolicyRegistry,
+    RekorKey,
+    TrustInputError,
+    TrustInputs,
+    load_pems,
+)
 
 
 def _write_new(path: str, data: bytes, mode: int) -> None:
@@ -73,6 +82,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     v.add_argument("--anchor-key", action="append", default=[], help="trusted anchor public key (PEM)")
     v.add_argument("--anchors", help="trusted checkpoint(s): one anchor record or a JSON list")
     v.add_argument("--chain-id")
+    v.add_argument("--rekor-key", action="append", default=[],
+                   help="Rekor log public key (PEM), to verify anchors' Rekor receipts offline")
+    v.add_argument("--require-rekor", action="store_true",
+                   help="an anchor without a verified Rekor receipt is not a PASS")
     v.add_argument("--mode", choices=("exact", "prefix"), default="exact")
     v.add_argument("--max-unanchored-rows", type=int, default=0)
     v.add_argument("--max-unanchored-age", type=float)
@@ -144,6 +157,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             anchors=_anchors(a.anchors), policy=policy, expected_chain_id=a.chain_id,
             anchor_mode=a.mode, max_unanchored_rows=a.max_unanchored_rows,
             max_unanchored_age_s=a.max_unanchored_age,
+            rekor_keys=[RekorKey.from_pem(p) for p in load_pems(a.rekor_key)],
+            require_rekor=a.require_rekor,
         )
         with open(a.report_key, "rb") as fh:
             key = load_signing_key(fh.read())
