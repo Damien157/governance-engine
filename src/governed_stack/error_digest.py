@@ -86,6 +86,7 @@ BUILTIN_EXCEPTIONS = frozenset(
 )
 BUILTIN_EXCEPTION_NAMES = frozenset(c.__name__ for c in BUILTIN_EXCEPTIONS)
 REPO_EXCEPTIONS = frozenset({
+    ("certified_governance_unified", "AuditWriterLockTimeout"),
     ("certified_governance_unified", "GovernanceAuthError"),
     ("certified_governance_unified", "VoucherMismatchError"),
     ("governed_stack.bio_semantic_judge", "StubScorerError"),

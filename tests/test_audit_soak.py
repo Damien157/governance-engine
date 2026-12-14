@@ -6,8 +6,9 @@ SQLite WAL expectations (AuditStorage):
     across tip read → monotonic timestamp → hash/sign → INSERT → tip update.
     (0.4.3: timestamp must be assigned under that lock; assigning it before the
     lock let link order diverge from ``verify_chain`` timestamp order.)
-  - Multi-process concurrent writers to one audit DB are not supported for a
-    valid hash chain — use one process (or an external single-writer queue).
+  - Multi-process writers to one audit DB: each append also takes an fcntl.flock
+    on the sidecar "<db>.lock" plus BEGIN IMMEDIATE and re-reads the tip from
+    the DB, so processes cannot fork the chain (tests/test_audit_single_writer_lock.py).
   - Identical intents may hit GovernanceCache (TTL) and skip a new audit row —
     this soak uses unique nonces so each call writes a chain entry
   - Call AuditStorage.close() after the soak to release the thread-local

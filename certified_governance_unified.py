@@ -82,6 +82,7 @@ resolve_signing_key_provider = _kp.resolve_signing_key_provider
 # === CORE ENGINE ===
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import logging
@@ -101,6 +102,11 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import jwt
 import psutil
+
+try:  # POSIX advisory lock for the audit single-writer lock
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX: BEGIN IMMEDIATE only
+    _fcntl = None
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
@@ -122,6 +128,21 @@ class VoucherMismatchError(ValueError):
 
 class VoucherAlreadyUsedError(GovernanceAuthError):
     """A voucher whose single use was already recorded (atomically, in the DB)."""
+
+
+class AuditWriterLockTimeout(RuntimeError):
+    """The audit single-writer lock was not acquired within the timeout.
+
+    Fail closed: the append is refused and nothing is written. The engine
+    turns this into a BLOCK with reasons audit_log_unavailable +
+    audit_writer_lock_timeout. An append never proceeds without the lock.
+    """
+
+
+# Seconds an append waits for the cross-process audit writer lock before it
+# fails closed (AuditWriterLockTimeout). Override per AuditStorage or with
+# GOVERNANCE_AUDIT_LOCK_TIMEOUT.
+AUDIT_WRITER_LOCK_TIMEOUT_S = 10.0
 
 GENESIS_HASH = "0" * 64
 
@@ -671,13 +692,37 @@ class AuditStorage:
     and exportable reports.
 
     Concurrent appends: WAL + per-thread connections allow parallel DB I/O,
-    but hash-chain linking requires a single logical writer — ``_chain_lock``
-    serializes tip read → monotonic timestamp → hash/sign → INSERT → tip update.
+    but hash-chain linking requires a single writer. Each append holds, in
+    order: ``_chain_lock`` (threads of this object), an exclusive
+    ``fcntl.flock`` on the sidecar ``<db>.lock`` (every process and every
+    AuditStorage object on this DB), and a ``BEGIN IMMEDIATE`` transaction
+    (SQLite's own write lock). Under all three it re-reads the chain tip from
+    the DB, so a tip cached by this object can never be stale: no fork, no
+    duplicate prev_hash, no interleaving. If the flock is not acquired within
+    ``writer_lock_timeout`` the append raises AuditWriterLockTimeout and
+    writes nothing (fail closed).
     """
 
-    def __init__(self, db_path: str, crypto: CryptoEngine, anchor_path: Optional[str] = None):
+    def __init__(
+        self,
+        db_path: str,
+        crypto: CryptoEngine,
+        anchor_path: Optional[str] = None,
+        *,
+        writer_lock_timeout: Optional[float] = None,
+    ):
         self.db_path = db_path
         self.crypto = crypto
+        if writer_lock_timeout is None:
+            env = os.environ.get("GOVERNANCE_AUDIT_LOCK_TIMEOUT", "").strip()
+            writer_lock_timeout = float(env) if env else AUDIT_WRITER_LOCK_TIMEOUT_S
+        self.writer_lock_timeout = float(writer_lock_timeout)
+        # Cross-process single-writer lock: a sidecar file next to the DB.
+        # In-memory / URI DBs have no stable path; there BEGIN IMMEDIATE (and
+        # _chain_lock) are the writer lock.
+        self.lock_path: Optional[str] = None
+        if db_path != ":memory:" and not str(db_path).startswith("file:") and _fcntl is not None:
+            self.lock_path = str(db_path) + ".lock"
         # Truncation guard: a signed head anchor {seq, head_hash} kept in a
         # sidecar file next to (not inside) the DB, advanced monotonically
         # after each committed append. See _check_anchor / docs/AUDIT_TRAIL.md.
@@ -948,6 +993,38 @@ class AuditStorage:
             return False, "head_mismatch"
         return True, "anchor:ok"
 
+    @contextlib.contextmanager
+    def _writer_lock(self):
+        """Exclusive cross-process audit writer lock (flock on lock_path).
+
+        Polls a non-blocking flock until writer_lock_timeout, then raises
+        AuditWriterLockTimeout. Never yields without holding the lock.
+        """
+        if self.lock_path is None:
+            yield
+            return
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            deadline = time.monotonic() + max(0.0, self.writer_lock_timeout)
+            delay = 0.001
+            while True:
+                try:
+                    _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                    break
+                except (BlockingIOError, InterruptedError):
+                    if time.monotonic() >= deadline:
+                        raise AuditWriterLockTimeout(
+                            "audit writer lock not acquired within timeout"
+                        ) from None
+                    time.sleep(delay)
+                    delay = min(delay * 2, 0.02)
+            try:
+                yield
+            finally:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
     def close(self) -> None:
         """Close the thread-local SQLite connection if present and clear it."""
         conn = getattr(self._local, "conn", None)
@@ -1013,42 +1090,61 @@ class AuditStorage:
         entry_id = str(uuid.uuid4())
         envelope = {"data": base64.b64encode(json.dumps(intent).encode()).decode()}
 
-        # Hold _chain_lock across: assign ts → read tip → hash/sign → INSERT
-        # → commit → update tip. Timestamp must be taken under the lock so
-        # verify_chain (ORDER BY timestamp, rowid) matches link order. Taking
-        # time.time() *before* the lock let thread A stamp earlier than B but
-        # acquire the lock after B — prev_hash linked to B while timestamp
-        # order put A first → broken chain under parallel writers.
-        with self._chain_lock:
-            ts = time.time()
-            if ts <= self._last_ts:
-                # Strictly monotonic under the writer lock (clock skew / ties).
-                ts = self._last_ts + 1e-6
-            prev_hash = self._last_hash
-            # v2: metadata / policy_reasons are stored as canonical JSON and
-            # that exact text is inside the hashed + signed body.
-            metadata_json = _audit_c14n(metadata or {})
-            policy_reasons_json = _audit_c14n(policy_reasons or [])
-            body = _audit_hash_body(
-                {
-                    "id": entry_id,
-                    "ts": ts,
-                    "decision": decision,
-                    "result": result,
-                    "envelope": envelope,
-                    "prev_hash": prev_hash,
-                    "engine_version": engine_version,
-                    "environment_id": environment_id,
-                    "metadata": metadata_json,
-                    "policy_reasons": policy_reasons_json,
-                },
-                AUDIT_HASH_SCHEMA,
-            )
-            entry_hash = hashlib.sha256(body).hexdigest()
-            signature = base64.b64encode(self.crypto.sign(body)).decode()
-
-            cur = self.conn.cursor()
+        # Hold _chain_lock (threads), the flock on <db>.lock (processes and
+        # other AuditStorage objects) and BEGIN IMMEDIATE across: read tip
+        # from the DB → assign ts → hash/sign → INSERT → commit → anchor.
+        # The tip is re-read under the locks, never trusted from this
+        # object's cache: another writer may have appended since. Timestamp
+        # must be taken under the lock so verify_chain (ORDER BY timestamp,
+        # rowid) matches link order (0.4.3).
+        with self._chain_lock, self._writer_lock():
+            conn = self.conn
+            if conn.in_transaction:
+                # Leave nothing pending from an earlier statement on this
+                # thread's connection inside the audit transaction.
+                conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
             try:
+                tip = conn.execute(
+                    "SELECT entry_hash, timestamp FROM audit_log "
+                    "ORDER BY timestamp DESC, rowid DESC LIMIT 1"
+                ).fetchone()
+                if tip is None:
+                    prev_hash, last_ts, seq = GENESIS_HASH, 0.0, 0
+                else:
+                    prev_hash = tip["entry_hash"]
+                    last_ts = float(tip["timestamp"] or 0.0)
+                    if prev_hash == self._last_hash:
+                        seq = self._seq
+                    else:
+                        seq = int(conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0])
+                ts = time.time()
+                if ts <= last_ts:
+                    # Strictly monotonic under the writer lock (clock skew / ties).
+                    ts = last_ts + 1e-6
+                # v2: metadata / policy_reasons are stored as canonical JSON and
+                # that exact text is inside the hashed + signed body.
+                metadata_json = _audit_c14n(metadata or {})
+                policy_reasons_json = _audit_c14n(policy_reasons or [])
+                body = _audit_hash_body(
+                    {
+                        "id": entry_id,
+                        "ts": ts,
+                        "decision": decision,
+                        "result": result,
+                        "envelope": envelope,
+                        "prev_hash": prev_hash,
+                        "engine_version": engine_version,
+                        "environment_id": environment_id,
+                        "metadata": metadata_json,
+                        "policy_reasons": policy_reasons_json,
+                    },
+                    AUDIT_HASH_SCHEMA,
+                )
+                entry_hash = hashlib.sha256(body).hexdigest()
+                signature = base64.b64encode(self.crypto.sign(body)).decode()
+
+                cur = conn.cursor()
                 self._append_row_locked(
                     cur, entry_id, ts, decision, result, verification_score,
                     risk_signal, anomaly_signal, policy_reasons_json, metadata_json,
@@ -1056,14 +1152,14 @@ class AuditStorage:
                     engine_version, environment_id, enqueue_review,
                     consume_voucher_jti,
                 )
-                self.conn.commit()
+                conn.commit()
             except BaseException:
                 # Leave nothing half-written on the shared connection.
-                self.conn.rollback()
+                conn.rollback()
                 raise
             self._last_hash = entry_hash
             self._last_ts = ts
-            self._seq += 1
+            self._seq = seq + 1
             try:
                 self._write_anchor(self._seq, entry_hash)
             except Exception as e:
@@ -2967,14 +3063,18 @@ class CertifiedGovernanceEngine:
                     # BLOCK result explaining why.
                     # Exception TYPE + keyed digest only: storage text can
                     # carry query values or row content.
+                    lock_timeout = isinstance(e, AuditWriterLockTimeout)
                     logger.error(
-                        "Audit log write failed, failing closed: %s",
+                        "Audit log write failed, failing closed%s: %s",
+                        " (audit writer lock timeout)" if lock_timeout else "",
                         _digest_tag(error_digest(e)),
                     )
                     final_decision = "BLOCK"
                     entry_id = None
                     logged = False
                     policy_reasons = list(policy_reasons) + ["audit_log_unavailable"]
+                    if lock_timeout:
+                        policy_reasons.append("audit_writer_lock_timeout")
 
                 self._update_business_metrics(final_decision, user_id, intent)
 
