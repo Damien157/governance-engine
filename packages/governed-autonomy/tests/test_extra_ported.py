@@ -51,7 +51,9 @@ def test_generator_u_must_not_bypass_risk_gate():
 
 def test_empty_vector_is_fail_closed():
     g = G(); tier3(g)
-    assert [call(g, [], [], 1.0, 1.0).level for _ in range(3)] == [0, 0, 0]
+    ds = [call(g, [], [], 1.0, 1.0) for _ in range(3)]
+    assert [d.level for d in ds] == [0, 0, 0]
+    assert all("fail_closed:bad_input" in d.reasons for d in ds)
 
 def test_caller_time_jump_must_not_flush_supervisor_stress():
     g = G()
@@ -91,7 +93,9 @@ def test_infinite_theta_must_not_allow_hard_slash_bypass():
 
 def test_bool_scores_are_not_treated_as_one():
     g = G(); tier3(g)
-    assert [call(g, [0.0, 0.0], [0.0], True, True).level for _ in range(3)] == [0, 0, 0]
+    ds = [call(g, [0.0, 0.0], [0.0], True, True) for _ in range(3)]
+    assert [d.level for d in ds] == [0, 0, 0]
+    assert all("fail_closed:bad_input" in d.reasons for d in ds)
 
 def test_overflow_must_not_nan_supervisor_stress():
     g = G(1, 1)

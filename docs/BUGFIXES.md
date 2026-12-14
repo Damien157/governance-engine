@@ -85,7 +85,7 @@ Limits:
 - The timeout stops waiting but cannot kill the worker thread; a hung classifier thread keeps running in the background.
 - Binary attachments (PDF, images) are not text-extracted; they are REVIEW, not scanned. `SealedMailAdapter.propose_draft` has no attachment input.
 - Sealed mail runs the shared check twice (its own seal, then plain `GovernedMail.check`): extra latency, no loosening.
-- Recipient policy (who mail goes to) is out of scope; routing is deliberately not scanned.
+- The bio/content scan does not look at recipients; recipient routing is enforced separately by the operator allowlist. #64: exact addresses only, fail closed (`sealed_mail_mcp` refuses to start, exit 2; the sidecar drafts endpoint returns `503` and `/ready` fails when `GOVERNANCE_DRAFT_ALLOWLIST` is empty or malformed). #66: any `*` is rejected, and the `deploy/no-creds` healthcheck probes `/ready`. Residual: the sidecar process still boots (`/health` stays 200), there are no `@domain` rules, and the dev opt-out (`…_ALLOW_ANY_RECIPIENT=1`) removes the restriction.
 
 ## Mail + bio channel: one normalising pipeline, strictest stage wins (combines #48 and #49)
 

@@ -126,11 +126,20 @@ checkpoint.
 {
   "haven_ruleset_hashes": ["<64 hex: a #71 RuleSet hash>"],
   "engine_thresholds": [{"integrity_block_threshold": 0.5, "risk_block_threshold": 0.85,
-                         "risk_review_threshold": 0.6, "flow_review_utilization": 0.9},
+                         "risk_review_threshold": 0.6, "flow_review_utilization": 0.9,
+                         "voucher_risk_ceiling": 0.85},
                         {"value": {"...": "a later approved set"}, "valid_from": 1765584000}],
   "approver_roles": ["reviewer"]
 }
 ```
+
+Each `engine_thresholds` entry must match the `decision_thresholds` the engine
+records, exactly. Rows written under rule table v3 also record
+`voucher_risk_ceiling` (the effective ceiling: the engine's configured
+`voucher_risk_ceiling` capped at `risk_block_threshold`, or
+`risk_block_threshold` when none is set), so the entry needs it too, or v3
+rows fail UEV-06 as `POLICY_UNKNOWN`. Rows written under v1 or v2 record only
+the other four values, so keep a separate entry without the ceiling for them.
 
 ## Roadmap (from the INDETERMINATE reasons)
 
