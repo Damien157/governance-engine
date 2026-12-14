@@ -470,4 +470,8 @@ CASES += [
          patches=(('            conn.execute("BEGIN IMMEDIATE")\n',
                    "            pass  # MUTATION\n"),),
          tests=(AWL + "test_begin_immediate_serialises_a_writer_without_the_flock",)),
+    dict(id="awl-anchor-cached-seq", title="anchor seq counts this object's appends, not the DB's", file=ENGINE,
+         patches=(("            self._seq = seq + 1\n", "            self._seq += 1  # MUTATION\n"),),
+         tests=(AWL + "test_voucher_consume_and_anchor_stay_atomic_under_concurrent_writers",)),
 ]
+
