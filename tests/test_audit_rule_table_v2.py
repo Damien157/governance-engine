@@ -23,12 +23,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 V1 = "governance-rule-table/v1"
 V2 = "governance-rule-table/v2"
+V3 = "governance-rule-table/v3"
 
 THRESHOLDS = {
     "integrity_block_threshold": 0.5,
     "risk_block_threshold": 0.8,
     "risk_review_threshold": 0.5,
     "flow_review_utilization": 0.9,
+    "voucher_risk_ceiling": 0.8,
 }
 
 
@@ -103,10 +105,11 @@ _MISSING = object()
 # The versions
 # ============================================================================
 
-def test_current_rule_id_is_v2():
-    assert cg.DECISION_RULE_ID == V2
+def test_current_rule_id_is_v3():
+    assert cg.DECISION_RULE_ID == V3
     assert cg.DECISION_RULE_ID_V1 == V1 and cg.DECISION_RULE_ID_V2 == V2
-    assert cg.DECISION_RULE_IDS == (V1, V2)
+    assert cg.DECISION_RULE_ID_V3 == V3
+    assert cg.DECISION_RULE_IDS == (V1, V2, V3)
 
 
 # ============================================================================
@@ -135,11 +138,11 @@ def test_review_hint_with_risk_block_end_to_end(eng):
     assert res["decision"] == "BLOCK"
     r = row(eng, res["entry_id"])
     assert r["decision"] == "BLOCK"
-    assert r["metadata"]["decision_replay"] == {"rule": V2, "engine": "BLOCK", "replay": "BLOCK"}
+    assert r["metadata"]["decision_replay"] == {"rule": V3, "engine": "BLOCK", "replay": "BLOCK"}
     assert not any(p.startswith("decision_replay_mismatch") for p in r["policy_reasons"])
     out = eng.storage.replay_decisions()
     assert out["valid"] and out["looser"] == [] and out["recorded_mismatches"] == []
-    assert out["rule"] == V2 and out["rules"] == {V2: 1}
+    assert out["rule"] == V3 and out["rules"] == {V3: 1}
 
 
 def test_risk_exactly_at_block_threshold_is_not_a_block(eng):
@@ -205,14 +208,14 @@ def test_v1_and_v2_differ_only_on_review_hint_with_risk_block():
 # Unknown or missing rule id fails closed
 # ============================================================================
 
-@pytest.mark.parametrize("bad", ["governance-rule-table/v3", "governance-rule-table/V2", "", None,
+@pytest.mark.parametrize("bad", ["governance-rule-table/v4", "governance-rule-table/V2", "", None,
                                  2, b"governance-rule-table/v2", ["governance-rule-table/v2"]])
 def test_unknown_rule_id_replays_as_block(bad):
     assert cg.replay_decision(inputs(), THRESHOLDS, bad) == "BLOCK"
     assert cg.replay_decision(inputs(policy_hint="REVIEW"), THRESHOLDS, bad) == "BLOCK"
 
 
-@pytest.mark.parametrize("bad", ["governance-rule-table/v3", None, 7, _MISSING])
+@pytest.mark.parametrize("bad", ["governance-rule-table/v4", None, 7, _MISSING])
 def test_row_with_unknown_or_missing_rule_id_is_reported_looser(eng, bad):
     entry = write_row(eng, "REVIEW", bad, policy_hint="REVIEW", risk_signal=0.3)
     out = eng.storage.replay_decisions()
@@ -252,7 +255,7 @@ def test_v1_row_written_before_the_change_replays_with_no_mismatch(eng):
     out = eng.storage.replay_decisions()
     assert out["valid"], out
     assert out["looser"] == [] and out["recorded_mismatches"] == []
-    assert out["checked"] == 4 and out["rules"] == {V1: 3, V2: 1}
+    assert out["checked"] == 4 and out["rules"] == {V1: 3, V3: 1}
     assert row(eng, v1_soft)["decision"] == "REVIEW"
 
 
@@ -269,7 +272,7 @@ def test_same_row_claiming_v2_is_looser(eng):
 # NaN risk still blocks
 # ============================================================================
 
-@pytest.mark.parametrize("rule", [V1, V2])
+@pytest.mark.parametrize("rule", [V1, V2, V3])
 @pytest.mark.parametrize("hint", ["ALLOW", "REVIEW"])
 def test_nan_risk_replays_as_block(rule, hint):
     assert cg.replay_decision(inputs(policy_hint=hint, risk_signal="nan"), THRESHOLDS, rule) == "BLOCK"
@@ -282,7 +285,7 @@ def test_nan_risk_blocks_end_to_end(eng, hint):
     assert res["decision"] == "BLOCK"
     r = row(eng, res["entry_id"])
     assert r["metadata"]["decision_inputs"]["risk_signal"] == "nan"
-    assert r["metadata"]["decision_replay"]["rule"] == V2
+    assert r["metadata"]["decision_replay"]["rule"] == V3
     assert eng.storage.replay_decisions()["valid"]
 
 
@@ -328,13 +331,23 @@ def test_v1_row_after_a_v2_row_is_a_downgrade(eng):
     out = eng.storage.replay_decisions()
     assert out["valid"] is False
     assert out["looser"] == []
-    assert out["rule_downgrades"] == [{"id": late, "rule": V1, "after": V2}]
+    assert out["rule_downgrades"] == [{"id": late, "rule": V1, "after": V3}]
 
 
-def test_upgrade_v1_then_v2_has_no_downgrade(eng):
+def test_upgrade_v1_then_v2_then_v3_has_no_downgrade(eng):
     write_row(eng, "BLOCK", V1, risk_signal=0.95)
-    run(eng, "ALLOW", 0.1)
     write_row(eng, "BLOCK", V2, risk_signal=0.95)
+    run(eng, "ALLOW", 0.1)
     out = eng.storage.replay_decisions()
     assert out["valid"], out
     assert out["rule_downgrades"] == []
+
+
+def test_v2_row_after_a_v3_row_is_a_downgrade(eng):
+    """A v2 engine still running after v3 would let a voucher over the ceiling
+    through; its row must not pass as a clean v2 replay."""
+    run(eng, "ALLOW", 0.1)
+    late = write_row(eng, "BLOCK", V2, risk_signal=0.95)
+    out = eng.storage.replay_decisions()
+    assert out["valid"] is False
+    assert out["rule_downgrades"] == [{"id": late, "rule": V2, "after": V3}]

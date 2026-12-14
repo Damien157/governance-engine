@@ -25,6 +25,7 @@ THRESHOLDS = {
     "risk_block_threshold": 0.8,
     "risk_review_threshold": 0.5,
     "flow_review_utilization": 0.9,
+    "voucher_risk_ceiling": 0.8,
 }
 
 
@@ -93,7 +94,8 @@ def row(eng, entry_id):
     ({"circuit_state": "HALF_OPEN"}, "ALLOW"),
     ({"user_rate_exceeded": True}, "BLOCK"),
     ({"audit_truncated": True}, "BLOCK"),
-    ({"voucher": True, "risk_signal": 0.99, "policy_hint": "BLOCK"}, "ALLOW"),  # human approved
+    ({"voucher": True, "risk_signal": 0.8, "policy_hint": "REVIEW"}, "ALLOW"),  # human approved, at the ceiling
+    ({"voucher": True, "risk_signal": 0.99, "policy_hint": "BLOCK"}, "BLOCK"),  # rule table v3: over the voucher ceiling
     ({"voucher": True, "circuit_state": "OPEN"}, "BLOCK"),       # hard gates still apply
     ({"voucher": True, "integrity_signal": 0.9}, "BLOCK"),
     ({"voucher": True, "user_rate_exceeded": True}, "BLOCK"),
@@ -143,6 +145,7 @@ def test_replay_agrees_with_engine_decide_on_20000_inputs(eng):
         "risk_block_threshold": cfg["risk_block_threshold"],
         "risk_review_threshold": cfg["risk_review_threshold"],
         "flow_review_utilization": cg.DECISION_FLOW_REVIEW_UTILIZATION,
+        "voucher_risk_ceiling": eng._voucher_risk_ceiling(),
     }
     edges = [0.0, 0.5, 0.8, 0.9, 1.0, cfg["risk_review_threshold"], cfg["risk_block_threshold"],
              cfg["integrity_block_threshold"]]

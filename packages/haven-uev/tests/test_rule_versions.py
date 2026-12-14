@@ -11,8 +11,10 @@ from haven_uev.checks import replay_engine_rule
 
 V1 = "governance-rule-table/v1"
 V2 = "governance-rule-table/v2"
+V3 = "governance-rule-table/v3"
 T = {"integrity_block_threshold": 0.5, "risk_block_threshold": 0.8,
-     "risk_review_threshold": 0.5, "flow_review_utilization": 0.9}
+     "risk_review_threshold": 0.5, "flow_review_utilization": 0.9,
+     "voucher_risk_ceiling": 0.8}
 
 
 def inputs(**kw):
@@ -44,6 +46,35 @@ def test_unchanged_cases(rule, kw, expected):
     assert replay_engine_rule(inputs(**kw), T, rule) == expected
 
 
-@pytest.mark.parametrize("bad", ["governance-rule-table/v3", "", None, 2])
+@pytest.mark.parametrize("bad", ["governance-rule-table/v4", "", None, 2])
 def test_unknown_rule_blocks(bad):
     assert replay_engine_rule(inputs(), T, bad) == "BLOCK"
+
+
+# --- v3: hard ceiling on vouchers ---------------------------------------------
+
+@pytest.mark.parametrize("risk,expected", [(0.1, "ALLOW"), (0.8, "ALLOW"), (0.81, "BLOCK"), (0.95, "BLOCK")])
+def test_v3_voucher_ceiling(risk, expected):
+    assert replay_engine_rule(inputs(voucher=True, risk_signal=risk), T, V3) == expected
+
+
+@pytest.mark.parametrize("rule", [V1, V2])
+def test_v1_v2_voucher_ignores_the_ceiling(rule):
+    assert replay_engine_rule(inputs(voucher=True, risk_signal=0.95), T, rule) == "ALLOW"
+
+
+@pytest.mark.parametrize("bad", [None, "nan", float("nan"), float("inf"), "0.9", True])
+def test_v3_missing_or_invalid_ceiling_blocks(bad):
+    t = dict(T)
+    if bad is None:
+        del t["voucher_risk_ceiling"]
+    else:
+        t["voucher_risk_ceiling"] = bad
+    assert replay_engine_rule(inputs(voucher=True), t, V3) == "BLOCK"
+
+
+def test_v3_matches_v2_without_a_voucher():
+    for hint in ("ALLOW", "REVIEW", "BLOCK"):
+        for risk in (0.0, 0.5, 0.6, 0.8, 0.81, 1.0):
+            i = inputs(policy_hint=hint, risk_signal=risk)
+            assert replay_engine_rule(i, T, V3) == replay_engine_rule(i, T, V2)

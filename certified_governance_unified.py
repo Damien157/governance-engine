@@ -204,16 +204,21 @@ def _audit_hash_body(row: Dict[str, Any], schema: Any) -> bytes:
 #       The REVIEW hint returned before the risk-block check, so it softened a
 #       risk BLOCK to REVIEW (fail-open ordering).
 #   v2: hard gates, BLOCK hint, risk > block, REVIEW hint, risk > review, flow.
-#       A risk BLOCK takes precedence over a REVIEW hint. New decisions use v2.
+#       A risk BLOCK takes precedence over a REVIEW hint.
+#   v3: as v2, plus a hard ceiling on approval vouchers: a vouchered action
+#       whose risk at use time is over voucher_risk_ceiling (default: the
+#       risk-block threshold) is BLOCKed. A voucher overrides a REVIEW, never
+#       a risk BLOCK. New decisions use v3.
 
 DECISION_RULE_ID_V1 = "governance-rule-table/v1"
 DECISION_RULE_ID_V2 = "governance-rule-table/v2"
-DECISION_RULE_IDS = (DECISION_RULE_ID_V1, DECISION_RULE_ID_V2)
+DECISION_RULE_ID_V3 = "governance-rule-table/v3"
+DECISION_RULE_IDS = (DECISION_RULE_ID_V1, DECISION_RULE_ID_V2, DECISION_RULE_ID_V3)
 # Rule versions only move forward along the log: once a row records v2, a
 # later row recording v1 means an old engine (or a rollback) is still writing
 # softer decisions, and the audit reports it as a downgrade.
-_DECISION_RULE_ORDER = {DECISION_RULE_ID_V1: 1, DECISION_RULE_ID_V2: 2}
-DECISION_RULE_ID = DECISION_RULE_ID_V2
+_DECISION_RULE_ORDER = {DECISION_RULE_ID_V1: 1, DECISION_RULE_ID_V2: 2, DECISION_RULE_ID_V3: 3}
+DECISION_RULE_ID = DECISION_RULE_ID_V3
 DECISION_FLOW_REVIEW_UTILIZATION = 0.9
 _DECISION_RANK = {"ALLOW": 0, "REVIEW": 1, "BLOCK": 2}
 _POLICY_HINTS = ("ALLOW", "REVIEW", "BLOCK")
@@ -270,6 +275,9 @@ def replay_decision(inputs: Dict[str, Any], thresholds: Dict[str, Any],
         t_block = num(thresholds, "risk_block_threshold")
         t_review = num(thresholds, "risk_review_threshold")
         t_flow = num(thresholds, "flow_review_utilization")
+        # v3 only: a missing or invalid ceiling replays as BLOCK.
+        t_ceiling = (num(thresholds, "voucher_risk_ceiling")
+                     if rule_id == DECISION_RULE_ID_V3 else None)
     except (ValueError, TypeError, AttributeError):
         return "BLOCK"
 
@@ -279,6 +287,9 @@ def replay_decision(inputs: Dict[str, Any], thresholds: Dict[str, Any],
     if integrity > t_integrity:
         return "BLOCK"
     if voucher:
+        # v3: hard ceiling. Above it not even a human approval allows.
+        if t_ceiling is not None and risk > t_ceiling:
+            return "BLOCK"
         return "ALLOW"
     if hint == "BLOCK":
         return "BLOCK"
@@ -290,7 +301,7 @@ def replay_decision(inputs: Dict[str, Any], thresholds: Dict[str, Any],
         if risk > t_block:
             return "BLOCK"
     else:
-        # v2: a risk BLOCK takes precedence over a REVIEW hint.
+        # v2 and v3: a risk BLOCK takes precedence over a REVIEW hint.
         if risk > t_block:
             return "BLOCK"
         if hint == "REVIEW":
@@ -2599,6 +2610,20 @@ class CertifiedGovernanceEngine:
             "actions_by_action": {},
         }
 
+    def _voucher_risk_ceiling(self) -> Any:
+        """The v3 voucher ceiling: the configured value, or the risk-block
+        threshold when none is set."""
+        c = self.config.get("voucher_risk_ceiling")
+        return self.config["risk_block_threshold"] if c is None else c
+
+    def _within_voucher_ceiling(self, risk_signal: Any) -> bool:
+        """True only when both the risk and the ceiling are finite numbers and
+        the risk is at or below the ceiling. Anything else fails closed."""
+        c = self._voucher_risk_ceiling()
+        ok = (type(c) in (int, float) and math.isfinite(c)
+              and type(risk_signal) in (int, float) and math.isfinite(risk_signal))
+        return ok and risk_signal <= c
+
     @staticmethod
     def _default_config() -> Dict[str, Any]:
         return {
@@ -2620,6 +2645,10 @@ class CertifiedGovernanceEngine:
             "risk_block_threshold": 0.8,
             "risk_review_threshold": 0.5,
             "integrity_block_threshold": 0.5,
+            # Hard ceiling for approval vouchers (rule table v3). None means
+            # the risk-block threshold: a voucher can override a REVIEW but
+            # never a risk BLOCK. A non-finite value blocks every voucher.
+            "voucher_risk_ceiling": None,
         }
 
     # ------------------------------------------------------------------
@@ -2693,10 +2722,15 @@ class CertifiedGovernanceEngine:
                 policy_hint = policy_result["decision_hint"]
                 policy_reasons = policy_result["reasons"]
 
-            # Signals
+            # Signals. On the voucher path the risk is still computed from the
+            # policy's own verdict on this intent, not from the voucher's ALLOW,
+            # so the v3 ceiling compares the real risk at use time.
+            risk_hint = policy_hint
+            if voucher_claims is not None:
+                risk_hint = self.policy_engine.evaluate(intent)["decision_hint"]
             anomaly_signal = self._calculate_anomaly_signal()
             risk_signal_result = self.signals.risk_signal(
-                verification_score=0.9 if policy_hint == "ALLOW" else 0.3,
+                verification_score=0.9 if risk_hint == "ALLOW" else 0.3,
                 anomaly_score=anomaly_signal["anomaly_signal"],
                 flow_utilization=flow_utilization,
             )
@@ -2775,6 +2809,9 @@ class CertifiedGovernanceEngine:
                         final_decision = "BLOCK"
                     elif integrity_signal > self.config["integrity_block_threshold"]:
                         final_decision = "BLOCK"
+                    elif not self._within_voucher_ceiling(risk_signal):
+                        final_decision = "BLOCK"
+                        policy_reasons = list(policy_reasons) + ["voucher_risk_ceiling:exceeded"]
                     else:
                         final_decision = "ALLOW"
                 else:
@@ -2805,6 +2842,7 @@ class CertifiedGovernanceEngine:
                     "risk_block_threshold": _json_number(self.config["risk_block_threshold"]),
                     "risk_review_threshold": _json_number(self.config["risk_review_threshold"]),
                     "flow_review_utilization": DECISION_FLOW_REVIEW_UTILIZATION,
+                    "voucher_risk_ceiling": _json_number(self._voucher_risk_ceiling()),
                 }
                 decision_inputs = {
                     "audit_truncated": bool(audit_truncated),
