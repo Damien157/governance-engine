@@ -185,3 +185,25 @@ def test_rekor_receipts_and_fresh_rollback_check(tmp_path, anchor_key):
     out = anc.verify(rekor=check)
     assert not out["valid"]
     assert any(r.startswith("rollback:rekor_reference_ahead") for r in out["reasons"]), out["reasons"]
+
+
+@pytest.mark.parametrize("tamper", [
+    "UPDATE govkit_risk_commitments SET opening_r = opening_r + 1 WHERE seq = (SELECT MIN(seq) FROM govkit_risk_commitments)",
+    "UPDATE govkit_risk_commitments SET signature = substr(signature, 1, 8) || '00' || substr(signature, 11) "
+    "WHERE seq = (SELECT MAX(seq) FROM govkit_risk_commitments)",
+])
+@pytest.mark.parametrize("heartbeat", [False, True])
+def test_publish_refuses_an_invalid_local_chain(tmp_path, anchor_key, tamper, heartbeat):
+    """With no earlier anchors the only thing standing between a corrupt chain and an
+    off-box anchor is publish()'s own local verification. A bad chain must never be anchored."""
+    eng, tok = make(tmp_path)
+    act(eng, tok, 3)
+    sink = aa.LocalAppendOnlyFileSink(str(tmp_path / "a.jsonl"))
+    anc = eng.commitment_anchor(sink, anchor_key)
+    assert anc.snapshot()["ok"]
+    eng.storage.conn.execute(tamper)
+    eng.storage.conn.commit()
+    assert not anc.snapshot()["ok"]
+    with pytest.raises(aa.AnchorRefused, match="local_chain_invalid"):
+        anc.publish(heartbeat=heartbeat)
+    assert sink.read_all() == []                      # nothing was published
