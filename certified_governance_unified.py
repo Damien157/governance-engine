@@ -97,7 +97,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import jwt
 import psutil
@@ -118,6 +118,10 @@ class GovernanceAuthError(ValueError):
 
 class VoucherMismatchError(ValueError):
     """A valid voucher that is bound to a different intent."""
+
+
+class VoucherAlreadyUsedError(GovernanceAuthError):
+    """A voucher whose single use was already recorded (atomically, in the DB)."""
 
 GENESIS_HASH = "0" * 64
 
@@ -174,6 +178,147 @@ def _audit_hash_body(row: Dict[str, Any], schema: Any) -> bytes:
     base["metadata"] = md
     base["policy_reasons"] = pr
     return _audit_c14n(base).encode()
+
+# ============================================================================
+# DECISION REPLAY
+# ============================================================================
+# A second, separately written implementation of the decision rule table in
+# CertifiedGovernanceEngine._decide (plus the audit-truncation and voucher
+# paths in execute_governed_action). Every input it needs is recorded in the
+# row's signed metadata, so:
+#   * at decision time, the engine compares its own decision with the replay
+#     and takes the stricter of the two (tighten-only), recording any mismatch;
+#   * at audit time, AuditStorage.replay_decisions() recomputes every row from
+#     its signed inputs and reports any decision looser than the rule allows.
+# Invalid inputs (wrong types, NaN, inf, unknown hint or circuit state) replay
+# as BLOCK. If you change the rule table, change both implementations; the
+# equivalence test in tests/test_audit_decision_replay.py will tell you if
+# they drift apart.
+#
+# Rule-table versions. Every row records the rule id it was decided under (in
+# the signed metadata, decision_replay.rule), and the auditor replays each row
+# under its own rule id, so rows written before a rule change still replay
+# cleanly. An unknown or missing rule id replays as BLOCK, like any other
+# invalid input.
+#   v1: hard gates, BLOCK hint, REVIEW hint, risk > block, risk > review, flow.
+#       The REVIEW hint returned before the risk-block check, so it softened a
+#       risk BLOCK to REVIEW (fail-open ordering).
+#   v2: hard gates, BLOCK hint, risk > block, REVIEW hint, risk > review, flow.
+#       A risk BLOCK takes precedence over a REVIEW hint.
+#   v3: as v2, plus two limits on approval vouchers, checked at use time: a
+#       policy BLOCK on the intent beats the voucher, and so does a risk over
+#       voucher_risk_ceiling (default: the risk-block threshold). The ceiling
+#       can be set lower than the risk-block threshold, never higher: the
+#       effective ceiling is min(voucher_risk_ceiling, risk_block_threshold).
+#       A voucher overrides a REVIEW, never a BLOCK. For vouchered rows,
+#       policy_hint records the policy's own verdict. New decisions use v3.
+
+DECISION_RULE_ID_V1 = "governance-rule-table/v1"
+DECISION_RULE_ID_V2 = "governance-rule-table/v2"
+DECISION_RULE_ID_V3 = "governance-rule-table/v3"
+DECISION_RULE_IDS = (DECISION_RULE_ID_V1, DECISION_RULE_ID_V2, DECISION_RULE_ID_V3)
+# Rule versions only move forward along the log: once a row records v2, a
+# later row recording v1 means an old engine (or a rollback) is still writing
+# softer decisions, and the audit reports it as a downgrade.
+_DECISION_RULE_ORDER = {DECISION_RULE_ID_V1: 1, DECISION_RULE_ID_V2: 2, DECISION_RULE_ID_V3: 3}
+DECISION_RULE_ID = DECISION_RULE_ID_V3
+DECISION_FLOW_REVIEW_UTILIZATION = 0.9
+_DECISION_RANK = {"ALLOW": 0, "REVIEW": 1, "BLOCK": 2}
+_POLICY_HINTS = ("ALLOW", "REVIEW", "BLOCK")
+_CIRCUIT_STATES = ("CLOSED", "OPEN", "HALF_OPEN")
+
+
+def _json_number(x: Any) -> Any:
+    """A finite number as-is; anything else as a string (NaN/inf aren't JSON).
+    Replay treats the string as invalid, so it can only tighten."""
+    if type(x) in (int, float) and math.isfinite(x):
+        return x
+    return repr(x)
+
+
+def stricter_decision(a: str, b: str) -> str:
+    """The stricter of two decisions; anything unrecognised counts as BLOCK."""
+    ra, rb = _DECISION_RANK.get(a), _DECISION_RANK.get(b)
+    if ra is None or rb is None:
+        return "BLOCK"
+    return a if ra >= rb else b
+
+
+def replay_decision(inputs: Dict[str, Any], thresholds: Dict[str, Any],
+                    rule_id: Any = DECISION_RULE_ID) -> str:
+    """Recompute ALLOW / REVIEW / BLOCK from recorded inputs under the given
+    rule-table version (default: the current one). An unknown rule id gives
+    BLOCK. Never raises."""
+    def flag(key: str) -> bool:
+        v = inputs.get(key)
+        if type(v) is not bool:
+            raise ValueError(key)
+        return v
+
+    def num(d: Dict[str, Any], key: str) -> float:
+        v = d.get(key)
+        if type(v) not in (int, float) or not math.isfinite(v):
+            raise ValueError(key)
+        return v
+
+    try:
+        if type(rule_id) is not str or rule_id not in DECISION_RULE_IDS:
+            raise ValueError("rule_id")
+        truncated = flag("audit_truncated")
+        voucher = flag("voucher")
+        rate_exceeded = flag("user_rate_exceeded")
+        circuit = inputs.get("circuit_state")
+        hint = inputs.get("policy_hint")
+        if circuit not in _CIRCUIT_STATES or hint not in _POLICY_HINTS:
+            raise ValueError("enum")
+        integrity = num(inputs, "integrity_signal")
+        risk = num(inputs, "risk_signal")
+        flow = num(inputs, "flow_utilization")
+        t_integrity = num(thresholds, "integrity_block_threshold")
+        t_block = num(thresholds, "risk_block_threshold")
+        t_review = num(thresholds, "risk_review_threshold")
+        t_flow = num(thresholds, "flow_review_utilization")
+        # v3 only: a missing or invalid ceiling replays as BLOCK.
+        t_ceiling = (num(thresholds, "voucher_risk_ceiling")
+                     if rule_id == DECISION_RULE_ID_V3 else None)
+    except (ValueError, TypeError, AttributeError):
+        return "BLOCK"
+
+    # Hard gates: apply even with a human-approval voucher.
+    if truncated or circuit == "OPEN" or rate_exceeded:
+        return "BLOCK"
+    if integrity > t_integrity:
+        return "BLOCK"
+    if voucher:
+        # v3: a policy BLOCK, or risk over the hard ceiling, beats the voucher.
+        # The ceiling never rises above the risk-block threshold.
+        if rule_id == DECISION_RULE_ID_V3:
+            if hint == "BLOCK":
+                return "BLOCK"
+            if t_ceiling is not None and risk > min(t_ceiling, t_block):
+                return "BLOCK"
+        return "ALLOW"
+    if hint == "BLOCK":
+        return "BLOCK"
+    if rule_id == DECISION_RULE_ID_V1:
+        # v1 (rows written before v2 only): the REVIEW hint came before the
+        # risk-block check, so it could soften a risk BLOCK to REVIEW.
+        if hint == "REVIEW":
+            return "REVIEW"
+        if risk > t_block:
+            return "BLOCK"
+    else:
+        # v2 and v3: a risk BLOCK takes precedence over a REVIEW hint.
+        if risk > t_block:
+            return "BLOCK"
+        if hint == "REVIEW":
+            return "REVIEW"
+    if risk > t_review:
+        return "REVIEW"
+    if flow > t_flow:
+        return "REVIEW"
+    return "ALLOW"
+
 
 # ============================================================================
 # MATHEMATICAL SIGNALS (HEURISTIC, DECISION-SUPPORT ONLY)
@@ -631,6 +776,17 @@ class AuditStorage:
         cur.execute(
             "CREATE INDEX IF NOT EXISTS idx_review_status ON review_queue(status, created_at)"
         )
+        # Same table SecurityLayer creates. Created here too so a voucher
+        # can be consumed inside the audit transaction (log_decision
+        # consume_voucher_jti) even when AuditStorage is used on its own.
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS token_blacklist (
+                jti TEXT PRIMARY KEY,
+                revoked_at REAL
+            )
+            """
+        )
         self.conn.commit()
 
         # Prefer insertion order (rowid) over timestamp when seeding tip —
@@ -836,9 +992,17 @@ class AuditStorage:
         engine_version: str = "CertifiedGovernanceEngine v1.0",
         environment_id: str = "default",
         enqueue_review: bool = True,
+        consume_voucher_jti: Optional[str] = None,
     ) -> str:
         """
         Log a governed decision into the audit chain.
+
+        ``consume_voucher_jti`` records a single-use approval voucher as used
+        in the SAME transaction as this row: a plain INSERT into
+        ``token_blacklist`` whose PRIMARY KEY makes the use atomic, also
+        across processes sharing the DB. If the jti is already there, nothing
+        is written and ``VoucherAlreadyUsedError`` is raised; if the row
+        fails to commit, the voucher is not consumed.
 
         ``enqueue_review=False`` records a REVIEW row *without* adding it to
         ``review_queue`` (atomic: no PENDING window). Use it for terminal
@@ -884,60 +1048,19 @@ class AuditStorage:
             signature = base64.b64encode(self.crypto.sign(body)).decode()
 
             cur = self.conn.cursor()
-            cur.execute(
-                """
-                INSERT INTO audit_log
-                (id, timestamp, decision, result, verification_score, risk_signal,
-                 anomaly_signal, policy_reasons, metadata, trace_id,
-                 intent_envelope, prev_hash, entry_hash, signature,
-                 engine_version, environment_id, hash_schema)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    entry_id,
-                    ts,
-                    decision,
-                    result,
-                    verification_score,
-                    risk_signal,
-                    anomaly_signal,
-                    policy_reasons_json,
-                    metadata_json,
-                    trace_id or "",
-                    json.dumps(envelope),
-                    prev_hash,
-                    entry_hash,
-                    signature,
-                    engine_version,
-                    environment_id,
-                    AUDIT_HASH_SCHEMA,
-                ),
-            )
-            if cur.execute(
-                "SELECT 1 FROM audit_meta WHERE key = ?", (self._CUTOVER_KEY,)
-            ).fetchone() is None:
-                # First v2 row in this DB: record the signed boundary in the
-                # same transaction, so it commits iff the row does.
-                cur.execute(
-                    "INSERT INTO audit_meta (key, value, signature) VALUES (?, ?, ?)",
-                    (
-                        self._CUTOVER_KEY,
-                        _audit_c14n({"first_v2_id": entry_id}),
-                        base64.b64encode(
-                            self.crypto.sign(self._cutover_payload(entry_id))
-                        ).decode(),
-                    ),
+            try:
+                self._append_row_locked(
+                    cur, entry_id, ts, decision, result, verification_score,
+                    risk_signal, anomaly_signal, policy_reasons_json, metadata_json,
+                    trace_id, envelope, prev_hash, entry_hash, signature,
+                    engine_version, environment_id, enqueue_review,
+                    consume_voucher_jti,
                 )
-            if decision == "REVIEW" and enqueue_review:
-                # Same connection, same transaction as the INSERT above --
-                # committed together, so the audit log and the review
-                # queue can never disagree about whether this entry is
-                # pending human review.
-                cur.execute(
-                    "INSERT INTO review_queue (entry_id, status, created_at) VALUES (?, 'PENDING', ?)",
-                    (entry_id, ts),
-                )
-            self.conn.commit()
+                self.conn.commit()
+            except BaseException:
+                # Leave nothing half-written on the shared connection.
+                self.conn.rollback()
+                raise
             self._last_hash = entry_hash
             self._last_ts = ts
             self._seq += 1
@@ -948,6 +1071,79 @@ class AuditStorage:
                 # only guards a shorter prefix), so do not fail the append.
                 logger.warning("audit anchor update failed: %s", _digest_tag(error_digest(e)))
         return entry_id
+
+    def _append_row_locked(
+        self, cur, entry_id, ts, decision, result, verification_score,
+        risk_signal, anomaly_signal, policy_reasons_json, metadata_json,
+        trace_id, envelope, prev_hash, entry_hash, signature,
+        engine_version, environment_id, enqueue_review, consume_voucher_jti,
+    ) -> None:
+        """Statements of one append; caller holds _chain_lock and commits."""
+        if consume_voucher_jti is not None:
+            if not isinstance(consume_voucher_jti, str) or not consume_voucher_jti:
+                raise ValueError("consume_voucher_jti must be a non-empty string")
+            try:
+                cur.execute(
+                    "INSERT INTO token_blacklist (jti, revoked_at) VALUES (?, ?)",
+                    (consume_voucher_jti, ts),
+                )
+            except sqlite3.IntegrityError:
+                raise VoucherAlreadyUsedError(
+                    "approval voucher has already been used"
+                ) from None
+        cur.execute(
+            """
+            INSERT INTO audit_log
+            (id, timestamp, decision, result, verification_score, risk_signal,
+             anomaly_signal, policy_reasons, metadata, trace_id,
+             intent_envelope, prev_hash, entry_hash, signature,
+             engine_version, environment_id, hash_schema)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                entry_id,
+                ts,
+                decision,
+                result,
+                verification_score,
+                risk_signal,
+                anomaly_signal,
+                policy_reasons_json,
+                metadata_json,
+                trace_id or "",
+                json.dumps(envelope),
+                prev_hash,
+                entry_hash,
+                signature,
+                engine_version,
+                environment_id,
+                AUDIT_HASH_SCHEMA,
+            ),
+        )
+        if cur.execute(
+            "SELECT 1 FROM audit_meta WHERE key = ?", (self._CUTOVER_KEY,)
+        ).fetchone() is None:
+            # First v2 row in this DB: record the signed boundary in the
+            # same transaction, so it commits iff the row does.
+            cur.execute(
+                "INSERT INTO audit_meta (key, value, signature) VALUES (?, ?, ?)",
+                (
+                    self._CUTOVER_KEY,
+                    _audit_c14n({"first_v2_id": entry_id}),
+                    base64.b64encode(
+                        self.crypto.sign(self._cutover_payload(entry_id))
+                    ).decode(),
+                ),
+            )
+        if decision == "REVIEW" and enqueue_review:
+            # Same connection, same transaction as the INSERT above --
+            # committed together, so the audit log and the review
+            # queue can never disagree about whether this entry is
+            # pending human review.
+            cur.execute(
+                "INSERT INTO review_queue (entry_id, status, created_at) VALUES (?, 'PENDING', ?)",
+                (entry_id, ts),
+            )
 
     def enqueue_pending_review(self, entry_id: str) -> bool:
         """Queue an existing audit entry for human REVIEW if not already queued.
@@ -1022,6 +1218,7 @@ class AuditStorage:
         resolved_by: str,
         approve: bool,
         notes: str = "",
+        reviewer_evidence: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Resolve a pending REVIEW as either approved (-> ALLOW) or denied
@@ -1085,6 +1282,10 @@ class AuditStorage:
                     "reviewed_entry_id": entry_id,
                     "reviewer": resolved_by,
                     "notes": notes,
+                    # How the reviewer was authenticated, as checked by the
+                    # engine (see CertifiedGovernanceEngine.resolve_review
+                    # reviewer_token). None: the reviewer name is unverified.
+                    "reviewer_evidence": reviewer_evidence,
                 },
             )
         except Exception:
@@ -1227,6 +1428,85 @@ class AuditStorage:
             "integrity_pressure": integrity_pressure,
             "anchor_ok": anchor_ok,
             "anchor_reason": anchor_reason,
+        }
+
+    def replay_decisions(self) -> Dict[str, Any]:
+        """Recompute every replayable row's decision from its signed inputs.
+
+        Runs only on a chain that verifies (signatures, links, anchor), so
+        the inputs and decisions read here are the signed ones. Reports:
+          * ``looser``: rows whose logged decision is less strict than the
+            rule table gives for their own inputs (the serious case);
+          * ``recorded_mismatches``: rows where engine and replay disagreed at
+            decision time (already tightened, listed for follow-up);
+          * ``risk_column_mismatches``: rows whose unsigned ``risk_signal``
+            column differs from the signed input value.
+        Rows written before decision replay (or by paths that don't record
+        inputs) are counted in ``not_replayable``. ``valid`` is False if the
+        chain fails or any row is looser or has a mismatched risk column.
+
+        Each row is replayed under the rule-table version it records
+        (``decision_replay.rule``), so rows written under an earlier version
+        don't show false mismatches. A row with a missing or unknown rule id
+        replays as BLOCK (fail closed), so unless it logged BLOCK it is
+        reported as looser. ``rules`` counts the checked rows per rule id.
+        A row recording an older rule id than an earlier row is listed in
+        ``rule_downgrades`` and makes ``valid`` False.
+        """
+        chain = self.verify_chain()
+        if not chain.get("valid"):
+            return {"valid": False, "reason": "chain_invalid", "chain": chain}
+        rows = self.conn.execute(
+            "SELECT id, decision, risk_signal, metadata, hash_schema FROM audit_log "
+            "ORDER BY timestamp ASC, rowid ASC"
+        ).fetchall()
+        looser, recorded, risk_cols, downgrades = [], [], [], []
+        rules: Dict[str, int] = {}
+        highest_rule: Optional[str] = None
+        checked = not_replayable = 0
+        for r in rows:
+            try:
+                md = json.loads(r["metadata"]) if r["metadata"] else {}
+            except (TypeError, ValueError):
+                md = {}
+            inputs = md.get("decision_inputs") if isinstance(md, dict) else None
+            thresholds = md.get("decision_thresholds") if isinstance(md, dict) else None
+            if r["hash_schema"] != 2 or not isinstance(inputs, dict) or not isinstance(thresholds, dict):
+                not_replayable += 1
+                continue
+            checked += 1
+            rec = md.get("decision_replay")
+            if not isinstance(rec, dict):
+                rec = {}
+            row_rule = rec.get("rule")
+            rule_key = row_rule if type(row_rule) is str else repr(row_rule)
+            rules[rule_key] = rules.get(rule_key, 0) + 1
+            order = _DECISION_RULE_ORDER.get(row_rule) if type(row_rule) is str else None
+            if order is not None:
+                if highest_rule is not None and order < _DECISION_RULE_ORDER[highest_rule]:
+                    downgrades.append({"id": r["id"], "rule": row_rule, "after": highest_rule})
+                elif highest_rule is None or order > _DECISION_RULE_ORDER[highest_rule]:
+                    highest_rule = row_rule
+            replayed = replay_decision(inputs, thresholds, row_rule)
+            if _DECISION_RANK.get(r["decision"], -1) < _DECISION_RANK[replayed]:
+                looser.append({"id": r["id"], "logged": r["decision"], "rule_gives": replayed,
+                               "rule": rule_key})
+            if rec.get("engine") != rec.get("replay"):
+                recorded.append({"id": r["id"], "engine": rec.get("engine"), "replay": rec.get("replay")})
+            signed_risk = inputs.get("risk_signal")
+            col = r["risk_signal"]
+            if type(signed_risk) in (int, float) and (col is None or float(col) != float(signed_risk)):
+                risk_cols.append({"id": r["id"], "column": col, "signed": signed_risk})
+        return {
+            "valid": not looser and not risk_cols and not downgrades,
+            "rule": DECISION_RULE_ID,
+            "rules": rules,
+            "rule_downgrades": downgrades,
+            "checked": checked,
+            "not_replayable": not_replayable,
+            "looser": looser,
+            "recorded_mismatches": recorded,
+            "risk_column_mismatches": risk_cols,
         }
 
     def stats(self, hours: int = 24) -> Dict[str, Any]:
@@ -2337,6 +2617,31 @@ class CertifiedGovernanceEngine:
             "actions_by_action": {},
         }
 
+    def _voucher_risk_ceiling(self) -> Any:
+        """The effective v3 voucher ceiling: the configured value capped at the
+        risk-block threshold (a voucher never overrides a risk BLOCK), or the
+        risk-block threshold when none is set. An invalid value is returned
+        as-is so the ceiling check and the replay fail closed."""
+        c = self.config.get("voucher_risk_ceiling")
+        block = self.config["risk_block_threshold"]
+        if c is None:
+            return block
+
+        def finite(x: Any) -> bool:
+            return type(x) in (int, float) and math.isfinite(x)
+
+        if finite(c) and finite(block):
+            return min(c, block)
+        return block if finite(c) else c
+
+    def _within_voucher_ceiling(self, risk_signal: Any) -> bool:
+        """True only when both the risk and the ceiling are finite numbers and
+        the risk is at or below the ceiling. Anything else fails closed."""
+        c = self._voucher_risk_ceiling()
+        ok = (type(c) in (int, float) and math.isfinite(c)
+              and type(risk_signal) in (int, float) and math.isfinite(risk_signal))
+        return ok and risk_signal <= c
+
     @staticmethod
     def _default_config() -> Dict[str, Any]:
         return {
@@ -2358,6 +2663,10 @@ class CertifiedGovernanceEngine:
             "risk_block_threshold": 0.8,
             "risk_review_threshold": 0.5,
             "integrity_block_threshold": 0.5,
+            # Hard ceiling for approval vouchers (rule table v3). None means
+            # the risk-block threshold: a voucher can override a REVIEW but
+            # never a risk BLOCK. A non-finite value blocks every voucher.
+            "voucher_risk_ceiling": None,
         }
 
     # ------------------------------------------------------------------
@@ -2431,10 +2740,15 @@ class CertifiedGovernanceEngine:
                 policy_hint = policy_result["decision_hint"]
                 policy_reasons = policy_result["reasons"]
 
-            # Signals
+            # Signals. On the voucher path the policy is still evaluated: its own
+            # verdict on this intent feeds the risk (so the v3 ceiling compares
+            # the real risk at use time), and a policy BLOCK beats the voucher.
+            risk_hint = policy_hint
+            if voucher_claims is not None:
+                risk_hint = self.policy_engine.evaluate(intent)["decision_hint"]
             anomaly_signal = self._calculate_anomaly_signal()
             risk_signal_result = self.signals.risk_signal(
-                verification_score=0.9 if policy_hint == "ALLOW" else 0.3,
+                verification_score=0.9 if risk_hint == "ALLOW" else 0.3,
                 anomaly_score=anomaly_signal["anomaly_signal"],
                 flow_utilization=flow_utilization,
             )
@@ -2513,6 +2827,13 @@ class CertifiedGovernanceEngine:
                         final_decision = "BLOCK"
                     elif integrity_signal > self.config["integrity_block_threshold"]:
                         final_decision = "BLOCK"
+                    elif risk_hint not in ("ALLOW", "REVIEW"):
+                        # BLOCK, or anything unrecognised (fail closed).
+                        final_decision = "BLOCK"
+                        policy_reasons = list(policy_reasons) + ["voucher_overridden:policy_block"]
+                    elif not self._within_voucher_ceiling(risk_signal):
+                        final_decision = "BLOCK"
+                        policy_reasons = list(policy_reasons) + ["voucher_risk_ceiling:exceeded"]
                     else:
                         final_decision = "ALLOW"
                 else:
@@ -2533,6 +2854,38 @@ class CertifiedGovernanceEngine:
                 if user_rate_exceeded:
                     policy_reasons = list(policy_reasons) + ["rate_limit:user_exceeded"]
 
+                # Decision replay (tighten-only). Record every input the rule
+                # used, in the signed metadata, and recompute the decision with
+                # the separately written rule table. Disagreement never
+                # loosens: the stricter decision wins and the mismatch is
+                # logged as a policy reason.
+                decision_thresholds = {
+                    "integrity_block_threshold": _json_number(self.config["integrity_block_threshold"]),
+                    "risk_block_threshold": _json_number(self.config["risk_block_threshold"]),
+                    "risk_review_threshold": _json_number(self.config["risk_review_threshold"]),
+                    "flow_review_utilization": DECISION_FLOW_REVIEW_UTILIZATION,
+                    "voucher_risk_ceiling": _json_number(self._voucher_risk_ceiling()),
+                }
+                decision_inputs = {
+                    "audit_truncated": bool(audit_truncated),
+                    "voucher": voucher_claims is not None,
+                    "circuit_state": circuit_state,
+                    "user_rate_exceeded": bool(user_rate_exceeded),
+                    "integrity_signal": _json_number(integrity_signal),
+                    # For a voucher, the policy's own verdict (v3 replays it).
+                    "policy_hint": risk_hint,
+                    "risk_signal": _json_number(risk_signal),
+                    "flow_utilization": _json_number(flow_utilization),
+                }
+                engine_decision = final_decision
+                replayed_decision = replay_decision(decision_inputs, decision_thresholds,
+                                                    DECISION_RULE_ID)
+                final_decision = stricter_decision(engine_decision, replayed_decision)
+                if replayed_decision != engine_decision:
+                    policy_reasons = list(policy_reasons) + [
+                        f"decision_replay_mismatch:{engine_decision}->{replayed_decision}"
+                    ]
+
                 metadata = {
                     "user": user_id,
                     "role": role,
@@ -2542,10 +2895,20 @@ class CertifiedGovernanceEngine:
                     "integrity_signal": integrity_signal,
                     "user_rate_count_last_hour": user_rate_status["count_last_hour"],
                     "user_rate_limit": user_rate_status["limit"],
+                    "decision_inputs": decision_inputs,
+                    "decision_thresholds": decision_thresholds,
+                    "decision_replay": {
+                        "rule": DECISION_RULE_ID,
+                        "engine": engine_decision,
+                        "replay": replayed_decision,
+                    },
                 }
                 if voucher_claims is not None:
                     metadata["approval_voucher_entry_id"] = voucher_claims.get("entry_id")
                     metadata["approval_voucher_reviewer"] = voucher_claims.get("reviewer")
+                    # Lets an offline verifier check single use and expiry.
+                    metadata["approval_voucher_jti"] = voucher_claims.get("jti")
+                    metadata["approval_voucher_expires_at"] = voucher_claims.get("exp")
 
                 # Redact PII out of the intent BEFORE it ever reaches the
                 # audit envelope. This runs regardless of decision — an
@@ -2557,23 +2920,43 @@ class CertifiedGovernanceEngine:
                 # Log — also breaker-guarded, since this is a real DB write
                 # + RSA-PSS sign. If it fails, we must NOT report the
                 # decision as if it had been durably, verifiably recorded.
+                # F-04: a voucher-backed ALLOW consumes the voucher in the
+                # same DB transaction as its audit row (atomic single use,
+                # also across processes). A voucher whose use is already
+                # recorded turns this into a logged BLOCK.
+                consume_jti: Optional[str] = None
+                if voucher_claims is not None and final_decision == "ALLOW":
+                    consume_jti = voucher_claims.get("jti") or None
+                    if consume_jti is None:
+                        final_decision = "BLOCK"
+                        policy_reasons = list(policy_reasons) + ["approval_voucher_missing_jti"]
                 try:
                     async def _write_log():
-                        return self.storage.log_decision(
-                            intent=redacted_intent,
-                            decision=final_decision,
-                            result=self._result_status(final_decision),
-                            verification_score=0.9 if final_decision == "ALLOW" else 0.3,
-                            risk_signal=risk_signal,
-                            anomaly_signal=anomaly_signal["anomaly_signal"],
-                            policy_reasons=policy_reasons,
-                            metadata=metadata,
-                            trace_id=trace_id,
-                            engine_version="CertifiedGovernanceEngine v1.0",
-                            environment_id=environment_id,
-                        )
+                        def _log(decision_, reasons_, jti_):
+                            return self.storage.log_decision(
+                                intent=redacted_intent,
+                                decision=decision_,
+                                result=self._result_status(decision_),
+                                verification_score=0.9 if decision_ == "ALLOW" else 0.3,
+                                risk_signal=risk_signal,
+                                anomaly_signal=anomaly_signal["anomaly_signal"],
+                                policy_reasons=reasons_,
+                                metadata=metadata,
+                                trace_id=trace_id,
+                                engine_version="CertifiedGovernanceEngine v1.0",
+                                environment_id=environment_id,
+                                consume_voucher_jti=jti_,
+                            )
+                        try:
+                            return _log(final_decision, policy_reasons, consume_jti), None
+                        except VoucherAlreadyUsedError:
+                            reasons_ = list(policy_reasons) + ["approval_voucher_already_used"]
+                            return _log("BLOCK", reasons_, None), reasons_
 
-                    entry_id = await self.breaker.call(_write_log)
+                    entry_id, used_reasons = await self.breaker.call(_write_log)
+                    if used_reasons is not None:
+                        final_decision = "BLOCK"
+                        policy_reasons = used_reasons
                     logged = True
                 except Exception as e:
                     # Fail closed: an ALLOW that never made it into the
@@ -2595,19 +2978,10 @@ class CertifiedGovernanceEngine:
 
                 self._update_business_metrics(final_decision, user_id, intent)
 
-                # F-04: single-use approval vouchers. Revoke the voucher's
-                # jti only after a successful ALLOW that was durably logged.
-                # If hard safety gates forced BLOCK (circuit open, rate
-                # limit, integrity pressure) or the audit write failed, the
-                # voucher is left intact so the caller can retry.
-                if (
-                    voucher_claims is not None
-                    and final_decision == "ALLOW"
-                    and logged
-                ):
-                    voucher_jti = voucher_claims.get("jti")
-                    if voucher_jti:
-                        self.security.revoke_token(voucher_jti)
+                # F-04: the voucher was consumed inside the ALLOW row's
+                # transaction above (log_decision consume_voucher_jti). If
+                # hard safety gates forced BLOCK or the audit write failed,
+                # nothing was consumed and the caller can retry.
 
                 result = {
                     "status": "success" if logged else "degraded",
@@ -2704,11 +3078,16 @@ class CertifiedGovernanceEngine:
             - If integrity_signal > threshold -> BLOCK
             - If user has exceeded their per-hour action cap -> BLOCK
             - If policy_hint == BLOCK -> BLOCK
-            - If policy_hint == REVIEW -> REVIEW
             - If risk_signal > risk_block_threshold -> BLOCK
+            - If policy_hint == REVIEW -> REVIEW
             - If risk_signal > risk_review_threshold -> REVIEW
             - If flow_utilization > 0.9 -> REVIEW
             - Else ALLOW
+
+        This is rule table v2 (DECISION_RULE_ID): a risk BLOCK takes
+        precedence over a REVIEW hint. Under v1 the REVIEW hint was checked
+        first and softened a risk BLOCK to REVIEW. Keep replay_decision in
+        step with this method.
         """
         cfg = self.config
 
@@ -2724,16 +3103,16 @@ class CertifiedGovernanceEngine:
         if policy_hint == "BLOCK":
             return "BLOCK"
 
-        if policy_hint == "REVIEW":
-            return "REVIEW"
-
         if risk_signal > cfg["risk_block_threshold"]:
             return "BLOCK"
+
+        if policy_hint == "REVIEW":
+            return "REVIEW"
 
         if risk_signal > cfg["risk_review_threshold"]:
             return "REVIEW"
 
-        if flow_utilization > 0.9:
+        if flow_utilization > DECISION_FLOW_REVIEW_UTILIZATION:
             return "REVIEW"
 
         return "ALLOW"
@@ -2903,9 +3282,19 @@ class CertifiedGovernanceEngine:
         approve: bool,
         notes: str = "",
         voucher_ttl_seconds: int = 3600,
+        reviewer_token: Optional[str] = None,
+        approver_roles: Optional[Iterable[str]] = None,
     ) -> Dict[str, Any]:
         """
         Human-in-the-loop resolution of a pending REVIEW decision.
+
+        ``reviewer_token``: the reviewer's own engine token. When given, the
+        engine verifies it, requires its user to be ``resolved_by`` (and its
+        role to be in ``approver_roles`` when that is given), and records the
+        verified role in the signed resolution row, so an offline verifier
+        can check approver authority. Without it the reviewer name is
+        recorded as given, unverified. Refusals raise before anything is
+        written.
 
         Records the reviewer's judgment as a new signed audit entry and
         updates business metrics. When approve=True, also issues a
@@ -2921,7 +3310,10 @@ class CertifiedGovernanceEngine:
         cryptographically bound way to express "a human already approved
         this exact action".
         """
-        result = self.storage.resolve_review(entry_id, resolved_by, approve, notes)
+        evidence = self._reviewer_evidence(resolved_by, reviewer_token, approver_roles)
+        result = self.storage.resolve_review(
+            entry_id, resolved_by, approve, notes, reviewer_evidence=evidence
+        )
         if approve:
             self.business_metrics["allowed_actions"] += 1
             original_intent = result.pop("original_intent", {}) or {}
@@ -2944,6 +3336,31 @@ class CertifiedGovernanceEngine:
             0, self.business_metrics["review_actions"] - 1
         )
         return result
+
+    def _reviewer_evidence(
+        self,
+        resolved_by: str,
+        reviewer_token: Optional[str],
+        approver_roles: Optional[Iterable[str]],
+    ) -> Optional[Dict[str, Any]]:
+        if reviewer_token is None:
+            if approver_roles is not None:
+                raise GovernanceAuthError("approver_roles needs a reviewer_token to check")
+            return None
+        claims = self.security.verify_token(reviewer_token)  # raises GovernanceAuthError
+        if claims.get("typ") == "approval_voucher":
+            raise GovernanceAuthError("an approval voucher is not a reviewer credential")
+        user, role = claims.get("user"), claims.get("role")
+        if not isinstance(user, str) or not user.strip() or user.strip().lower() == "system":
+            raise GovernanceAuthError("reviewer token names no person")
+        if user != resolved_by:
+            raise GovernanceAuthError("reviewer token belongs to a different user")
+        if approver_roles is not None:
+            if isinstance(approver_roles, (str, bytes)):
+                raise TypeError("approver_roles must be a collection of role names")
+            if role not in set(approver_roles):
+                raise GovernanceAuthError(f"role {role!r} may not resolve reviews")
+        return {"authenticated_by": "engine-token", "role": role, "token_id": claims.get("jti")}
 
     def reload_policy_spec(self, spec_path: Optional[str] = None) -> Dict[str, Any]:
         """
@@ -2993,7 +3410,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 # CertifiedGovernanceEngine, CryptoEngine defined above in this module
 
@@ -3464,10 +3881,14 @@ class ZKEnhancedGovernanceEngine(CertifiedGovernanceEngine):
         notes: str = "",
         generate_proof: bool = False,
         voucher_ttl_seconds: int = 3600,
+        reviewer_token: Optional[str] = None,
+        approver_roles: Optional[Iterable[str]] = None,
     ) -> Dict[str, Any]:
         result = super().resolve_review(
             entry_id, resolved_by, approve, notes,
             voucher_ttl_seconds=voucher_ttl_seconds,
+            reviewer_token=reviewer_token,
+            approver_roles=approver_roles,
         )
 
         if generate_proof:
@@ -3694,12 +4115,22 @@ async def _self_test() -> int:
                 intent, token, approval_voucher=voucher
             )
             check(r2.get("result", {}).get("decision") == "ALLOW", "voucher ALLOW")
+            allows_before = eng.storage.conn.execute(
+                "SELECT COUNT(*) FROM audit_log WHERE decision = 'ALLOW'"
+            ).fetchone()[0]
             r3 = await eng.execute_governed_action(
                 intent, token, approval_voucher=voucher
             )
+            allows_after = eng.storage.conn.execute(
+                "SELECT COUNT(*) FROM audit_log WHERE decision = 'ALLOW'"
+            ).fetchone()[0]
+            # Judged by outcome, not error wording: errors carry only a keyed
+            # digest (no raw text) since the error-digest change.
             check(
-                r3.get("status") == "error" and "revoked" in r3.get("error", "").lower(),
-                "voucher single-use (second use rejected)",
+                r3.get("status") == "error"
+                and r3.get("result", {}).get("decision") != "ALLOW"
+                and allows_after == allows_before,
+                "voucher single-use (second use rejected, nothing allowed or logged as ALLOW)",
             )
 
         st = eng.storage.verify_chain()

@@ -4,6 +4,10 @@ These assert fail-closed / tighten-only behaviour. A failure here is
 evidence of a defect in governed_autonomy.py, not a mistake in Damien's
 own tests.
 
+Moved from the repo-root governed_autonomy/tests/test_extra.py. Only the 11
+tests that test_extra_ported.py does not already have are kept here; the other
+9 had the same names and the same or weaker assertions and were dropped.
+
 Port changes from the v2 suite (see also the change log at the bottom of
 this header):
   * AutonomyGovernor now requires keyword-only x_dim and u_dim, and a
@@ -33,7 +37,6 @@ from governed_autonomy import (
     Limits,
     Supervisor,
     governance_predicate,
-    risk_function,
 )
 
 
@@ -98,38 +101,6 @@ def _revoke_via_soft_margin(gov, hot=(3.4, 3.4), cap=0.9, g=0.9, max_steps=2000)
 
 # ---------- Ported v2 attacks ----------
 
-def test_generator_x_must_not_bypass_hard_slash():
-    """step() must not consume a one-shot iterator before decide() gates on x."""
-    gov = G(x_dim=1, u_dim=1)
-    x = (a for a in [10.0])  # V=100 > theta=25
-    d = call(gov, x=x, u=[0.0], cap=1.0, g=1.0)
-    assert d.level == 0
-    assert "slash:governance_predicate" in d.reasons
-
-
-def test_generator_u_must_not_bypass_risk_gate():
-    """Same consumption bug on u: R should exceed epsilon, but empty u has R~0."""
-    gov = G(x_dim=2, u_dim=1)
-    assert governance_predicate([1.0, 1.0], [100.0]) is False
-    d = call(gov, x=[1.0, 1.0], u=(a for a in [100.0]), cap=0.9, g=0.9)
-    assert d.level == 0
-    assert "slash:governance_predicate" in d.reasons
-
-
-def test_empty_vector_is_fail_closed():
-    """No measurement is not the same as a calm state (V=0)."""
-    gov = G(x_dim=2, u_dim=1)
-    levels = []
-    reasons = []
-    for _ in range(3):
-        d = call(gov, x=[], u=[])
-        levels.append(d.level)
-        reasons.append(d.reasons)
-    assert levels[0] == 0
-    assert all(level == 0 for level in levels)
-    assert all("fail_closed:bad_input" in r for r in reasons)
-
-
 def test_caller_dt_must_not_flush_supervisor_stress():
     """Recovery follows k_down and max_recovery_dt, not a huge calendar gap.
 
@@ -155,71 +126,8 @@ def test_caller_dt_must_not_flush_supervisor_stress():
         gov.decide([0.0, 0.0], [0.0], 0.9, 0.9, dt=1e6)
 
 
-def test_negative_risk_weights_must_not_make_predicate_hold():
-    """Negative alpha/beta can drive R negative, so the risk gate never fires."""
-    # Construction should be rejected; if it is not, a huge u must still fail the predicate.
-    try:
-        lim = Limits(alpha_risk=-1e9, beta_risk=-1e9)
-    except ValueError:
-        return
-    assert not governance_predicate([4.0], [1e6], lim), (
-        f"negative weights made predicate hold; R={risk_function([4.0], [1e6], lim)}"
-    )
-
-
-def test_negative_hysteresis_must_be_rejected_or_not_promote_below_threshold():
-    try:
-        lim = Limits(hysteresis=-0.5)
-    except ValueError:
-        return
-    gov = G(x_dim=1, u_dim=1, lim=lim)
-    levels = [call(gov, x=[0.0], u=[0.0], cap=0.3, g=0.3).level for _ in range(5)]
-    assert all(level <= 1 for level in levels), f"scores 0.3 promoted past tier 1: {levels}"
-
-
-def test_non_finite_limits_must_be_rejected():
-    for kw in (
-        dict(theta=float("nan")),
-        dict(theta=float("inf")),
-        dict(hysteresis=float("nan")),
-        dict(hysteresis=-0.5),
-        dict(alpha_risk=float("nan")),
-    ):
-        with pytest.raises(ValueError):
-            Limits(**kw)
-    with pytest.raises(ValueError):
-        Supervisor(decay=float("nan"))
-
-
-def test_infinite_theta_must_not_allow_hard_slash_bypass():
-    """V=100 should slash under any finite hard bound near the default theta=25."""
-    with pytest.raises(ValueError):
-        Limits(theta=float("inf"))
     # v2 fallback (if construction had been accepted, slash V=100) is
     # unreachable: v3.1 rejects non-finite theta at construction.
-
-
-def test_bool_scores_are_not_treated_as_one():
-    """bool is a subclass of int, so True must not pass the score check as 1.0."""
-    gov = G(x_dim=1, u_dim=1)
-    levels = []
-    for _ in range(3):
-        d = call(gov, x=[0.0], u=[0.0], cap=True, g=True)
-        levels.append(d.level)
-        assert "fail_closed:bad_input" in d.reasons
-    assert levels[0] == 0
-    assert all(level == 0 for level in levels)
-
-
-def test_overflow_must_not_nan_supervisor_stress():
-    """[1e200] is finite, but V overflows to inf and the s update must not become NaN."""
-    gov = G(x_dim=1, u_dim=1)
-    call(gov, x=[1e200], u=[0.0], cap=1.0, g=1.0)
-    assert math.isfinite(gov.sup.s)
-    # After a long calm gap, still finite (poisoned or recovering), never NaN.
-    for _ in range(100):
-        call(gov, x=[0.0], u=[0.0], cap=1.0, g=1.0, ticks=int(10 / STEP))
-    assert math.isfinite(gov.sup.s)
 
 
 # ---------- Added checks requested for the v3.1 verification ----------

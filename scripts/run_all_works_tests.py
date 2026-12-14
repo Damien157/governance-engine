@@ -63,7 +63,7 @@ EXTRA_PYTEST_DIRS = [
     "hais/hais_tests",
     # CDCL SAT solver suite (separate from the governance product; compiles solvers/cdcl.c with gcc).
     "solvers/tests",
-    "governed_autonomy/tests",
+    # governed-autonomy is tested in its own CI job (packages/governed-autonomy).
 ]
 
 UNCLASSIFIED = "other"
