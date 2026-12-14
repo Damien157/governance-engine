@@ -30,6 +30,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import Executor
+from contextlib import contextmanager
 from enum import Enum
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -95,6 +96,39 @@ def _rows(cursor) -> List[Dict[str, Any]]:
 _COMMIT_ATTEMPTS = 5
 
 
+@contextmanager
+def _atomic(c: sqlite3.Connection, *, immediate: bool = True):
+    """One govkit write on a connection that may be shared with the caller.
+
+    No transaction open: start one (BEGIN IMMEDIATE takes the write lock
+    before the chain head is read), commit on success, roll back on failure.
+
+    Caller's transaction open: nest in a SAVEPOINT. Success releases it, so
+    the write becomes durable when the CALLER commits (and disappears if the
+    caller rolls back). Failure rolls back to the savepoint only. govkit never
+    commits or rolls back work that isn't its own.
+    """
+    if c.in_transaction:
+        name = f"govkit_{uuid.uuid4().hex}"
+        c.execute(f"SAVEPOINT {name}")
+        try:
+            yield c
+        except BaseException:
+            c.execute(f"ROLLBACK TO SAVEPOINT {name}")
+            c.execute(f"RELEASE SAVEPOINT {name}")
+            raise
+        c.execute(f"RELEASE SAVEPOINT {name}")
+        return
+    c.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+    try:
+        yield c
+    except BaseException:
+        if c.in_transaction:
+            c.rollback()
+        raise
+    c.commit()
+
+
 def _is_retryable(e: Exception) -> bool:
     """A lost race, not a real conflict: another writer appended after the
     head we read (the unique link index fired), or the database was busy.
@@ -115,6 +149,11 @@ class RiskCommitmentStore:
         self._key_id = key_id
         self._lock = threading.Lock()
         c = self._conn()
+        with _atomic(c, immediate=False):
+            self._create_schema(c)
+
+    @staticmethod
+    def _create_schema(c: sqlite3.Connection) -> None:
         c.execute(
             """
             CREATE TABLE IF NOT EXISTS govkit_risk_commitments (
@@ -138,12 +177,10 @@ class RiskCommitmentStore:
                 "ON govkit_risk_commitments(json_extract(body, '$.prev_record_hash'))"
             )
         except sqlite3.IntegrityError:
-            c.rollback()
             raise RuntimeError(
                 "govkit_risk_commitments is already forked (two records share a "
                 "predecessor); run verify_chain() and repair before starting"
             ) from None
-        c.commit()
 
     def create(self, entry_id: str, risk_signal: float,
                audit_ref: Optional[str] = None) -> Dict[str, Any]:
@@ -159,51 +196,42 @@ class RiskCommitmentStore:
         with self._lock:
             for attempt in range(_COMMIT_ATTEMPTS):
                 c = self._conn()
-                # Take the write lock before reading the head, so another
-                # connection can't append between our read and our insert. If
-                # the caller already has a transaction open we can't start
-                # one; the unique link index still refuses a fork, and we
-                # retry below with a fresh head.
-                if not c.in_transaction:
-                    c.execute("BEGIN IMMEDIATE")
+                # Own transaction: BEGIN IMMEDIATE takes the write lock before
+                # the head is read, so no other connection can append between
+                # our read and our insert. Inside the caller's transaction: a
+                # SAVEPOINT; the unique link index still refuses a fork, and a
+                # lost race is retried with a fresh head. Either way a failure
+                # undoes only govkit's own write, never the caller's.
                 try:
-                    prev = self._read_head(c)
-                    body = {
-                        "v": RECORD_VERSION,
-                        "key_id": self._key_id,
-                        "scheme": SCHEME_RANGE,
-                        "entry_id": entry_id,
-                        "commitment": format(C, "x"),
-                        "scale": RISK_SCALE,
-                        "k_bits": K_BITS,
-                        "audit_ref": audit_ref,
-                        "prev_record_hash": prev,
-                        "created_at": time.time_ns() // 1_000_000,  # integer ms: no float in signed bodies
-                    }
-                    enc = canonical_json(body)
-                    rec_hash = sha256_hex(enc)
-                    sig = self._sign(signed_message(TAG_COMMITMENT, body)).hex()
-                    c.execute(
-                        "INSERT INTO govkit_risk_commitments "
-                        "(entry_id, body, signature, record_hash, opening_r, opening_s, created_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (entry_id, enc.decode(), sig, rec_hash, r, format(s, "x"), body["created_at"]),
-                    )
-                    c.commit()
+                    with _atomic(c):
+                        prev = self._read_head(c)
+                        body = {
+                            "v": RECORD_VERSION,
+                            "key_id": self._key_id,
+                            "scheme": SCHEME_RANGE,
+                            "entry_id": entry_id,
+                            "commitment": format(C, "x"),
+                            "scale": RISK_SCALE,
+                            "k_bits": K_BITS,
+                            "audit_ref": audit_ref,
+                            "prev_record_hash": prev,
+                            "created_at": time.time_ns() // 1_000_000,  # integer ms: no float in signed bodies
+                        }
+                        enc = canonical_json(body)
+                        rec_hash = sha256_hex(enc)
+                        sig = self._sign(signed_message(TAG_COMMITMENT, body)).hex()
+                        c.execute(
+                            "INSERT INTO govkit_risk_commitments "
+                            "(entry_id, body, signature, record_hash, opening_r, opening_s, created_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (entry_id, enc.decode(), sig, rec_hash, r, format(s, "x"), body["created_at"]),
+                        )
                     return {"body": body, "signature": sig, "record_hash": rec_hash}
                 except (sqlite3.IntegrityError, sqlite3.OperationalError) as e:
-                    # Note: this rolls back any transaction the caller had
-                    # open on this connection too (as before this change).
-                    if c.in_transaction:
-                        c.rollback()
                     if not _is_retryable(e):
                         raise  # e.g. this entry_id is already committed
                     last_err = e
                     time.sleep(0.005 * (2 ** attempt))
-                except Exception:
-                    if c.in_transaction:
-                        c.rollback()
-                    raise
         raise RuntimeError(
             f"commitment for {entry_id} lost the race {_COMMIT_ATTEMPTS} times: {last_err}")
 
@@ -336,6 +364,11 @@ class AttestationStore:
         self._key_id = key_id
         self._lock = threading.Lock()
         c = self._conn()
+        with _atomic(c, immediate=False):
+            self._create_schema(c)
+
+    @staticmethod
+    def _create_schema(c: sqlite3.Connection) -> None:
         c.execute(
             """
             CREATE TABLE IF NOT EXISTS govkit_attestations (
@@ -351,7 +384,6 @@ class AttestationStore:
             """
         )
         c.execute("CREATE INDEX IF NOT EXISTS idx_govkit_att_entry ON govkit_attestations(entry_id)")
-        c.commit()
 
     def store(self, entry_id: str, claim_type: ClaimType, claim_key: str, scheme: str,
               public_inputs: Dict[str, Any], proof: Optional[Dict[str, Any]],
@@ -375,15 +407,14 @@ class AttestationStore:
         with self._lock:
             c = self._conn()
             try:
-                c.execute(
-                    "INSERT INTO govkit_attestations "
-                    "(attestation_id, entry_id, claim_type, claim_key, body, signature, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (att_id, entry_id, claim_type.value, claim_key, enc.decode(), sig, body["created_at"]),
-                )
-                c.commit()
-            except Exception as e:
-                c.rollback()
+                with _atomic(c, immediate=False):
+                    c.execute(
+                        "INSERT INTO govkit_attestations "
+                        "(attestation_id, entry_id, claim_type, claim_key, body, signature, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (att_id, entry_id, claim_type.value, claim_key, enc.decode(), sig, body["created_at"]),
+                    )
+            except sqlite3.IntegrityError as e:
                 if "UNIQUE" in str(e):
                     raise ClaimRefused(
                         f"{claim_type.value} already attested for this entry ({claim_key})"
