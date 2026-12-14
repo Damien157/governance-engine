@@ -97,7 +97,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import jwt
 import psutil
@@ -1169,6 +1169,7 @@ class AuditStorage:
         resolved_by: str,
         approve: bool,
         notes: str = "",
+        reviewer_evidence: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Resolve a pending REVIEW as either approved (-> ALLOW) or denied
@@ -1232,6 +1233,10 @@ class AuditStorage:
                     "reviewed_entry_id": entry_id,
                     "reviewer": resolved_by,
                     "notes": notes,
+                    # How the reviewer was authenticated, as checked by the
+                    # engine (see CertifiedGovernanceEngine.resolve_review
+                    # reviewer_token). None: the reviewer name is unverified.
+                    "reviewer_evidence": reviewer_evidence,
                 },
             )
         except Exception:
@@ -2784,6 +2789,9 @@ class CertifiedGovernanceEngine:
                 if voucher_claims is not None:
                     metadata["approval_voucher_entry_id"] = voucher_claims.get("entry_id")
                     metadata["approval_voucher_reviewer"] = voucher_claims.get("reviewer")
+                    # Lets an offline verifier check single use and expiry.
+                    metadata["approval_voucher_jti"] = voucher_claims.get("jti")
+                    metadata["approval_voucher_expires_at"] = voucher_claims.get("exp")
 
                 # Redact PII out of the intent BEFORE it ever reaches the
                 # audit envelope. This runs regardless of decision — an
@@ -3152,9 +3160,19 @@ class CertifiedGovernanceEngine:
         approve: bool,
         notes: str = "",
         voucher_ttl_seconds: int = 3600,
+        reviewer_token: Optional[str] = None,
+        approver_roles: Optional[Iterable[str]] = None,
     ) -> Dict[str, Any]:
         """
         Human-in-the-loop resolution of a pending REVIEW decision.
+
+        ``reviewer_token``: the reviewer's own engine token. When given, the
+        engine verifies it, requires its user to be ``resolved_by`` (and its
+        role to be in ``approver_roles`` when that is given), and records the
+        verified role in the signed resolution row, so an offline verifier
+        can check approver authority. Without it the reviewer name is
+        recorded as given, unverified. Refusals raise before anything is
+        written.
 
         Records the reviewer's judgment as a new signed audit entry and
         updates business metrics. When approve=True, also issues a
@@ -3170,7 +3188,10 @@ class CertifiedGovernanceEngine:
         cryptographically bound way to express "a human already approved
         this exact action".
         """
-        result = self.storage.resolve_review(entry_id, resolved_by, approve, notes)
+        evidence = self._reviewer_evidence(resolved_by, reviewer_token, approver_roles)
+        result = self.storage.resolve_review(
+            entry_id, resolved_by, approve, notes, reviewer_evidence=evidence
+        )
         if approve:
             self.business_metrics["allowed_actions"] += 1
             original_intent = result.pop("original_intent", {}) or {}
@@ -3193,6 +3214,31 @@ class CertifiedGovernanceEngine:
             0, self.business_metrics["review_actions"] - 1
         )
         return result
+
+    def _reviewer_evidence(
+        self,
+        resolved_by: str,
+        reviewer_token: Optional[str],
+        approver_roles: Optional[Iterable[str]],
+    ) -> Optional[Dict[str, Any]]:
+        if reviewer_token is None:
+            if approver_roles is not None:
+                raise GovernanceAuthError("approver_roles needs a reviewer_token to check")
+            return None
+        claims = self.security.verify_token(reviewer_token)  # raises GovernanceAuthError
+        if claims.get("typ") == "approval_voucher":
+            raise GovernanceAuthError("an approval voucher is not a reviewer credential")
+        user, role = claims.get("user"), claims.get("role")
+        if not isinstance(user, str) or not user.strip() or user.strip().lower() == "system":
+            raise GovernanceAuthError("reviewer token names no person")
+        if user != resolved_by:
+            raise GovernanceAuthError("reviewer token belongs to a different user")
+        if approver_roles is not None:
+            if isinstance(approver_roles, (str, bytes)):
+                raise TypeError("approver_roles must be a collection of role names")
+            if role not in set(approver_roles):
+                raise GovernanceAuthError(f"role {role!r} may not resolve reviews")
+        return {"authenticated_by": "engine-token", "role": role, "token_id": claims.get("jti")}
 
     def reload_policy_spec(self, spec_path: Optional[str] = None) -> Dict[str, Any]:
         """
@@ -3242,7 +3288,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 # CertifiedGovernanceEngine, CryptoEngine defined above in this module
 
@@ -3713,10 +3759,14 @@ class ZKEnhancedGovernanceEngine(CertifiedGovernanceEngine):
         notes: str = "",
         generate_proof: bool = False,
         voucher_ttl_seconds: int = 3600,
+        reviewer_token: Optional[str] = None,
+        approver_roles: Optional[Iterable[str]] = None,
     ) -> Dict[str, Any]:
         result = super().resolve_review(
             entry_id, resolved_by, approve, notes,
             voucher_ttl_seconds=voucher_ttl_seconds,
+            reviewer_token=reviewer_token,
+            approver_roles=approver_roles,
         )
 
         if generate_proof:

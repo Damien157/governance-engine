@@ -1,0 +1,116 @@
+"""haven-uev command line.
+
+    haven-uev keygen --out-private verifier.pem --out-public verifier.pub.pem
+    haven-uev verify --db audit.db --audit-key audit.pub.pem \\
+        [--anchor-key anchor.pub.pem] [--anchors anchors.json] [--chain-id ID] \\
+        [--mode exact|prefix --max-unanchored-rows N --max-unanchored-age S] \\
+        [--policy policy.json] --report-key verifier.pem --out report.json
+    haven-uev check-report report.json --verifier-key verifier.pub.pem
+
+Exit codes: 0 PASS, 1 FAIL, 2 INDETERMINATE or error.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from typing import List, Optional
+
+from .evidence import EvidenceError, load
+from .report import (
+    assess,
+    exit_code,
+    generate_keypair,
+    load_report_public_key,
+    load_signing_key,
+    sign_report,
+    verify_report,
+)
+from .trust import AnchorKey, AuditKey, PolicyRegistry, TrustInputError, TrustInputs, load_pems
+
+
+def _write_new(path: str, data: bytes, mode: int) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+
+
+def _anchors(path: Optional[str]) -> list:
+    if not path:
+        return []
+    with open(path, "r", encoding="utf-8") as fh:
+        doc = json.load(fh)
+    return doc if isinstance(doc, list) else [doc]
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="haven-uev")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    kg = sub.add_parser("keygen", help="create a verifier report-signing key (Ed25519)")
+    kg.add_argument("--out-private", required=True)
+    kg.add_argument("--out-public", required=True)
+
+    v = sub.add_parser("verify", help="verify audit evidence and write a signed report")
+    v.add_argument("--db", required=True)
+    v.add_argument("--audit-key", action="append", default=[], help="trusted audit public key (PEM)")
+    v.add_argument("--anchor-key", action="append", default=[], help="trusted anchor public key (PEM)")
+    v.add_argument("--anchors", help="trusted checkpoint(s): one anchor record or a JSON list")
+    v.add_argument("--chain-id")
+    v.add_argument("--mode", choices=("exact", "prefix"), default="exact")
+    v.add_argument("--max-unanchored-rows", type=int, default=0)
+    v.add_argument("--max-unanchored-age", type=float)
+    v.add_argument("--policy", help="trusted policy registry (JSON)")
+    v.add_argument("--report-key", required=True, help="verifier Ed25519 private key (PEM)")
+    v.add_argument("--out", required=True)
+
+    c = sub.add_parser("check-report", help="check a report's signature")
+    c.add_argument("report")
+    c.add_argument("--verifier-key", required=True)
+
+    a = ap.parse_args(argv)
+    try:
+        if a.cmd == "keygen":
+            kp = generate_keypair()
+            _write_new(a.out_private, kp["private"], 0o600)
+            _write_new(a.out_public, kp["public"], 0o644)
+            return 0
+        if a.cmd == "check-report":
+            with open(a.report, "r", encoding="utf-8") as fh:
+                rep = json.load(fh)
+            with open(a.verifier_key, "rb") as fh:
+                pub = load_report_public_key(fh.read())
+            if not verify_report(rep, pub):
+                print("report signature INVALID", file=sys.stderr)
+                return 2
+            print(f"report signature valid; overall {rep.get('overall')}")
+            return exit_code(rep.get("overall"))
+        # verify
+        policy = None
+        if a.policy:
+            with open(a.policy, "r", encoding="utf-8") as fh:
+                policy = PolicyRegistry.from_json(json.load(fh))
+        trust = TrustInputs(
+            audit_keys=[AuditKey.from_pem(p) for p in load_pems(a.audit_key)],
+            anchor_keys=[AnchorKey.from_pem(p) for p in load_pems(a.anchor_key)],
+            anchors=_anchors(a.anchors), policy=policy, expected_chain_id=a.chain_id,
+            anchor_mode=a.mode, max_unanchored_rows=a.max_unanchored_rows,
+            max_unanchored_age_s=a.max_unanchored_age,
+        )
+        with open(a.report_key, "rb") as fh:
+            key = load_signing_key(fh.read())
+        rep = sign_report(assess(load(a.db), trust), key)
+        _write_new(a.out, json.dumps(rep, indent=2, sort_keys=True).encode(), 0o644)
+        for chk in rep["checks"]:
+            extra = ",".join(chk["codes"]) or "; ".join(chk["missing_evidence"])
+            print(f"{chk['id']} {chk['status']:<13} {extra}")
+        print(f"overall: {rep['overall']} (implemented checks: {rep['implemented_scope']['status']})")
+        return exit_code(rep["overall"])
+    except (EvidenceError, TrustInputError, TypeError, ValueError, OSError) as exc:
+        print(f"haven-uev: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())
