@@ -15,8 +15,27 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-UNREACHABLE_MARKERS = ("unreachable", "reference_unavailable")
+REFERENCE_UNAVAILABLE = "reference_unavailable"
 _BIG = 2**62
+
+
+class _ReadRecorder:
+    """Delegates to a sink and remembers why read_all() failed, so the check
+    can tell an unavailable store (AnchorUnavailable) from a corrupt one."""
+
+    def __init__(self, sink: Any) -> None:
+        self._sink = sink
+        self.error: Optional[BaseException] = None
+
+    def read_all(self) -> Any:
+        try:
+            return self._sink.read_all()
+        except BaseException as exc:
+            self.error = exc
+            raise
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sink, name)
 
 
 @dataclass
@@ -36,6 +55,8 @@ class OffboxAnchorCheck:
 
     ``on_unreachable``: ``"halt"`` (default, fail closed) or ``"continue"``
     (keep going, record status ``anchor_unreachable``). Any other value halts.
+    Only an unavailable store (``audit_anchor.AnchorUnavailable``) or Rekor
+    reference counts as unreachable; a corrupt or refusing sink halts either way.
     """
 
     sink: Any = None
@@ -94,8 +115,9 @@ def check_offbox_anchor(config: Any, storage: Any) -> Dict[str, Any]:
             pem = storage.crypto.public_pem
             audit_verifier = PublicKeyOnlyProvider(pem)
         db_path = str(getattr(storage, "db_path", "") or "")
+        recorder: Any = _ReadRecorder(sink)
         res = aa.verify_with_sink(
-            db_path, sink,
+            db_path, recorder,
             anchor_verifier=anchor_verifier,
             audit_verifier=audit_verifier,
             chain_id=chain_id,
@@ -110,7 +132,14 @@ def check_offbox_anchor(config: Any, storage: Any) -> Dict[str, Any]:
                            last_anchor_row_count=res.get("last_anchor_row_count"))
         if not reasons:
             reasons = ["anchor_result_invalid"]
-        unreachable = all(any(m in r for m in UNREACHABLE_MARKERS) for r in reasons)
+        # Unreachable means the anchor store did not answer (AnchorUnavailable)
+        # or the Rekor reference was unavailable. A sink that answered with
+        # something unusable (corrupt, malformed, forbidden) is not "down": it
+        # halts even with on_unreachable="continue".
+        store_down = isinstance(recorder.error, aa.AnchorUnavailable)
+        unreachable = all(
+            (store_down and r.startswith("anchor_store_unreachable:")) or REFERENCE_UNAVAILABLE in r
+            for r in reasons)
         if unreachable and config.on_unreachable == "continue":
             return _status("anchor_unreachable", ["anchor:" + r for r in reasons])
         return _status("halt", ["anchor:" + r for r in reasons])

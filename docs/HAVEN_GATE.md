@@ -114,7 +114,11 @@ The governor is halted (reason starts with `anchor:`, every verdict BLOCK) if:
 - an anchor signature or Rekor receipt fails verification;
 - the high-water mark went backwards, or is missing or corrupt;
 - the sink or the Rekor reference cannot be read, unless
-  `on_unreachable="continue"`;
+  `on_unreachable="continue"`. Only a store that did not answer
+  (`audit_anchor.AnchorUnavailable`: timeout, no connection) or an unavailable
+  Rekor reference counts as unreachable. A sink that answered with something
+  unusable (a corrupt or malformed line, a refused request, any other error)
+  halts even with `"continue"`;
 - the configuration is not an `OffboxAnchorCheck`, names a Rekor reference or
   high-water mark without a sink and anchor key, or the check raises.
 
@@ -124,7 +128,7 @@ The governor is halted (reason starts with `anchor:`, every verdict BLOCK) if:
 |---|---|
 | `unanchored_opt_in` | no off-box anchor configured and the operator opted out (below): local checks only |
 | `anchored` | the local chain agrees with the newest off-box anchor |
-| `anchor_unreachable` | sink or Rekor reference unreadable and `on_unreachable="continue"` |
+| `anchor_unreachable` | sink unavailable (`AnchorUnavailable`) or Rekor reference unavailable, and `on_unreachable="continue"` |
 | `halt` | the governor was halted (including `anchor:required`: no anchor configured, no opt-out) |
 
 ### The anchor is checked, not just configured
@@ -136,6 +140,8 @@ The log head is verified against the latest anchor (main's `verify_with_sink`):
   approval depends on the log's history (a rolled-back log would hide a
   revoke). A mismatch halts the governor and the step returns `ok=False` with
   the `anchor:...` reason; nothing is approved or started.
+- at start-up, a revoke the newest anchor does not cover is anchored first
+  (next section).
 
 ### Every revoke is anchored
 
@@ -151,9 +157,29 @@ verdict BLOCK) and `revoke` returns `ok=False` with `revoked_unanchored: true`.
 The proposal stays revoked, because a revoke only ever tightens. This covers
 `stack.haven.revoke`, `gov.revoke` and `Governor.revoke(gov, ...)`. It does not
 cover the internal revokes the gate makes itself when a proposal was never
-cleared (the stack did not ALLOW, or the verdict row could not be written):
-those proposals were never approved, and the verdict row carries the decision.
+approved (the stack did not ALLOW, or Haven asked for review and the verdict
+row could not be written): the verdict row carries the decision. A quiet revoke
+of an already approved proposal halts the governor instead (below).
 The opt-out skips anchoring.
+
+A revoke can be in the chain without an anchor when the publish failed. A
+restart with a working sink must not turn that into a healthy start, because
+the log could then be rolled back to before the revoke. So when the gate
+attaches, if any successful `haven_lifecycle` revoke row comes after the newest
+anchor's `row_count`, it publishes a fresh anchor and verifies that it covers
+the head. If that fails (no publisher, sink down, anchor does not cover the
+head) the governor halts with `anchor:unanchored_revoke` (the underlying reason
+is kept in `offbox_anchor_status["cause"]`). Failed revoke attempts (`ok=False`)
+do not count.
+
+A `begin_execution` or `approve` whose audit row cannot be written is undone
+(the proposal is revoked and the call returns `ok=False`). That revoke has no
+row and no anchor, so the governor is halted too (reason
+`haven_audit_write_failed:approve` or `haven_audit_write_failed:begin_execution`);
+the same applies to a verdict row that cannot be written for a proposal that
+was already APPROVED (`haven_audit_write_failed`) or a gate error after
+approval (`haven_gate_error`). Only proposals that were never approved (the stack
+did not ALLOW, or Haven asked for review) are revoked quietly without halting.
 
 ### Deliberate opt-out
 
@@ -284,10 +310,21 @@ without Haven and re-signing with the local audit key all fail verification.
 - The anchor is only as good as where it lives: an attacker who can write the
   sink or hold the anchor key can anchor a rewritten log. Keep the sink and
   the anchor key off the agent's box (main's anchoring notes apply).
-- A revoke whose anchor write fails halts the governor but stays revoked and
-  unanchored until an operator fixes the sink and restarts; a rollback past
-  it is then not caught until the next successful anchor.
-- Internal revokes of never-cleared proposals (above) are not anchored.
+- A revoke whose anchor write fails halts the governor and stays revoked. At
+  the next start the gate anchors it before it grants anything (and halts with
+  `anchor:unanchored_revoke` if it cannot), so a rollback past it is caught
+  once the sink works again. Until that restart the revoke is unanchored.
+- Internal revokes of never-approved proposals (above) are not anchored.
+- `begin_execution` and `complete` rows are not anchored, so a rollback to the
+  last anchor can make a used proposal id usable again (the lifecycle store's
+  own state and the audit chain after the anchor are lost together). Only
+  revokes are anchored.
+- Each `approve` and `begin_execution` verifies the whole chain against the
+  anchor, so its cost grows with the log (about 30 ms at 316 rows and 137 ms at
+  1,531 rows in review measurements).
+- With `on_unreachable="continue"` the Rekor "reference unavailable" case is
+  still matched by name (any exception type); only the sink side was
+  tightened to `AnchorUnavailable`.
 - A deployment that sets `gov.allow_unanchored_haven = True` runs on the local
   checks only (status `unanchored_opt_in`): a rollback of the audit DB
   together with its local anchor is not caught at start-up. The opt-out is

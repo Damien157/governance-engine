@@ -120,6 +120,8 @@ class HavenGate:
             parsed = [(r[0], json.loads(r[1])) for r in rows]
             if not self._check_offbox_anchor(storage):
                 return                                   # governor already halted
+            if not self._anchor_pending_revokes(storage):
+                return                                   # governor already halted
             self._orig("replay_chain")([m for res, m in parsed if res != "haven_rules"])
             new = self._orig("replay_rule_manifests")(
                                       [m for res, m in parsed if res == "haven_rules"])
@@ -163,59 +165,100 @@ class HavenGate:
     def _opted_out(self) -> bool:
         return self.offbox_anchor_status.get("status") == "unanchored_opt_in"
 
-    def _fail_anchor(self, reason: str) -> str:
+    def _fail_anchor(self, reason: str, cause: Optional[str] = None) -> str:
         """Halt the governor on an anchor failure and return the reason."""
         reason = reason[:200]
-        self.offbox_anchor_status = {"status": "halt", "reasons": [reason]}
+        self.offbox_anchor_status = {"status": "halt", "reasons": [reason],
+                                     **({"cause": cause[:200]} if cause else {})}
         self.governor.halt(reason)
         return reason
 
-    def _verify_anchor_now(self) -> Optional[str]:
+    def _anchor_pending_revokes(self, storage: Any) -> bool:
+        """At attach: a revoke the newest anchor does not cover is anchored now.
+
+        A revoke is anchored right after it is logged (see revoke()). If that
+        publish failed, the revoke row is in the chain but no anchor covers it,
+        and a restart with a working sink would otherwise come up healthy: the
+        log could then be rolled back to before the revoke and the revoked
+        proposal would be APPROVED again. So if any successful revoke row comes
+        after the newest anchor's row_count, publish a fresh anchor and verify
+        that it covers the head; if that fails, halt with
+        ``anchor:unanchored_revoke``. Returns False after halting. A
+        deliberate opt-out skips it."""
+        if self._opted_out():
+            return True
+        last_revoke = 0
+        rows = storage.conn.execute(
+            "SELECT result, metadata FROM audit_log ORDER BY timestamp ASC, rowid ASC")
+        for idx, (result, meta) in enumerate(rows, start=1):
+            if result != "haven_lifecycle":
+                continue
+            m = json.loads(meta)
+            if m.get("haven_lifecycle") == "revoke" and m.get("ok") is True:
+                last_revoke = idx
+        if last_revoke == 0:
+            return True
+        covered = self.offbox_anchor_status.get("last_anchor_row_count")
+        if isinstance(covered, int) and covered >= last_revoke:
+            return True
+        return self._anchor_head(fail_as="anchor:unanchored_revoke") is None
+
+    def _verify_anchor_now(self, fail_as: Optional[str] = None) -> Optional[str]:
         """Check the log head against the latest off-box anchor, now.
 
         Used before every approval or execution start, which depend on the
         log's history (a rolled-back log would hide a revoke). Returns None if
         the log is consistent with the anchor, else halts the governor and
-        returns the reason. A deliberate opt-out skips it."""
+        returns the reason (``fail_as`` if given; the cause is kept in the
+        status). A deliberate opt-out skips it."""
         if self._opted_out():
             return None
         from .haven_anchor import check_offbox_anchor
+
+        def fail(reason: str) -> str:
+            return self._fail_anchor(fail_as or reason, cause=reason if fail_as else None)
 
         try:
             res = check_offbox_anchor(getattr(self.governor, "offbox_anchor", None),
                                       self.stack.engine.storage)
         except Exception as exc:
-            return self._fail_anchor(f"anchor:check_error:{type(exc).__name__}")
+            return fail(f"anchor:check_error:{type(exc).__name__}")
         status = res.get("status")
         if status in ("anchored", "anchor_unreachable"):
             self.offbox_anchor_status = res
             return None
         if status == "unanchored":
-            return self._fail_anchor("anchor:required")
-        return self._fail_anchor(",".join(res.get("reasons") or ["anchor:check_error"]))
+            return fail("anchor:required")
+        return fail(",".join(res.get("reasons") or ["anchor:check_error"]))
 
-    def _anchor_head(self) -> Optional[str]:
+    def _anchor_head(self, fail_as: Optional[str] = None) -> Optional[str]:
         """Anchor the current log head and verify the anchor covers it.
 
         Called after a revoke has been logged, so a revocation is never left
-        unanchored. Returns None on success; on any failure halts the governor
-        and returns the reason. A deliberate opt-out skips it."""
+        unanchored (and at attach, for a revoke whose anchor write failed
+        earlier). Returns None on success; on any failure halts the governor
+        and returns the reason (``fail_as`` if given; the cause is kept in the
+        status). A deliberate opt-out skips it."""
         if self._opted_out():
             return None
+
+        def fail(reason: str) -> str:
+            return self._fail_anchor(fail_as or reason, cause=reason if fail_as else None)
+
         publisher = getattr(getattr(self.governor, "offbox_anchor", None), "publisher", None)
         if publisher is None:
-            return self._fail_anchor("anchor:revoke_unanchorable")
+            return fail("anchor:revoke_unanchorable")
         try:
             rows = self.stack.engine.storage.conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0]
             publisher.publish()
         except Exception as exc:
-            return self._fail_anchor(f"anchor:revoke_unanchored:{type(exc).__name__}")
-        err = self._verify_anchor_now()
+            return fail(f"anchor:revoke_unanchored:{type(exc).__name__}")
+        err = self._verify_anchor_now(fail_as=fail_as)
         if err is not None:
             return err
         covered = self.offbox_anchor_status.get("last_anchor_row_count")
         if not isinstance(covered, int) or covered < rows:
-            return self._fail_anchor("anchor:revoke_unanchored:head_not_covered")
+            return fail("anchor:revoke_unanchored:head_not_covered")
         return None
 
     def _log_manifest(self, manifest: Any, why: str) -> bool:
@@ -257,10 +300,18 @@ class HavenGate:
             enqueue_review=False,
         )
 
-    def _revoke_quietly(self, pid: Optional[str], why: str) -> None:
+    def _revoke_quietly(self, pid: Optional[str], why: str, *, halt_if_approved: bool = False) -> None:
+        """Revoke without a lifecycle row or an anchor (the verdict row, or the
+        failure to write one, is the record). ``halt_if_approved``: when the
+        proposal was APPROVED or EXECUTING, this revoke has no row and no
+        anchor, so the governor is halted (fail closed) rather than leaving a
+        quiet revoke that a rollback could undo."""
         try:
-            if pid and self.governor.state(pid) not in (None, *self._hc.TERMINAL):
+            state = self.governor.state(pid) if pid else None
+            if state not in (None, *self._hc.TERMINAL):
                 self._orig("revoke")(pid, why)
+                if halt_if_approved and state in (self._hc.APPROVED, self._hc.EXECUTING):
+                    self._orig("halt")(why)
         except Exception:
             pass
 
@@ -311,7 +362,7 @@ class HavenGate:
                                            reasons=list(v.reasons), risk=v.signals.get("risk", 1.0))
             except Exception as exc:
                 final = BLOCK
-                self._revoke_quietly(pid, "haven_audit_write_failed")
+                self._revoke_quietly(pid, "haven_audit_write_failed", halt_if_approved=True)
                 reasons.append("haven_audit_write_failed")
                 summary["audit_error"] = type(exc).__name__
 
@@ -334,7 +385,7 @@ class HavenGate:
             }
             return out
         except Exception as exc:
-            self._revoke_quietly(pid, "haven_gate_error")
+            self._revoke_quietly(pid, "haven_gate_error", halt_if_approved=True)
             out = dict(envelope) if isinstance(envelope, Mapping) else {}
             out["decision"] = BLOCK
             out["reasons"] = list(out.get("reasons") or []) + ["haven_gate_error"]
@@ -365,7 +416,8 @@ class HavenGate:
             result["audit_error"] = type(exc).__name__
             if must_log and r.ok:
                 # A state change with no record does not stand: revoke and refuse.
-                self._revoke_quietly(pid if isinstance(pid, str) else None, f"haven_audit_write_failed:{op}")
+                self._revoke_quietly(pid if isinstance(pid, str) else None, f"haven_audit_write_failed:{op}",
+                                     halt_if_approved=True)
                 result.update(ok=False, state=self.governor.state(pid) if isinstance(pid, str) else None,
                               reason="haven_audit_write_failed")
         return result

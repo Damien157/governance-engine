@@ -236,11 +236,26 @@ def test_empty_sink_halts(site, anchor_key):
 
 
 class DownSink(aa.AnchorSink):
+    """An anchor store that did not answer: main's AnchorUnavailable."""
+
     def publish(self, record):
-        raise OSError("down")
+        raise aa.AnchorUnavailable("down")
 
     def read_all(self):
-        raise OSError("down")
+        raise aa.AnchorUnavailable("down")
+
+
+class BrokenSink(aa.AnchorSink):
+    """A store that answered with something unusable (not 'down')."""
+
+    def __init__(self, exc):
+        self.exc = exc
+
+    def publish(self, record):
+        raise self.exc
+
+    def read_all(self):
+        raise self.exc
 
 
 def test_unreachable_sink_halts_by_default(site, anchor_key):
@@ -255,6 +270,27 @@ def test_unreachable_sink_continue_is_configurable(site, anchor_key):
     st = site.stack.haven.offbox_anchor_status
     assert st["status"] == "anchor_unreachable"
     assert any("anchor_store_unreachable" in r for r in st["reasons"])
+
+
+def test_corrupt_sink_halts_even_with_on_unreachable_continue(site, anchor_key):
+    """Only an unavailable store counts as unreachable. A sink holding a corrupt
+    line raises AnchorError("...") and its reason also contains "unreachable";
+    it must still halt."""
+    sink = file_sink(site.tmp)
+    with open(sink.path, "ab") as fh:
+        fh.write(b"{garbage\n")
+    gov = site.boot(cfg(sink, anchor_key, on_unreachable="continue"))
+    assert halted(gov)
+    assert "sink_malformed_line" in gov.halt_reason or "anchor_store_unreachable" in gov.halt_reason
+    assert site.stack.haven.offbox_anchor_status["status"] == "halt"
+
+
+@pytest.mark.parametrize("exc", [aa.AnchorError("sink_http_403"), OSError("permission denied"),
+                                 RuntimeError("boom")])
+def test_only_anchor_unavailable_counts_as_unreachable(site, anchor_key, exc):
+    gov = site.boot(cfg(BrokenSink(exc), anchor_key, on_unreachable="continue"))
+    assert halted(gov)
+    assert site.stack.haven.offbox_anchor_status["status"] == "halt"
 
 
 def test_unknown_unreachable_policy_halts(site, anchor_key):

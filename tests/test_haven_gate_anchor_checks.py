@@ -310,3 +310,178 @@ def test_anchored_deployment_rows_do_not_carry_the_opt_out(site):
     for result in ("haven_gate", "haven_lifecycle", "haven_rules"):
         assert all("unanchored_opt_in" not in m for m in site.metas(result)), result
     assert site.metas("haven_gate")[0]["anchor_status"] == "anchored"
+
+
+
+# --- an unanchored revoke does not survive a restart ----------------------------
+
+def _revoke_with_failed_publish(site, pid):
+    """Revoke pid while the anchor sink is down: the row is logged, the anchor is not."""
+    def broken(record):
+        raise OSError("sink down")
+
+    sink = site.gov.offbox_anchor.publisher.sink
+    real = sink.publish
+    sink.publish = broken
+    r = site.stack.haven.revoke(pid, "incident")
+    sink.publish = real
+    return r
+
+
+def test_unanchored_revoke_is_anchored_at_the_next_start_and_a_rollback_then_halts(site):
+    """The full scenario: failed publish, restart with a working sink, then a
+    rollback of the audit DB and lifecycle store to before the revoke."""
+    gov = site.boot()
+    site.govern("p1")
+    site.govern("p2")
+    pre = site.snapshot("pre")                      # p2 APPROVED, before the revoke
+    assert gov.state("p2") == "APPROVED"
+    r = _revoke_with_failed_publish(site, "p2")
+    assert r["ok"] is False and r["revoked_unanchored"] is True
+    assert halted(gov)
+    revoke_row = site.rows()
+    assert site.anchors()[-1]["row_count"] < revoke_row     # nothing anchors the revoke
+
+    site.shutdown()
+    gov = site.boot()                               # restart, sink working again
+    assert gov.healthy, gov.halt_reason
+    assert gov.state("p2") == "REVOKED"
+    assert site.anchors()[-1]["row_count"] >= revoke_row    # re-anchored at attach
+    assert site.stack.haven.offbox_anchor_status["status"] == "anchored"
+
+    site.shutdown()
+    site.restore(pre)                               # the attacker's rollback
+    gov = site.boot()
+    assert halted(gov)
+    assert gov.halt_reason.startswith("anchor:"), gov.halt_reason
+    assert gov.state("p2") != "APPROVED"            # without the fix it is APPROVED again
+    assert site.govern("p2")["decision"] == "BLOCK"
+
+
+def test_revoke_that_cannot_be_anchored_at_start_halts_unanchored_revoke(site):
+    gov = site.boot()
+    site.govern("p1")
+    _revoke_with_failed_publish(site, "p1")
+    site.shutdown()
+    gov = site.boot(anchor="verify_only")           # no publisher: cannot anchor now
+    assert halted(gov)
+    assert gov.halt_reason == "anchor:unanchored_revoke", gov.halt_reason
+    assert gov.state("p1") == "REVOKED"
+    assert site.stack.haven.offbox_anchor_status["cause"] == "anchor:revoke_unanchorable"
+
+
+def test_start_with_every_revoke_already_anchored_publishes_nothing(site):
+    gov = site.boot()
+    site.govern("p1")
+    assert site.stack.haven.revoke("p1", "incident")["ok"] is True
+    n = len(site.anchors())
+    site.shutdown()
+    gov = site.boot()
+    assert gov.healthy, gov.halt_reason
+    assert len(site.anchors()) == n
+
+
+def test_failed_revoke_attempts_do_not_trigger_a_start_up_anchor(site):
+    gov = site.boot()
+    assert site.stack.haven.revoke("never-seen", "x")["ok"] is False   # not ok: nothing to anchor
+    n = len(site.anchors())
+    site.shutdown()
+    gov = site.boot()
+    assert gov.healthy, gov.halt_reason
+    assert len(site.anchors()) == n
+
+
+# --- the two revoke failure branches ---------------------------------------------
+
+def test_anchor_that_does_not_cover_the_revoke_row_fails_the_revoke(site):
+    """The sink accepts the write but stores nothing: verification passes
+    against the older anchor, so only the row_count coverage check catches it."""
+    gov = site.boot()
+    site.govern("p1")
+    site.gov.offbox_anchor.publisher.sink.publish = lambda record: "dropped"
+    r = site.stack.haven.revoke("p1", "incident")
+    assert r["ok"] is False and r["revoked_unanchored"] is True
+    assert r["reason"] == "anchor:revoke_unanchored:head_not_covered", r
+    assert halted(gov) and gov.halt_reason == "anchor:revoke_unanchored:head_not_covered"
+
+
+def test_revoke_row_that_cannot_be_logged_halts_revoke_unlogged(site):
+    gov = site.boot()
+    site.govern("p1")
+    storage = site.stack.engine.storage
+    real = storage.log_decision
+
+    def flaky(*a, **k):
+        if k.get("result") == "haven_lifecycle":
+            raise sqlite3.OperationalError("locked")
+        return real(*a, **k)
+
+    storage.log_decision = flaky
+    r = site.stack.haven.revoke("p1", "incident")
+    storage.log_decision = real
+    assert r["ok"] is False and r["reason"] == "anchor:revoke_unlogged", r
+    assert r["revoked_unanchored"] is True and r["audit_error"] == "OperationalError"
+    assert halted(gov) and gov.halt_reason == "anchor:revoke_unlogged"
+    assert gov.state("p1") == "REVOKED"
+
+
+# --- a quiet revoke of an approved proposal halts the gate -------------------------
+
+def _fail_log_for(site, result):
+    storage = site.stack.engine.storage
+    real = storage.log_decision
+
+    def flaky(*a, **k):
+        if k.get("result") == result:
+            raise sqlite3.OperationalError("locked")
+        return real(*a, **k)
+
+    storage.log_decision = flaky
+    return lambda: setattr(storage, "log_decision", real)
+
+
+def test_failed_audit_write_on_approve_revokes_and_halts(site):
+    site.trust.set("agent-1", 0.1)                  # REVIEW: waits for a human
+    gov = site.boot()
+    site.govern("p1")
+    assert gov.state("p1") == "PROPOSED"
+    restore = _fail_log_for(site, "haven_lifecycle")
+    r = site.stack.haven.approve("p1", site.human)
+    restore()
+    assert (r["ok"], r["reason"]) == (False, "haven_audit_write_failed")
+    assert gov.state("p1") == "REVOKED"
+    assert halted(gov) and gov.halt_reason == "haven_audit_write_failed:approve"
+    assert site.govern("p2")["decision"] == "BLOCK"
+
+
+def test_failed_audit_write_on_begin_execution_revokes_and_halts(site):
+    gov = site.boot()
+    site.govern("p1")
+    assert gov.state("p1") == "APPROVED"
+    restore = _fail_log_for(site, "haven_lifecycle")
+    r = site.stack.haven.begin_execution("p1", site.a1, READ)
+    restore()
+    assert (r["ok"], r["reason"]) == (False, "haven_audit_write_failed")
+    assert gov.state("p1") == "REVOKED"
+    assert halted(gov) and gov.halt_reason == "haven_audit_write_failed:begin_execution"
+
+
+def test_failed_verdict_row_for_an_approved_proposal_revokes_and_halts(site):
+    gov = site.boot()
+    restore = _fail_log_for(site, "haven_gate")
+    env = site.govern("p1")
+    restore()
+    assert env["decision"] == "BLOCK" and "haven_audit_write_failed" in env["reasons"]
+    assert gov.state("p1") == "REVOKED"
+    assert halted(gov) and gov.halt_reason == "haven_audit_write_failed"
+
+
+def test_failed_verdict_row_for_a_proposal_that_was_never_approved_does_not_halt(site):
+    site.trust.set("agent-1", 0.1)                  # REVIEW: PROPOSED, never approved
+    gov = site.boot()
+    restore = _fail_log_for(site, "haven_gate")
+    env = site.govern("p1")
+    restore()
+    assert env["decision"] == "BLOCK"
+    assert gov.state("p1") == "REVOKED"
+    assert gov.healthy, gov.halt_reason
