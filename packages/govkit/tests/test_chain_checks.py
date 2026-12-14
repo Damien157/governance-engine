@@ -267,3 +267,47 @@ def test_failure_after_insert_in_own_txn_leaves_nothing(tmp_path):
     assert not c.in_transaction
     assert c.execute("SELECT COUNT(*) FROM govkit_risk_commitments").fetchone()[0] == 0
     c.close()
+
+
+class _CommitFailsOnce:
+    """Connection proxy whose first commit() fails, as SQLite can at commit
+    time (database locked, disk full)."""
+
+    def __init__(self, conn):
+        self._c = conn
+        self.fails_left = 1
+
+    def __getattr__(self, name):
+        return getattr(self._c, name)
+
+    @property
+    def in_transaction(self):
+        return self._c.in_transaction
+
+    def commit(self):
+        if self.fails_left:
+            self.fails_left -= 1
+            raise sqlite3.OperationalError("database is locked")
+        return self._c.commit()
+
+
+def test_a_failed_commit_is_rolled_back_and_retried(tmp_path):
+    """A commit that fails must not leave govkit's own transaction open: the
+    next write would mistake it for the caller's and never commit."""
+    c = sqlite3.connect(str(tmp_path / "db.sqlite"))
+    ce = CryptoEngine()
+    RiskCommitmentStore(lambda: c, ce.sign, "kid")
+    proxy = _CommitFailsOnce(c)
+    proxy.fails_left = 0
+    store = RiskCommitmentStore(lambda: proxy, ce.sign, "kid")
+    proxy.fails_left = 1                         # arm: the create's commit fails once
+    store.create("e1", 0.2)                      # rolled back, then retried
+    assert proxy.fails_left == 0
+    assert not c.in_transaction, "a failed commit left the transaction open"
+    other = sqlite3.connect(str(tmp_path / "db.sqlite"))
+    try:
+        assert other.execute("SELECT COUNT(*) FROM govkit_risk_commitments").fetchone()[0] == 1
+    finally:
+        other.close()
+    assert store.verify_chain(ce.verify)["records"] == 1
+    c.close()

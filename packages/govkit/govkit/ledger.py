@@ -122,11 +122,13 @@ def _atomic(c: sqlite3.Connection, *, immediate: bool = True):
     c.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
     try:
         yield c
+        # Inside the try: a failed commit (locked, disk full) is rolled back,
+        # never left open for the next write to mistake for the caller's.
+        c.commit()
     except BaseException:
         if c.in_transaction:
             c.rollback()
         raise
-    c.commit()
 
 
 def _is_retryable(e: Exception) -> bool:
