@@ -31,8 +31,13 @@ haven_anchor.OffboxAnchorCheck), the gate then runs main's verify_with_sink
 (plus the Rekor rollback reference and the high-water mark if given) BEFORE
 replaying, and halts the governor (reason "anchor:...") if the off-box anchor
 is ahead of or not on the local chain, an anchor or receipt fails, or the
-high-water mark went backwards. No off-box anchor configured: status
-"unanchored". An unreachable sink halts unless on_unreachable="continue".
+high-water mark went backwards. An unreachable sink halts unless
+on_unreachable="continue".
+
+The off-box anchor is required: with none configured the governor halts
+("anchor:required"). The deliberate opt-out is governor.allow_unanchored_haven
+= True (exactly True, set on the instance); the gate then runs and records
+anchor_status "unanchored_opt_in" in every verdict row.
 
 Direct governor mutations: once attached, the governor's mutating methods
 (approve, begin_execution, complete, revoke, rotate_rules) called on the
@@ -130,6 +135,20 @@ class HavenGate:
             reasons = res.get("reasons") or ["anchor:check_error"]
             self.governor.halt(",".join(reasons)[:200])
             return False
+        if res.get("status") == "unanchored":
+            # No off-box anchor configured: fail closed. Without it, an audit DB
+            # rolled back together with its local anchor (and the lifecycle
+            # store) is not caught at start-up and a revoked id can come back.
+            # The one way past this is a deliberate opt-out on the governor
+            # instance: allow_unanchored_haven set to exactly True. It is read
+            # from the instance's own __dict__, so a class attribute, an
+            # inherited value or a truthy non-True value never counts.
+            if vars(self.governor).get("allow_unanchored_haven") is True:
+                self.offbox_anchor_status = {"status": "unanchored_opt_in", "reasons": []}
+                return True
+            self.offbox_anchor_status = {"status": "halt", "reasons": ["anchor:required"]}
+            self.governor.halt("anchor:required")
+            return False
         return True
 
     def _log_manifest(self, manifest: Any, why: str) -> bool:
@@ -213,6 +232,7 @@ class HavenGate:
                 "lifecycle_state": self.governor.state(pid),
                 "store_id": self.governor.store_id,
                 "store_generation": self.governor.store_generation,
+                "anchor_status": self.offbox_anchor_status.get("status"),
             }
             reasons = list(out.get("reasons") or [])
             audit_entry_id: Optional[str] = None
@@ -239,6 +259,7 @@ class HavenGate:
                 "ruleset_hash": v.ruleset_hash,
                 "lifecycle_state": self.governor.state(pid),
                 "audit_entry_id": audit_entry_id,
+                "anchor_status": self.offbox_anchor_status.get("status"),
                 **({"audit_error": summary["audit_error"]} if "audit_error" in summary else {}),
             }
             return out
@@ -377,8 +398,46 @@ class HavenGate:
             orig = getattr(governor, name, None)
             if orig is None or getattr(orig, "__haven_gate_guard__", False):
                 continue
+            # A later attach finds the class guard installed by an earlier one;
+            # the original is the unwrapped method, bound to this governor.
+            cls_fn = getattr(type(governor), name, None)
+            if cls_fn is not None and getattr(cls_fn, "__haven_gate_class_guard__", False) \
+                    and getattr(orig, "__func__", None) is cls_fn:
+                orig = getattr(cls_fn, "__haven_gate_orig__").__get__(governor, type(governor))
             self._governor_originals[name] = orig
             setattr(governor, name, self._make_guard(name, orig, name in self._ROUTED))
+        self._guard_unbound_calls(governor)
+
+    def _guard_unbound_calls(self, governor: Any) -> None:
+        """Catch unbound calls such as ``Governor.revoke(gov, ...)``.
+
+        Instance attributes only intercept ``gov.revoke(...)``. An unbound call
+        looks the method up on the class named by the caller, so the guard goes
+        on the class attribute of every class in the governor's MRO that defines
+        the method. Each attached governor records its gate in
+        ``_haven_gate_owner``; a governor that was never attached (no owner)
+        keeps the original behaviour."""
+        object.__setattr__(governor, "_haven_gate_owner", self)
+        for klass in type(governor).__mro__:
+            for name in self._ROUTED + self._REFUSED:
+                fn = klass.__dict__.get(name)
+                if fn is None or getattr(fn, "__haven_gate_class_guard__", False):
+                    continue
+                setattr(klass, name, _class_guard(name, fn, name in self._ROUTED))
+
+    def _dispatch_unbound(self, name: str, orig: Any, routed: bool,
+                          gov_self: Any, args: tuple, kwargs: dict) -> Any:
+        inst = gov_self.__dict__.get(name)
+        if getattr(inst, "__haven_gate_guard__", False):
+            # the instance guard is still installed: same path as gov.<name>()
+            return inst(*args, **kwargs)
+        # the instance guard was removed: refuse and halt
+        self._orig("halt")(f"direct_governor_mutation_unbound:{name}")
+        if routed:
+            return self._hc.StepResult(False, None, "internal.error")
+        if name == "evaluate":
+            return orig(gov_self, *args, **kwargs)      # halted: BLOCK internal.error
+        return False if name == "replay_chain" else None
 
     def _make_guard(self, name: str, orig: Any, routed: bool):
         gate = self
@@ -434,3 +493,20 @@ def rekor_rule_proof_verifier(anchor_public_pem: bytes, rekor_public_pem: Option
             return False
 
     return verify
+
+
+def _class_guard(name: str, orig: Any, routed: bool):
+    """Wrap a Governor class method so unbound calls on an attached governor
+    go through its gate (see HavenGate._guard_unbound_calls)."""
+    import functools
+
+    @functools.wraps(orig)
+    def guarded(gov_self: Any, *args: Any, **kwargs: Any):
+        gate = gov_self.__dict__.get("_haven_gate_owner")
+        if not isinstance(gate, HavenGate) or getattr(gate._gate_calls, "inside", False):
+            return orig(gov_self, *args, **kwargs)
+        return gate._dispatch_unbound(name, orig, routed, gov_self, args, kwargs)
+
+    guarded.__haven_gate_class_guard__ = True  # type: ignore[attr-defined]
+    guarded.__haven_gate_orig__ = orig  # type: ignore[attr-defined]
+    return guarded

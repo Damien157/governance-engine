@@ -29,6 +29,7 @@ from governed_stack import audit_anchor as aa  # noqa: E402
 from governed_stack.anchor_key import AnchorPublicKey, AnchorSigningKey  # noqa: E402
 from governed_stack.key_providers import LocalPEMKeyProvider  # noqa: E402
 from governed_stack.remote_signer import PublicKeyOnlyProvider  # noqa: E402
+from tests.haven_gate_anchor_support import attach_test_anchor as attach_anchor  # noqa: E402
 
 GOOD = Assessment(risk=0.01, legality=1.0, safety=1.0, confidence=1.0)
 READ = {"action": "read_file", "payload": {"path": "notes.txt"}}
@@ -57,6 +58,8 @@ def _make_stack(db: Path, audit_key, with_haven: bool = True):
     trust = TrustStore()
     trust.set("agent-1", 1.0)
     gov = Governor(example_ruleset(), ids, lambda p, i: GOOD, trust=trust) if with_haven else None
+    if gov is not None:
+        attach_anchor(gov, db, cg.CryptoEngine(provider=audit_key))
     stack = GovernedStack(config={"db_path": str(db), "signing_key_path": str(db) + ".pem",
                                   "log_level": 40},
                           crypto=cg.CryptoEngine(provider=audit_key), haven_governor=gov)

@@ -4,6 +4,7 @@ reference and high-water mark). Direct governor mutations go through the gate.""
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import sqlite3
@@ -31,6 +32,7 @@ from governed_stack.key_providers import LocalPEMKeyProvider  # noqa: E402
 from governed_stack.remote_signer import PublicKeyOnlyProvider  # noqa: E402
 from tests.test_audit_anchor_rekor import FakeRekor  # noqa: E402
 from governed_stack.rekor_anchor import RekorClient  # noqa: E402
+from tests.haven_gate_anchor_support import attach_test_anchor as attach_anchor  # noqa: E402
 
 GOOD = Assessment(risk=0.001, legality=1.0, safety=1.0, confidence=1.0)
 READ = {"action": "read_file", "payload": {"path": "notes.txt"}}
@@ -54,9 +56,14 @@ class Clock:
         return self.t
 
 
+_UNSET = object()
+
+
 class Site:
     def __init__(self, tmp, audit_key):
         self.tmp = tmp
+        self.unanchored = False
+        self.opt_out = _UNSET
         self.db = tmp / "audit.db"
         self.crypto = cg.CryptoEngine(provider=audit_key)
         self.ids = IdentityAuthority(b"k" * 32)
@@ -70,6 +77,10 @@ class Site:
         gov = Governor(example_ruleset(), self.ids, lambda p, i: GOOD, trust=self.trust)
         if offbox is not None:
             gov.offbox_anchor = offbox
+        elif not self.unanchored:
+            attach_anchor(gov, self.db, self.crypto, self.tmp)
+        if self.opt_out is not _UNSET:
+            gov.allow_unanchored_haven = self.opt_out
         self.gov = gov
         self.stack = GovernedStack(config={"db_path": str(self.db), "signing_key_path": str(self.db) + ".pem",
                                            "log_level": 40}, crypto=self.crypto, haven_governor=gov)
@@ -137,10 +148,14 @@ def halted(gov):
 
 # --- no sink -------------------------------------------------------------------
 
-def test_no_sink_is_unanchored_and_runs(site):
+def test_no_anchor_configured_halts_anchor_required(site):
+    """The off-box anchor is required: no anchor configured halts the governor."""
+    site.unanchored = True
     gov = site.boot()
-    assert gov.healthy
-    assert site.stack.haven.offbox_anchor_status["status"] == "unanchored"
+    assert halted(gov)
+    assert gov.halt_reason == "anchor:required"
+    assert site.stack.haven.offbox_anchor_status == {"status": "halt", "reasons": ["anchor:required"]}
+    assert site.govern("p1")["decision"] == "BLOCK"
 
 
 # --- file sink -----------------------------------------------------------------
@@ -428,3 +443,120 @@ def test_direct_replay_rule_manifests_halts(site):
     gov = site.boot()
     assert gov.replay_rule_manifests([]) is None
     assert gov.halt_reason == "direct_governor_mutation:replay_rule_manifests"
+
+
+# --- the off-box anchor is required -------------------------------------------
+
+def _rolled_back_after_revoke(site, anchor_key, audit_key):
+    """Revoke p2, anchor, then roll the DB, its local anchor and nothing else back
+    to before p2 existed. Returns the sink holding the newer anchor."""
+    site.boot()
+    site.govern("p1")
+    old = site.snapshot("old")
+    site.govern("p2")
+    site.stack.haven.revoke("p2", "incident")
+    sink = file_sink(site.tmp)
+    publisher(site, sink, anchor_key, audit_key).publish()
+    site.shutdown()
+    site.restore(old)
+    return sink
+
+
+def test_required_anchor_catches_rollback_that_unanchored_start_misses(site, anchor_key, audit_key):
+    """Fails without the fix: with no anchor configured the rolled-back start was
+    'unanchored' and healthy, and revoked p2 came back APPROVED."""
+    sink = _rolled_back_after_revoke(site, anchor_key, audit_key)
+    site.unanchored = True
+    gov = site.boot()
+    assert halted(gov)
+    assert gov.halt_reason == "anchor:required"
+    assert site.govern("p2")["decision"] == "BLOCK"
+    site.shutdown()
+    gov = site.boot(cfg(sink, anchor_key))
+    assert halted(gov)
+    assert gov.halt_reason.startswith("anchor:")
+
+
+def test_clean_start_with_required_anchor_is_healthy(site):
+    gov = site.boot()
+    assert gov.healthy, gov.halt_reason
+    assert site.stack.haven.offbox_anchor_status["status"] == "anchored"
+    assert site.govern("p1")["decision"] == "ALLOW"
+
+
+# --- the deliberate opt-out ----------------------------------------------------
+
+def test_opt_out_with_exact_true_runs_and_records_it(site):
+    site.unanchored = True
+    site.opt_out = True
+    gov = site.boot()
+    assert gov.healthy, gov.halt_reason
+    assert site.stack.haven.offbox_anchor_status == {"status": "unanchored_opt_in", "reasons": []}
+    env = site.govern("p1")
+    assert env["decision"] == "ALLOW"
+    assert env["haven"]["anchor_status"] == "unanchored_opt_in"
+    con = sqlite3.connect(site.db)
+    try:
+        metas = [json.loads(m) for (m,) in con.execute(
+            "SELECT metadata FROM audit_log WHERE result = 'haven_gate'")]
+    finally:
+        con.close()
+    assert [m["anchor_status"] for m in metas] == ["unanchored_opt_in"]
+
+
+@pytest.mark.parametrize("value", [1, "yes", "True", [1], {"a": 1}, 1.0, object()])
+def test_truthy_non_true_opt_out_still_halts(site, value):
+    site.unanchored = True
+    site.opt_out = value
+    gov = site.boot()
+    assert halted(gov)
+    assert gov.halt_reason == "anchor:required"
+    assert site.govern("p1")["decision"] == "BLOCK"
+
+
+@pytest.mark.parametrize("value", [False, None, 0])
+def test_false_opt_out_halts(site, value):
+    site.unanchored = True
+    site.opt_out = value
+    assert halted(site.boot())
+
+
+def test_class_level_opt_out_does_not_count(site, monkeypatch):
+    monkeypatch.setattr(Governor, "allow_unanchored_haven", True, raising=False)
+    site.unanchored = True
+    gov = site.boot()
+    assert halted(gov)
+    assert gov.halt_reason == "anchor:required"
+
+
+def test_inherited_opt_out_does_not_count(site):
+    class Sub(Governor):
+        allow_unanchored_haven = True
+
+    site.unanchored = True
+    sub = Sub(example_ruleset(), site.ids, lambda p, i: GOOD, trust=site.trust)
+    assert sub.allow_unanchored_haven is True          # visible by attribute lookup...
+    site.shutdown()
+    site.stack = GovernedStack(config={"db_path": str(site.db), "signing_key_path": str(site.db) + ".pem",
+                                       "log_level": 40}, crypto=site.crypto, haven_governor=sub)
+    assert halted(sub)                                  # ...but not read by the gate
+    assert sub.halt_reason == "anchor:required"
+
+
+def test_opt_out_does_not_weaken_a_configured_anchor(site, anchor_key, audit_key):
+    """The opt-out only covers 'no anchor configured'. A configured anchor that
+    fails still halts."""
+    sink = _rolled_back_after_revoke(site, anchor_key, audit_key)
+    site.opt_out = True
+    gov = site.boot(cfg(sink, anchor_key))
+    assert halted(gov)
+    assert gov.halt_reason.startswith("anchor:")
+    assert gov.halt_reason != "anchor:required"
+
+
+def test_opt_out_set_after_attach_is_too_late(site):
+    site.unanchored = True
+    gov = site.boot()
+    assert halted(gov)
+    gov.allow_unanchored_haven = True
+    assert halted(gov)                                  # halt cannot be undone

@@ -27,6 +27,7 @@ from haven_core import Assessment, Governor, IdentityAuthority, RuleManifest, Tr
 from haven_core.example_rules import example_ruleset  # noqa: E402
 
 from governed_stack import GovernedStack  # noqa: E402
+from tests.haven_gate_anchor_support import attach_test_anchor as attach_anchor  # noqa: E402
 from governed_stack.anchor_key import AnchorSigningKey  # noqa: E402
 from governed_stack.haven_gate import rekor_rule_proof_verifier  # noqa: E402
 from governed_stack.rekor_anchor import RekorClient  # noqa: E402
@@ -66,6 +67,7 @@ class Site:
     def boot(self, rules=BASE, verifier=None):
         self.shutdown()
         gov = Governor(rules, self.ids, lambda p, i: GOOD, trust=self.trust, rule_proof_verifier=verifier)
+        attach_anchor(gov, self.db, self.crypto, Path(self.db).parent)
         self.stack = GovernedStack(config={"db_path": self.db, "signing_key_path": self.db + ".pem",
                                            "log_level": 40}, crypto=self.crypto, haven_governor=gov)
         self.token = self.stack.issue_token("alice", "user")
@@ -143,6 +145,7 @@ def test_unlogged_genesis_halts(site, monkeypatch):
         if os.path.exists(site.db + ext):
             os.remove(site.db + ext)
     gov = Governor(BASE, site.ids, lambda p, i: GOOD, trust=site.trust)
+    attach_anchor(gov, site.db, site.crypto, Path(site.db).parent)
     stack = GovernedStack(config={"db_path": site.db, "signing_key_path": site.db + ".pem",
                                   "log_level": 40}, crypto=site.crypto)
     storage_cls = type(stack.engine.storage)

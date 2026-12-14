@@ -23,6 +23,7 @@ from haven_core.example_rules import example_ruleset  # noqa: E402
 
 from governed_stack import GovernedStack  # noqa: E402
 from governed_stack.haven_gate import HavenGate  # noqa: E402
+from tests.haven_gate_anchor_support import attach_test_anchor as attach_anchor  # noqa: E402
 
 GOOD = Assessment(risk=0.01, legality=1.0, safety=1.0, confidence=1.0)
 READ = {"action": "read_file", "payload": {"path": "notes.txt"}}
@@ -51,6 +52,7 @@ class TestHavenGate(unittest.IsolatedAsyncioTestCase):
         self.clock = Clock()
         self.gov = Governor(example_ruleset(), self.ids, lambda p, i: GOOD,
                             trust=self.trust, clock=self.clock)
+        attach_anchor(self.gov, self.db, self.crypto)
         self.stack = self._stack(self.gov)
         self.cred = self.ids.issue("agent-1", "team-a")
         self.human = self.ids.issue("alice", "alice", HUMAN)

@@ -153,8 +153,9 @@ gov = Governor(rules, ids, assessor, store=store)
   (`gov.healthy` False, `gov.halt_reason`). Use one lifecycle store per audit
   chain. This relies on the audit DB not being rolled back too: the stack's
   local signed head anchor catches that on the box, and main's
-  `AnchorPublisher` / `verify_with_sink` catches it off the box, but the gate
-  does not query the off-box anchor at start-up.
+  `AnchorPublisher` / `verify_with_sink` catches it off the box. Inside
+  `GovernedStack` the Haven gate checks the off-box anchor at start-up and
+  requires one (see `docs/HAVEN_GATE.md`); a standalone `Governor` does not.
 
 ## Invariants (Haven v3 notes)
 

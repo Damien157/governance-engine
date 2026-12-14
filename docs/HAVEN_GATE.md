@@ -11,7 +11,8 @@ env = await stack.govern(intent, token, haven={
 })
 env["decision"]   # strictest of the stack's decision and Haven's verdict
 env["haven"]      # proposal_id, decision, reasons, regulatory_refs, refs_status,
-                  # ruleset_version, ruleset_hash, lifecycle_state, audit_entry_id
+                  # ruleset_version, ruleset_hash, lifecycle_state, audit_entry_id,
+                  # anchor_status
 
 stack.haven.approve("p-17", human_credential)      # clears a Haven REVIEW
 stack.haven.begin_execution("p-17", agent_credential, HavenGate.content_for(intent))
@@ -62,7 +63,15 @@ not being rolled back. The local signed head anchor (`verify_chain`) catches
 that on the box when the local anchor is intact; when an off-box anchor is
 configured, the gate also checks it before replaying (next section).
 
-## Off-box anchor at start-up
+## Off-box anchor at start-up (required)
+
+An off-box anchor is **required**. A governor with no `offbox_anchor`
+configured is halted when the gate attaches (`halt_reason` `anchor:required`,
+every verdict BLOCK). Without one, an audit DB rolled back together with its
+local anchor and the lifecycle store passes the start-up checks, and a
+proposal revoked after the snapshot comes back approved. This is a behaviour
+change: deployments that built a gate without an anchor must now configure one
+or opt out (below).
 
 Configure it on the governor before building the stack (so `stack.py` is
 unchanged):
@@ -103,10 +112,33 @@ The governor is halted (reason starts with `anchor:`, every verdict BLOCK) if:
 
 | status | meaning |
 |---|---|
-| `unanchored` | no off-box anchor configured: the old behaviour, local checks only |
+| `unanchored_opt_in` | no off-box anchor configured and the operator opted out (below): local checks only |
 | `anchored` | the local chain agrees with the newest off-box anchor |
 | `anchor_unreachable` | sink or Rekor reference unreadable and `on_unreachable="continue"` |
-| `halt` | the governor was halted |
+| `halt` | the governor was halted (including `anchor:required`: no anchor configured, no opt-out) |
+
+### Deliberate opt-out
+
+For a deployment that really has nowhere to anchor (a test rig, a single-box
+trial), set the opt-out on the governor instance before building the stack:
+
+```python
+gov.allow_unanchored_haven = True     # exactly True
+```
+
+- The value must be exactly `True`. `1`, `"yes"`, `"True"` and other truthy
+  values do not count.
+- The gate reads it from the instance's own `__dict__` only. A class attribute
+  (`Governor.allow_unanchored_haven = True`) or a value inherited from a
+  subclass does not count.
+- It is read once, when the gate attaches. Setting it afterwards cannot lift a
+  halt.
+- It only covers "no anchor configured". A configured anchor that fails still
+  halts, opt-out or not.
+- With the opt-out the gate runs with local checks only. Its status is
+  `unanchored_opt_in`, and that status is written into every `haven_gate` row
+  (`anchor_status`) and returned in `env["haven"]["anchor_status"]`, so an
+  unanchored deployment is visible in the signed chain.
 
 The high-water mark only helps if the agent cannot write it (keep it on the
 verifier's host). Without a fresh Rekor reference, a rollback of the DB, its
@@ -126,9 +158,18 @@ governor object itself no longer skips the audit log:
   (`direct_governor_mutation:<name>`) and change nothing. Use
   `stack.govern(..., haven=...)` to evaluate.
 
-A standalone governor (never attached) is unchanged. Calling the unbound
-class method (`Governor.revoke(gov, ...)`) or writing private attributes is
-still possible for code in the same process.
+Unbound calls are guarded too. Calling the class method on an attached
+governor (`Governor.revoke(gov, ...)`, `type(gov).approve(gov, ...)`) takes the
+same path as `gov.revoke(...)`: routed methods are logged through the gate,
+refused methods halt the governor. Attaching a gate marks the governor with
+its gate and wraps the `Governor` class methods; a governor that was never
+attached is unchanged (the wrapper calls the original). If the per-instance
+guard has been removed (`del gov.__dict__["revoke"]`), an unbound call is
+refused and halts the governor (`direct_governor_mutation_unbound:<name>`).
+
+The guard is not a seal against code in the same process: it can still write
+private attributes, remove the gate marker `_haven_gate_owner`, or restore the
+original class methods. See the known gaps.
 
 ## Rule manifests (rule-set history)
 
@@ -194,10 +235,15 @@ without Haven and re-signing with the local audit key all fail verification.
   it cannot detect a restart with a looser `RuleSet`; inside the stack it can.
 - A standalone `Governor` (no stack) cannot detect a whole-file rollback of
   its SQLite store; see `packages/haven-core/README.md`.
-- Direct `stack.haven.governor.*` lifecycle calls and rule rotations are now
-  routed through the gate; unbound `Governor.<method>(gov, ...)` calls and
-  private-attribute writes in the same process are not.
-- Without an off-box anchor configured (`gov.offbox_anchor`), start-up relies
-  on the local checks only (status `unanchored`).
+- Direct `stack.haven.governor.*` lifecycle calls, unbound
+  `Governor.<method>(gov, ...)` calls and rule rotations are routed through
+  the gate (or refused). What is left is code in the same process: it can
+  write private attributes, delete the `_haven_gate_owner` marker or put the
+  original methods back on the `Governor` class, and so bypass the guard.
+  The guard stops mistakes and casual bypasses, not hostile in-process code.
+- A deployment that sets `gov.allow_unanchored_haven = True` runs on the local
+  checks only (status `unanchored_opt_in`): a rollback of the audit DB
+  together with its local anchor is not caught at start-up. The opt-out is
+  visible in every verdict row, but nothing stops an operator choosing it.
 - Early stack BLOCKs (invalid intent shape) return before the gate runs, so
   they carry no Haven row.
