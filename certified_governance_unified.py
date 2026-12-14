@@ -194,8 +194,22 @@ def _audit_hash_body(row: Dict[str, Any], schema: Any) -> bytes:
 # as BLOCK. If you change the rule table, change both implementations; the
 # equivalence test in tests/test_audit_decision_replay.py will tell you if
 # they drift apart.
+#
+# Rule-table versions. Every row records the rule id it was decided under (in
+# the signed metadata, decision_replay.rule), and the auditor replays each row
+# under its own rule id, so rows written before a rule change still replay
+# cleanly. An unknown or missing rule id replays as BLOCK, like any other
+# invalid input.
+#   v1: hard gates, BLOCK hint, REVIEW hint, risk > block, risk > review, flow.
+#       The REVIEW hint returned before the risk-block check, so it softened a
+#       risk BLOCK to REVIEW (fail-open ordering).
+#   v2: hard gates, BLOCK hint, risk > block, REVIEW hint, risk > review, flow.
+#       A risk BLOCK takes precedence over a REVIEW hint. New decisions use v2.
 
-DECISION_RULE_ID = "governance-rule-table/v1"
+DECISION_RULE_ID_V1 = "governance-rule-table/v1"
+DECISION_RULE_ID_V2 = "governance-rule-table/v2"
+DECISION_RULE_IDS = (DECISION_RULE_ID_V1, DECISION_RULE_ID_V2)
+DECISION_RULE_ID = DECISION_RULE_ID_V2
 DECISION_FLOW_REVIEW_UTILIZATION = 0.9
 _DECISION_RANK = {"ALLOW": 0, "REVIEW": 1, "BLOCK": 2}
 _POLICY_HINTS = ("ALLOW", "REVIEW", "BLOCK")
@@ -218,8 +232,11 @@ def stricter_decision(a: str, b: str) -> str:
     return a if ra >= rb else b
 
 
-def replay_decision(inputs: Dict[str, Any], thresholds: Dict[str, Any]) -> str:
-    """Recompute ALLOW / REVIEW / BLOCK from recorded inputs. Never raises."""
+def replay_decision(inputs: Dict[str, Any], thresholds: Dict[str, Any],
+                    rule_id: Any = DECISION_RULE_ID) -> str:
+    """Recompute ALLOW / REVIEW / BLOCK from recorded inputs under the given
+    rule-table version (default: the current one). An unknown rule id gives
+    BLOCK. Never raises."""
     def flag(key: str) -> bool:
         v = inputs.get(key)
         if type(v) is not bool:
@@ -233,6 +250,8 @@ def replay_decision(inputs: Dict[str, Any], thresholds: Dict[str, Any]) -> str:
         return v
 
     try:
+        if type(rule_id) is not str or rule_id not in DECISION_RULE_IDS:
+            raise ValueError("rule_id")
         truncated = flag("audit_truncated")
         voucher = flag("voucher")
         rate_exceeded = flag("user_rate_exceeded")
@@ -257,13 +276,21 @@ def replay_decision(inputs: Dict[str, Any], thresholds: Dict[str, Any]) -> str:
         return "BLOCK"
     if voucher:
         return "ALLOW"
-    # Documented order: a policy hint is applied before the risk thresholds.
     if hint == "BLOCK":
         return "BLOCK"
-    if hint == "REVIEW":
-        return "REVIEW"
-    if risk > t_block:
-        return "BLOCK"
+    if rule_id == DECISION_RULE_ID_V1:
+        # v1 (rows written before v2 only): the REVIEW hint came before the
+        # risk-block check, so it could soften a risk BLOCK to REVIEW.
+        if hint == "REVIEW":
+            return "REVIEW"
+        if risk > t_block:
+            return "BLOCK"
+    else:
+        # v2: a risk BLOCK takes precedence over a REVIEW hint.
+        if risk > t_block:
+            return "BLOCK"
+        if hint == "REVIEW":
+            return "REVIEW"
     if risk > t_review:
         return "REVIEW"
     if flow > t_flow:
@@ -1395,6 +1422,12 @@ class AuditStorage:
         Rows written before decision replay (or by paths that don't record
         inputs) are counted in ``not_replayable``. ``valid`` is False if the
         chain fails or any row is looser or has a mismatched risk column.
+
+        Each row is replayed under the rule-table version it records
+        (``decision_replay.rule``), so rows written under an earlier version
+        don't show false mismatches. A row with a missing or unknown rule id
+        replays as BLOCK (fail closed), so unless it logged BLOCK it is
+        reported as looser. ``rules`` counts the checked rows per rule id.
         """
         chain = self.verify_chain()
         if not chain.get("valid"):
@@ -1404,6 +1437,7 @@ class AuditStorage:
             "ORDER BY timestamp ASC, rowid ASC"
         ).fetchall()
         looser, recorded, risk_cols = [], [], []
+        rules: Dict[str, int] = {}
         checked = not_replayable = 0
         for r in rows:
             try:
@@ -1416,10 +1450,16 @@ class AuditStorage:
                 not_replayable += 1
                 continue
             checked += 1
-            replayed = replay_decision(inputs, thresholds)
+            rec = md.get("decision_replay")
+            if not isinstance(rec, dict):
+                rec = {}
+            row_rule = rec.get("rule")
+            rule_key = row_rule if type(row_rule) is str else repr(row_rule)
+            rules[rule_key] = rules.get(rule_key, 0) + 1
+            replayed = replay_decision(inputs, thresholds, row_rule)
             if _DECISION_RANK.get(r["decision"], -1) < _DECISION_RANK[replayed]:
-                looser.append({"id": r["id"], "logged": r["decision"], "rule_gives": replayed})
-            rec = md.get("decision_replay") or {}
+                looser.append({"id": r["id"], "logged": r["decision"], "rule_gives": replayed,
+                               "rule": rule_key})
             if rec.get("engine") != rec.get("replay"):
                 recorded.append({"id": r["id"], "engine": rec.get("engine"), "replay": rec.get("replay")})
             signed_risk = inputs.get("risk_signal")
@@ -1429,6 +1469,7 @@ class AuditStorage:
         return {
             "valid": not looser and not risk_cols,
             "rule": DECISION_RULE_ID,
+            "rules": rules,
             "checked": checked,
             "not_replayable": not_replayable,
             "looser": looser,
@@ -2762,7 +2803,8 @@ class CertifiedGovernanceEngine:
                     "flow_utilization": _json_number(flow_utilization),
                 }
                 engine_decision = final_decision
-                replayed_decision = replay_decision(decision_inputs, decision_thresholds)
+                replayed_decision = replay_decision(decision_inputs, decision_thresholds,
+                                                    DECISION_RULE_ID)
                 final_decision = stricter_decision(engine_decision, replayed_decision)
                 if replayed_decision != engine_decision:
                     policy_reasons = list(policy_reasons) + [
@@ -2961,11 +3003,16 @@ class CertifiedGovernanceEngine:
             - If integrity_signal > threshold -> BLOCK
             - If user has exceeded their per-hour action cap -> BLOCK
             - If policy_hint == BLOCK -> BLOCK
-            - If policy_hint == REVIEW -> REVIEW
             - If risk_signal > risk_block_threshold -> BLOCK
+            - If policy_hint == REVIEW -> REVIEW
             - If risk_signal > risk_review_threshold -> REVIEW
             - If flow_utilization > 0.9 -> REVIEW
             - Else ALLOW
+
+        This is rule table v2 (DECISION_RULE_ID): a risk BLOCK takes
+        precedence over a REVIEW hint. Under v1 the REVIEW hint was checked
+        first and softened a risk BLOCK to REVIEW. Keep replay_decision in
+        step with this method.
         """
         cfg = self.config
 
@@ -2981,11 +3028,11 @@ class CertifiedGovernanceEngine:
         if policy_hint == "BLOCK":
             return "BLOCK"
 
-        if policy_hint == "REVIEW":
-            return "REVIEW"
-
         if risk_signal > cfg["risk_block_threshold"]:
             return "BLOCK"
+
+        if policy_hint == "REVIEW":
+            return "REVIEW"
 
         if risk_signal > cfg["risk_review_threshold"]:
             return "REVIEW"

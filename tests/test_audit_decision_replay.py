@@ -87,7 +87,7 @@ def row(eng, entry_id):
     ({"flow_utilization": 0.95}, "REVIEW"),
     ({"policy_hint": "REVIEW"}, "REVIEW"),
     ({"policy_hint": "BLOCK"}, "BLOCK"),
-    ({"policy_hint": "REVIEW", "risk_signal": 0.95}, "REVIEW"),   # documented order: hint first
+    ({"policy_hint": "REVIEW", "risk_signal": 0.95}, "BLOCK"),    # rule table v2: risk BLOCK before REVIEW hint
     ({"integrity_signal": 0.6}, "BLOCK"),
     ({"circuit_state": "OPEN"}, "BLOCK"),
     ({"circuit_state": "HALF_OPEN"}, "ALLOW"),

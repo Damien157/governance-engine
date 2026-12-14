@@ -1798,11 +1798,15 @@ class CertifiedGovernanceEngine:
             - If integrity_signal > threshold -> BLOCK
             - If user has exceeded their per-hour action cap -> BLOCK
             - If policy_hint == BLOCK -> BLOCK
-            - If policy_hint == REVIEW -> REVIEW
             - If risk_signal > risk_block_threshold -> BLOCK
+            - If policy_hint == REVIEW -> REVIEW
             - If risk_signal > risk_review_threshold -> REVIEW
             - If flow_utilization > 0.9 -> REVIEW
             - Else ALLOW
+
+        Same order as the root engine's rule table v2: a risk BLOCK takes
+        precedence over a REVIEW hint (previously the REVIEW hint was checked
+        first and softened a risk BLOCK to REVIEW).
         """
         cfg = self.config
 
@@ -1818,11 +1822,11 @@ class CertifiedGovernanceEngine:
         if policy_hint == "BLOCK":
             return "BLOCK"
 
-        if policy_hint == "REVIEW":
-            return "REVIEW"
-
         if risk_signal > cfg["risk_block_threshold"]:
             return "BLOCK"
+
+        if policy_hint == "REVIEW":
+            return "REVIEW"
 
         if risk_signal > cfg["risk_review_threshold"]:
             return "REVIEW"
