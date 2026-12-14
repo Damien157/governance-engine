@@ -39,9 +39,10 @@ def attach_test_anchor(gov, db_path, crypto, sink_dir=None):
         st.engine.storage.close()
     sink = aa.LocalAppendOnlyFileSink(sink_path)
     akey = anchor_key_for(sink_path)
+    pub = aa.AnchorPublisher(db_path, sink, akey, PublicKeyOnlyProvider(crypto.public_pem), chain_id="c1")
     if not os.path.exists(sink_path) or os.path.getsize(sink_path) == 0:
-        aa.AnchorPublisher(db_path, sink, akey, PublicKeyOnlyProvider(crypto.public_pem),
-                           chain_id="c1").publish()
-    gov.offbox_anchor = OffboxAnchorCheck(sink=sink, anchor_verifier=AnchorPublicKey(akey.public_pem),
+        pub.publish()
+    # A publisher (not just a verifier), so the gate can anchor every revoke.
+    gov.offbox_anchor = OffboxAnchorCheck(publisher=pub, anchor_verifier=AnchorPublicKey(akey.public_pem),
                                           chain_id="c1")
     return gov

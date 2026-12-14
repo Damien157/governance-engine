@@ -22,6 +22,16 @@ stack.haven.revoke("p-17", "incident")
 stack.haven.rotate_rules(new_ruleset)              # tighten-only; logged with old and new hash
 ```
 
+## Upgrade notes
+
+**Off-box anchor required (breaking).** Existing deployments without an
+off-box anchor will halt with `anchor:required` after this merge; set
+`gov.allow_unanchored_haven = True` deliberately to opt out. To keep the full
+guarantees, configure `gov.offbox_anchor` with a `publisher` (see below): the
+gate needs it to anchor every revoke. An anchor configured with only a sink
+and a verifier can check the log but cannot anchor a revoke, so a revoke on it
+halts the governor (`anchor:revoke_unanchorable`).
+
 ## Guarantees
 
 - **Tighten-only.** Final decision = strictest(stack, Haven). Haven cannot
@@ -63,7 +73,7 @@ not being rolled back. The local signed head anchor (`verify_chain`) catches
 that on the box when the local anchor is intact; when an off-box anchor is
 configured, the gate also checks it before replaying (next section).
 
-## Off-box anchor at start-up (required)
+## Off-box anchor (required, checked, and written on every revoke)
 
 An off-box anchor is **required**. A governor with no `offbox_anchor`
 configured is halted when the gate attaches (`halt_reason` `anchor:required`,
@@ -117,6 +127,34 @@ The governor is halted (reason starts with `anchor:`, every verdict BLOCK) if:
 | `anchor_unreachable` | sink or Rekor reference unreadable and `on_unreachable="continue"` |
 | `halt` | the governor was halted (including `anchor:required`: no anchor configured, no opt-out) |
 
+### The anchor is checked, not just configured
+
+The log head is verified against the latest anchor (main's `verify_with_sink`):
+
+- at start-up, before the replay;
+- again before every `approve` and every `begin_execution`, because an
+  approval depends on the log's history (a rolled-back log would hide a
+  revoke). A mismatch halts the governor and the step returns `ok=False` with
+  the `anchor:...` reason; nothing is approved or started.
+
+### Every revoke is anchored
+
+After a revoke has been logged, the gate publishes an anchor of the new head
+through the configured `publisher` and verifies that the newest anchor covers
+the revoke row. So a rollback to just before a revoke, even to a state that
+was anchored earlier, ends in `truncated_past_anchor` and a halt.
+
+If the anchor cannot be written and verified (`anchor:revoke_unanchored:...`),
+there is no publisher (`anchor:revoke_unanchorable`), or the revoke row could
+not be logged (`anchor:revoke_unlogged`), the governor is halted (every
+verdict BLOCK) and `revoke` returns `ok=False` with `revoked_unanchored: true`.
+The proposal stays revoked, because a revoke only ever tightens. This covers
+`stack.haven.revoke`, `gov.revoke` and `Governor.revoke(gov, ...)`. It does not
+cover the internal revokes the gate makes itself when a proposal was never
+cleared (the stack did not ALLOW, or the verdict row could not be written):
+those proposals were never approved, and the verdict row carries the decision.
+The opt-out skips anchoring.
+
 ### Deliberate opt-out
 
 For a deployment that really has nowhere to anchor (a test rig, a single-box
@@ -136,9 +174,11 @@ gov.allow_unanchored_haven = True     # exactly True
 - It only covers "no anchor configured". A configured anchor that fails still
   halts, opt-out or not.
 - With the opt-out the gate runs with local checks only. Its status is
-  `unanchored_opt_in`, and that status is written into every `haven_gate` row
-  (`anchor_status`) and returned in `env["haven"]["anchor_status"]`, so an
-  unanchored deployment is visible in the signed chain.
+  `unanchored_opt_in`. Every signed Haven row (`haven_gate`, `haven_lifecycle`,
+  `haven_rules`) then carries `"unanchored_opt_in": true`, `haven_gate` rows and
+  `env["haven"]` also carry `anchor_status`, so an auditor (haven-uev
+  included) can see from the chain alone that the deployment was unanchored.
+  Anchored deployments write no such field.
 
 The high-water mark only helps if the agent cannot write it (keep it on the
 verifier's host). Without a fresh Rekor reference, a rollback of the DB, its
@@ -241,6 +281,13 @@ without Haven and re-signing with the local audit key all fail verification.
   write private attributes, delete the `_haven_gate_owner` marker or put the
   original methods back on the `Governor` class, and so bypass the guard.
   The guard stops mistakes and casual bypasses, not hostile in-process code.
+- The anchor is only as good as where it lives: an attacker who can write the
+  sink or hold the anchor key can anchor a rewritten log. Keep the sink and
+  the anchor key off the agent's box (main's anchoring notes apply).
+- A revoke whose anchor write fails halts the governor but stays revoked and
+  unanchored until an operator fixes the sink and restarts; a rollback past
+  it is then not caught until the next successful anchor.
+- Internal revokes of never-cleared proposals (above) are not anchored.
 - A deployment that sets `gov.allow_unanchored_haven = True` runs on the local
   checks only (status `unanchored_opt_in`): a rollback of the audit DB
   together with its local anchor is not caught at start-up. The opt-out is

@@ -35,9 +35,18 @@ high-water mark went backwards. An unreachable sink halts unless
 on_unreachable="continue".
 
 The off-box anchor is required: with none configured the governor halts
-("anchor:required"). The deliberate opt-out is governor.allow_unanchored_haven
-= True (exactly True, set on the instance); the gate then runs and records
-anchor_status "unanchored_opt_in" in every verdict row.
+("anchor:required"). It is also checked, not just configured: the log head is
+verified against the latest anchor at start-up and again before every approve
+and begin_execution; and every revoke is followed by an anchor of the new head
+(through the configured publisher), so a revocation is never left unanchored.
+If that anchor cannot be written and verified, the governor halts and revoke
+returns ok=False (the proposal stays revoked).
+
+The deliberate opt-out is governor.allow_unanchored_haven = True (exactly
+True, read from the instance's own __dict__); the gate then runs, records
+anchor_status "unanchored_opt_in", and writes "unanchored_opt_in": true into
+every signed Haven row (haven_gate, haven_lifecycle, haven_rules) so an
+auditor can see it. The opt-out skips the re-checks and revoke anchoring.
 
 Direct governor mutations: once attached, the governor's mutating methods
 (approve, begin_execution, complete, revoke, rotate_rules) called on the
@@ -151,6 +160,64 @@ class HavenGate:
             return False
         return True
 
+    def _opted_out(self) -> bool:
+        return self.offbox_anchor_status.get("status") == "unanchored_opt_in"
+
+    def _fail_anchor(self, reason: str) -> str:
+        """Halt the governor on an anchor failure and return the reason."""
+        reason = reason[:200]
+        self.offbox_anchor_status = {"status": "halt", "reasons": [reason]}
+        self.governor.halt(reason)
+        return reason
+
+    def _verify_anchor_now(self) -> Optional[str]:
+        """Check the log head against the latest off-box anchor, now.
+
+        Used before every approval or execution start, which depend on the
+        log's history (a rolled-back log would hide a revoke). Returns None if
+        the log is consistent with the anchor, else halts the governor and
+        returns the reason. A deliberate opt-out skips it."""
+        if self._opted_out():
+            return None
+        from .haven_anchor import check_offbox_anchor
+
+        try:
+            res = check_offbox_anchor(getattr(self.governor, "offbox_anchor", None),
+                                      self.stack.engine.storage)
+        except Exception as exc:
+            return self._fail_anchor(f"anchor:check_error:{type(exc).__name__}")
+        status = res.get("status")
+        if status in ("anchored", "anchor_unreachable"):
+            self.offbox_anchor_status = res
+            return None
+        if status == "unanchored":
+            return self._fail_anchor("anchor:required")
+        return self._fail_anchor(",".join(res.get("reasons") or ["anchor:check_error"]))
+
+    def _anchor_head(self) -> Optional[str]:
+        """Anchor the current log head and verify the anchor covers it.
+
+        Called after a revoke has been logged, so a revocation is never left
+        unanchored. Returns None on success; on any failure halts the governor
+        and returns the reason. A deliberate opt-out skips it."""
+        if self._opted_out():
+            return None
+        publisher = getattr(getattr(self.governor, "offbox_anchor", None), "publisher", None)
+        if publisher is None:
+            return self._fail_anchor("anchor:revoke_unanchorable")
+        try:
+            rows = self.stack.engine.storage.conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0]
+            publisher.publish()
+        except Exception as exc:
+            return self._fail_anchor(f"anchor:revoke_unanchored:{type(exc).__name__}")
+        err = self._verify_anchor_now()
+        if err is not None:
+            return err
+        covered = self.offbox_anchor_status.get("last_anchor_row_count")
+        if not isinstance(covered, int) or covered < rows:
+            return self._fail_anchor("anchor:revoke_unanchored:head_not_covered")
+        return None
+
     def _log_manifest(self, manifest: Any, why: str) -> bool:
         try:
             self._log(summary={"haven_rules": "manifest", "why": why, "manifest": manifest.to_json()},
@@ -174,6 +241,9 @@ class HavenGate:
     def _log(self, *, summary: Dict[str, Any], decision: str, result: str,
              reasons: list, risk: float) -> str:
         storage = self.stack.engine.storage
+        if self.offbox_anchor_status.get("status") == "unanchored_opt_in":
+            # Deliberate opt-out of the off-box anchor: say so in the signed row.
+            summary = {**summary, "unanchored_opt_in": True}
         return storage.log_decision(
             intent=summary,
             decision=decision,
@@ -300,11 +370,24 @@ class HavenGate:
                               reason="haven_audit_write_failed")
         return result
 
+    def _refused_by_anchor(self, proposal_id: Any) -> Optional[Dict[str, Any]]:
+        err = self._verify_anchor_now()
+        if err is None:
+            return None
+        state = self.governor.state(proposal_id) if isinstance(proposal_id, str) else None
+        return {"ok": False, "state": state, "reason": err}
+
     def approve(self, proposal_id: Any, approver_credential: Any) -> Dict[str, Any]:
+        refused = self._refused_by_anchor(proposal_id)
+        if refused is not None:
+            return refused
         return self._step("approve", proposal_id,
                           lambda: self._orig("approve")(proposal_id, approver_credential), must_log=True)
 
     def begin_execution(self, proposal_id: Any, credential: Any, content: Any) -> Dict[str, Any]:
+        refused = self._refused_by_anchor(proposal_id)
+        if refused is not None:
+            return refused
         return self._step("begin_execution", proposal_id,
                           lambda: self._orig("begin_execution")(proposal_id, credential, content),
                           must_log=True)
@@ -375,8 +458,19 @@ class HavenGate:
         return out
 
     def revoke(self, proposal_id: Any, reason: str = "") -> Dict[str, Any]:
-        return self._step("revoke", proposal_id,
-                          lambda: self._orig("revoke")(proposal_id, reason), must_log=False)
+        """Revoke, log the row, then anchor the log head, so a revocation is
+        never left unanchored. If the row cannot be logged or the anchor cannot
+        be written and verified, the governor is halted (every verdict BLOCK)
+        and the call returns ok=False; the proposal stays revoked, since a
+        revoke only ever tightens."""
+        out = self._step("revoke", proposal_id,
+                         lambda: self._orig("revoke")(proposal_id, reason), must_log=False)
+        if out.get("ok") is True:
+            err = (self._fail_anchor("anchor:revoke_unlogged") if "audit_error" in out
+                   else self._anchor_head())
+            if err is not None:
+                out.update(ok=False, reason=err, revoked_unanchored=True)
+        return out
 
     # -- direct governor mutations ------------------------------------------
 

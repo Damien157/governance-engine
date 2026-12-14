@@ -30,6 +30,10 @@ class OffboxAnchorCheck:
     audit public key. ``rekor``: an ``audit_anchor.RekorCheck``. ``state``: an
     ``anchor_state.AnchorStateStore``.
 
+    The gate anchors every revoke through ``publisher``; a config with only a
+    ``sink`` can check the log but not write an anchor, so a revoke on it halts
+    the governor (``anchor:revoke_unanchorable``).
+
     ``on_unreachable``: ``"halt"`` (default, fail closed) or ``"continue"``
     (keep going, record status ``anchor_unreachable``). Any other value halts.
     """
