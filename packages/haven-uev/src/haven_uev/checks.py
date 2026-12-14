@@ -409,7 +409,7 @@ def check_decision_replay(ev: Evidence) -> CheckResult:
         res.indeterminate("evidence contains no audit rows")
     res.stats["rows_by_kind"] = counts
     res.notes.append("Engine rows: rule table re-implemented from the documented order, under "
-                     "the rule version each row records (v1, v2 or v3; unknown or missing gives BLOCK; a v1 row after a v2 row fails as RULE_DOWNGRADE). Rows "
+                     "the rule version each row records (v1, v2 or v3; unknown or missing gives BLOCK; a row recording an older rule version than an earlier row fails as RULE_DOWNGRADE). Rows "
                      "written by other components (e.g. the haven-core gate of #71) are not "
                      "replayed yet; an ALLOW among them makes this check INDETERMINATE.")
     res.notes.append("Stability-verdict replay needs the raw telemetry measurements, which are not "
