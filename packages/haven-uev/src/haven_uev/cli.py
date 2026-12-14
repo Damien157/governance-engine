@@ -7,10 +7,16 @@
         [--policy policy.json] [--require all|implemented|UEV-01,...] [--workdir DIR] \
         --report-key verifier.pem --out report.json
     haven-uev check-report report.json --verifier-key verifier.pub.pem
-    haven-uev summary report.json [--verifier-key verifier.pub.pem]
+    haven-uev summary report.json (--verifier-key verifier.pub.pem | --allow-unverified)
 
 Exit codes, from the REQUIRED checks (default: all twelve): 0 PASS, 1 FAIL,
 2 INDETERMINATE or error. The report's overall result always covers all twelve.
+
+`summary` exits 0 only when the report's signature was checked and valid. Without
+--verifier-key a report that says PASS exits 3 (SIGNATURE_NOT_CHECKED), because an
+unsigned or forged file can say PASS. A FAIL or INDETERMINATE report keeps its
+1 / 2 (already non-zero). --allow-unverified restores the status-only exit code
+and still prints a "signature NOT CHECKED" warning to stderr.
 """
 from __future__ import annotations
 
@@ -49,6 +55,10 @@ def _anchors(path: Optional[str]) -> list:
     return doc if isinstance(doc, list) else [doc]
 
 
+# `summary` on a PASS report whose signature was not checked (no --verifier-key).
+EXIT_SIGNATURE_NOT_CHECKED = 3
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="haven-uev")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -80,7 +90,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     sm = sub.add_parser("summary", help="print a readable summary of a report")
     sm.add_argument("report")
-    sm.add_argument("--verifier-key", help="also check the report's signature")
+    sm.add_argument("--verifier-key", help="check the report's signature (needed for exit 0)")
+    sm.add_argument("--allow-unverified", action="store_true",
+                    help="without --verifier-key, exit by the report's status alone (the "
+                         "signature is NOT checked; a warning is printed)")
 
     a = ap.parse_args(argv)
     try:
@@ -108,7 +121,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                 with open(a.verifier_key, "rb") as fh:
                     sig = "valid" if verify_report(rep, load_report_public_key(fh.read())) else "INVALID"
             print(summary(rep, signature=sig))
-            return 2 if sig == "INVALID" else exit_code(_required_status(rep))
+            if sig == "INVALID":
+                return 2
+            code = exit_code(_required_status(rep))
+            if sig == "not checked":
+                print("haven-uev: WARNING: report signature NOT CHECKED (no --verifier-key); "
+                      "the report may be forged", file=sys.stderr)
+                if code == 0 and not a.allow_unverified:
+                    print("haven-uev: refusing exit 0 for an unverified PASS (exit "
+                          f"{EXIT_SIGNATURE_NOT_CHECKED}); pass --verifier-key, or "
+                          "--allow-unverified to accept it", file=sys.stderr)
+                    return EXIT_SIGNATURE_NOT_CHECKED
+            return code
         # verify
         policy = None
         if a.policy:
