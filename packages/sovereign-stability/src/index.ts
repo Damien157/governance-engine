@@ -23,7 +23,7 @@
  *    from `timestamp` (inject `now` to fix that too).
  */
 
-export const EVALUATOR_VERSION = "2.2.0";
+export const EVALUATOR_VERSION = "2.3.0";
 
 export const BASE_ENERGY_SCALE = 100_000_000;      // 1e8 scale factor for variance in [0, 1]
 export const TURBULENT_BOUND = 150_000_000;        // 1.5e8: elevated stress / localized shock
@@ -53,7 +53,7 @@ export type ReasonCode =
   | "ENERGY_SUPERCRITICAL"  // weightedV at or above SOVEREIGN_BOUND
   | "STRUCTURE_DEGENERATE"  // correlation determinant at or below STRUCTURE_FLOOR
   | "STRUCTURE_CONSTANT"    // H, I and Q all constant: identical / replayed records
-  | "STRUCTURE_UNJUDGED";   // fewer than minStructureSamples records
+  | "STRUCTURE_UNJUDGED";   // fewer than minStructureSamples records, or two of H, I, Q constant
 
 /** Worth a look, but does not change the verdict. */
 export type WarningCode =
@@ -330,10 +330,7 @@ export function evaluateStability(
   if (covQQ <= EPS) constantColumns.push("Q");
   const allConstant = constantColumns.length === 3;
 
-  const structureStatus: StructureStatus =
-    allConstant ? "DEGENERATE"
-    : validRecords < minStructureSamples ? "INSUFFICIENT_DATA"
-    : corrDet > STRUCTURE_FLOOR ? "OK" : "DEGENERATE";
+  const structureStatus = judgeStructure(corrDet, constantColumns.length, validRecords, minStructureSamples);
 
   const reasons: ReasonCode[] = [];
   const warnings: WarningCode[] = [];
@@ -396,6 +393,32 @@ export function evaluateStability(
     return invalid("NON_FINITE_RESULT", validRecords, invalidRecords, maxW);
   }
   return report;
+}
+
+/**
+ * Structure verdict from the normalized correlation determinant.
+ *
+ * - All three of H, I, Q constant: identical or replayed records, DEGENERATE
+ *   at any sample size.
+ * - Too few records: INSUFFICIENT_DATA.
+ * - Two constant columns: only one column varies, so there is no pair left to
+ *   correlate and corrDet = 1 says nothing. INSUFFICIENT_DATA (unjudged), not
+ *   OK; without allowStableWithoutStructure the fleet cannot be STABLE.
+ * - Otherwise OK only when corrDet is strictly above STRUCTURE_FLOOR; at or
+ *   below it is DEGENERATE.
+ *
+ * Exported for tests.
+ */
+export function judgeStructure(
+  corrDet: number,
+  constantColumnCount: number,
+  validRecords: number,
+  minStructureSamples: number
+): StructureStatus {
+  if (constantColumnCount >= 3) return "DEGENERATE";
+  if (validRecords < minStructureSamples) return "INSUFFICIENT_DATA";
+  if (constantColumnCount === 2) return "INSUFFICIENT_DATA";
+  return corrDet > STRUCTURE_FLOOR ? "OK" : "DEGENERATE";
 }
 
 /**

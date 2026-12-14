@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import * as vm from "node:vm";
 import fs from "node:fs";
 import path from "node:path";
-import { evaluateStability as ev, EVALUATOR_VERSION } from "../src/index.ts";
+import { evaluateStability as ev, EVALUATOR_VERSION, STRUCTURE_FLOOR, judgeStructure } from "../src/index.ts";
 import { makeRng, mk, makeHealthy, fleet } from "./helpers.ts";
 
 const now = () => new Date(0);
@@ -208,4 +208,57 @@ test("energy exactly on a threshold: at the ceiling is SUPERCRITICAL, at the tur
 test("EVALUATOR_VERSION matches package.json", () => {
   const pkg = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, "../package.json"), "utf8"));
   assert.equal(EVALUATOR_VERSION, pkg.version);
+});
+
+
+// ---------------------------------------------------------------------------
+// Two constant columns, the structure floor boundary, the non-finite guard
+// ---------------------------------------------------------------------------
+
+test("two constant columns leave structure unjudged: not STABLE by default", () => {
+  const rnd = makeRng(11);
+  const recs = fleet(40, () => [0.5, 1.0, rnd(0, 1), rnd(0.001, 0.05)]);   // H and I fixed, Q varies
+  const r = ev(mk(recs));
+  assert.deepEqual(r.constantColumns, ["H", "I"]);
+  assert.equal(r.corrDet, 1);                       // vacuous: no pair to correlate
+  assert.equal(r.structureStatus, "INSUFFICIENT_DATA");
+  assert.equal(r.verdict, "UNSTABLE");
+  assert.ok(r.reasons.includes("STRUCTURE_UNJUDGED"));
+  assert.ok(r.warnings.includes("CONSTANT_COLUMN"));
+  // The operator can accept unjudged structure explicitly.
+  const ok = ev(mk(recs), { allowStableWithoutStructure: true });
+  assert.equal(ok.verdict, "STABLE");
+});
+
+test("one constant column is still judged (a pair remains)", () => {
+  const rnd = makeRng(12);
+  const r = ev(mk(fleet(40, () => [rnd(0, 1), 1.0, rnd(0, 1), rnd(0.001, 0.05)])));
+  assert.deepEqual(r.constantColumns, ["I"]);
+  assert.equal(r.structureStatus, "OK");
+});
+
+test("structure floor: corrDet exactly at STRUCTURE_FLOOR is DEGENERATE, just above is OK", () => {
+  assert.equal(judgeStructure(STRUCTURE_FLOOR, 0, 100, 30), "DEGENERATE");
+  assert.equal(judgeStructure(STRUCTURE_FLOOR + 1e-12, 0, 100, 30), "OK");
+  assert.equal(judgeStructure(0, 0, 100, 30), "DEGENERATE");
+  assert.equal(judgeStructure(1, 3, 100, 30), "DEGENERATE");          // all constant, any size
+  assert.equal(judgeStructure(1, 3, 2, 30), "DEGENERATE");
+  assert.equal(judgeStructure(1, 2, 100, 30), "INSUFFICIENT_DATA");   // two constant
+  assert.equal(judgeStructure(1, 1, 100, 30), "OK");
+  assert.equal(judgeStructure(1, 0, 29, 30), "INSUFFICIENT_DATA");    // too few records
+});
+
+test("the last-line non-finite guard turns a NaN result into INVALID_INPUT", () => {
+  const rnd = makeRng(13);
+  const buf = mk(fleet(40, makeHealthy(rnd)));
+  assert.equal(ev(buf).verdict, "STABLE");
+  const realLog = Math.log;
+  try {
+    Math.log = () => NaN;                            // force NaN into the entropy term
+    const r = ev(buf);
+    assert.equal(r.verdict, "INVALID_INPUT");
+    assert.deepEqual(r.reasons, ["NON_FINITE_RESULT"]);
+  } finally {
+    Math.log = realLog;
+  }
 });

@@ -33,7 +33,9 @@ These are enforced by the test suite (unit tests, a 4000-buffer property fuzz, a
    - energy below the ceiling;
    - a real stress signal;
    - at least `minStructureSamples` records (default 30);
-   - a correlation structure that is not degenerate.
+   - a correlation structure that is not degenerate;
+   - at least two of H, I, Q varying, so there is a pair to correlate (since 2.3.0), unless
+     `allowStableWithoutStructure` is set on purpose.
 
    Anything else is `UNSTABLE`, with reasons.
 3. **Finite.** No NaN or Infinity ever appears in a report.
@@ -75,9 +77,9 @@ These are enforced by the test suite (unit tests, a 4000-buffer property fuzz, a
 | `ENERGY_SUPERCRITICAL` | UNSTABLE | `weightedV` at or above 5e8 |
 | `STRUCTURE_DEGENERATE` | UNSTABLE | Correlation determinant at or below 0.01 (e.g. copied signals) |
 | `STRUCTURE_CONSTANT` | UNSTABLE | H, I and Q all constant: identical or replayed records |
-| `STRUCTURE_UNJUDGED` | UNSTABLE | Fewer than `minStructureSamples` records |
+| `STRUCTURE_UNJUDGED` | UNSTABLE | Fewer than `minStructureSamples` records, or two of H, I, Q constant (no pair left to correlate) |
 
-Warnings: `ENERGY_TURBULENT` (above 1.5e8), `PEAK_RECORD` (one record's weight above 5), `CONSTANT_COLUMN` (one or two of H, I, Q constant, which a healthy fleet can legitimately do, e.g. integrity exactly 1.0).
+Warnings: `ENERGY_TURBULENT` (above 1.5e8), `PEAK_RECORD` (one record's weight above 5), `CONSTANT_COLUMN` (one or two of H, I, Q constant; one constant column, e.g. integrity exactly 1.0, is something a healthy fleet can legitimately do, while two constant columns also make the structure unjudged, see `STRUCTURE_UNJUDGED`).
 
 ## Options
 
@@ -86,7 +88,7 @@ Warnings: `ENERGY_TURBULENT` (above 1.5e8), `PEAK_RECORD` (one record's weight a
 | `stride` | 4 | Numbers per record, integer >= 4 |
 | `chaosLambda` | 0.5 | Weight of stress and entropy in `weightedV`, in [0, 1000] |
 | `minStructureSamples` | 30 | Records needed before structure is judged |
-| `allowStableWithoutStructure` | false | Allow `STABLE` for small fleets. Opting in is recorded in `params` |
+| `allowStableWithoutStructure` | false | Allow `STABLE` when structure could not be judged: small fleets, and (since 2.3.0) fleets with two of H, I, Q constant. A real fleet like that, e.g. H and I fixed at 1.0, must set it on purpose. Opting in is recorded in `params` |
 | `maxRecords` | 5,000,000 | Larger inputs are refused (bounds CPU per call) |
 | `now` | `new Date()` | Clock for `timestamp`. A throwing clock, a non-Date or an invalid Date gives the epoch, never an error |
 
@@ -112,7 +114,7 @@ Run `npm ci` first (TypeScript is the only dev dependency; there are no runtime 
 
 - The thresholds (1.5e8, 5e8, 0.01, peak 5, 30 samples) are engineering defaults, not calibrated against real fleet data. Calibrate them on recorded traffic before relying on the verdict.
 - Zero total stress weight is `NO_SIGNAL`, but the test is exact: a fleet that reports a variance of 1e-300 instead of 0 has a tiny non-zero weight and is judged on structure alone. A signal floor would need calibration.
-- Two constant columns out of three (for example H and I fixed, Q varying) leave no pair to correlate, so structure reads as `OK` with a `CONSTANT_COLUMN` warning. This is documented behaviour; treat it as a policy choice to revisit.
+- Two constant columns out of three (for example H and I fixed, Q varying) leave no pair to correlate. Structure is unjudged (`INSUFFICIENT_DATA`), so the fleet is `UNSTABLE / STRUCTURE_UNJUDGED` unless `allowStableWithoutStructure` is set, with a `CONSTANT_COLUMN` warning.
 - A localized shock (one record with a very high weight in a large fleet) barely moves the fleet-mean energy, so the verdict stays `STABLE` with a `PEAK_RECORD` warning by design.
 - The evaluator judges the numbers it is given. It does not authenticate where they came from; pair it with signed telemetry.
 - Replay detection (`STRUCTURE_CONSTANT`) catches identical records and records with tiny added noise, up to a standard deviation of about 1e-6. Larger independent noise looks like real data, so robust replay detection needs signed, sequence-numbered telemetry.

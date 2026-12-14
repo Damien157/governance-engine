@@ -1,6 +1,6 @@
 {
   "name": "@haven/sovereign-stability",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Fail-closed fleet stability evaluator for Haven: energy, stress entropy and H/I/Q correlation structure in one pass.",
   "type": "module",
   "private": true,

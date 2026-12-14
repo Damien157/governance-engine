@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.3.0
+
+Behaviour change (fail-closed):
+
+- **Two constant columns out of three are now unjudged, not `OK`.** With one column varying there is no pair to
+  correlate, so the correlation determinant is 1 by construction and said nothing. Structure is now
+  `INSUFFICIENT_DATA`, so the fleet is `UNSTABLE / STRUCTURE_UNJUDGED` unless `allowStableWithoutStructure` is
+  set. A real fleet like that (for example H and I fixed at 1.0) that should be allowed to pass must set
+  `allowStableWithoutStructure: true` on purpose. The `CONSTANT_COLUMN` warning is kept. One constant column
+  still leaves a pair and is judged as before. All three constant is unchanged: `STRUCTURE_CONSTANT`,
+  `DEGENERATE`, `UNSTABLE`, at any size and even with the opt-in.
+- The decision is factored into `judgeStructure()` (exported for tests).
+
+Tests added: two constant columns (UNSTABLE by default, STABLE with the opt-in), one constant column still
+judged, the structure floor boundary (`corrDet` exactly at `STRUCTURE_FLOOR` is `DEGENERATE`), and the
+last-line non-finite guard, forced by making `Math.log` return NaN.
+
 ## 2.2.0
 
 Review of 2.1.0 for fail-open paths and violations of "never throws on data". Each fix has a test in
@@ -39,8 +56,8 @@ Packaging and tests:
   `weightedV` 499999999.9999999 and 500000000, which sit on opposite sides of the ceiling.
 - README performance table re-measured.
 
-Not changed (documented in the README limits): an exact-zero `NO_SIGNAL` test, two constant columns out of three
-reading as `OK`, and unknown option names being ignored.
+Not changed (documented in the README limits): an exact-zero `NO_SIGNAL` test, and unknown option names being
+ignored.
 
 ## 2.1.0
 
