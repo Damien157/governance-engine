@@ -303,14 +303,20 @@ def kind_of(row: Row) -> str:
 
 _RANK = {"ALLOW": 0, "REVIEW": 1, "BLOCK": 2}
 
+RULE_V1 = "governance-rule-table/v1"
+RULE_V2 = "governance-rule-table/v2"
+KNOWN_RULES = (RULE_V1, RULE_V2)
+
 
 # ---------------------------------------------------------------------------
 # UEV-05 decision replay
 # ---------------------------------------------------------------------------
 
-def replay_engine_rule(inputs: Dict[str, Any], t: Dict[str, Any]) -> str:
-    """The engine's documented rule table (governance-rule-table/v1), written
-    again here. Invalid inputs give BLOCK."""
+def replay_engine_rule(inputs: Dict[str, Any], t: Dict[str, Any], rule: Any = RULE_V2) -> str:
+    """The engine's documented rule table, written again here, under the
+    version the row records (governance-rule-table/v1 or /v2). v2 checks
+    risk > block before the REVIEW hint; v1 checked the hint first. Invalid
+    inputs or an unknown rule id give BLOCK."""
     def flag(k: str) -> bool:
         v = inputs.get(k)
         if type(v) is not bool:
@@ -324,6 +330,8 @@ def replay_engine_rule(inputs: Dict[str, Any], t: Dict[str, Any]) -> str:
         return float(v)
 
     try:
+        if type(rule) is not str or rule not in KNOWN_RULES:
+            return "BLOCK"
         if flag("audit_truncated") or flag("user_rate_exceeded"):
             return "BLOCK"
         circuit, hint = inputs.get("circuit_state"), inputs.get("policy_hint")
@@ -341,8 +349,12 @@ def replay_engine_rule(inputs: Dict[str, Any], t: Dict[str, Any]) -> str:
         return "BLOCK"
     if voucher:
         return "ALLOW"
-    if hint != "ALLOW":
-        return hint
+    if hint == "BLOCK":
+        return "BLOCK"
+    if rule == RULE_V2 and risk > t_block:
+        return "BLOCK"
+    if hint == "REVIEW":
+        return "REVIEW"
     if risk > t_block:
         return "BLOCK"
     if risk > t_review or flow > t_flow:
@@ -363,7 +375,9 @@ def check_decision_replay(ev: Evidence) -> CheckResult:
             continue
         if k == "engine":
             md = row.md()
-            expected = replay_engine_rule(md["decision_inputs"], md["decision_thresholds"])
+            rec = md.get("decision_replay")
+            rule = rec.get("rule") if isinstance(rec, dict) else None
+            expected = replay_engine_rule(md["decision_inputs"], md["decision_thresholds"], rule)
             if md["decision_inputs"].get("voucher") is True and not md.get("approval_voucher_entry_id"):
                 res.fail("VOUCHER_WITHOUT_APPROVAL", entry_id=row.id)
         else:
@@ -378,7 +392,8 @@ def check_decision_replay(ev: Evidence) -> CheckResult:
     if not ev.rows:
         res.indeterminate("evidence contains no audit rows")
     res.stats["rows_by_kind"] = counts
-    res.notes.append("Engine rows: rule table re-implemented from the documented order. Rows "
+    res.notes.append("Engine rows: rule table re-implemented from the documented order, under "
+                     "the rule version each row records (v1 or v2; unknown or missing gives BLOCK). Rows "
                      "written by other components (e.g. the haven-core gate of #71) are not "
                      "replayed yet; an ALLOW among them makes this check INDETERMINATE.")
     res.notes.append("Stability-verdict replay needs the raw telemetry measurements, which are not "
