@@ -1,4 +1,7 @@
-"""Rule table v3: a hard risk ceiling on approval vouchers.
+"""Rule table v3: limits on approval vouchers, checked at use time.
+
+A policy BLOCK on the intent beats the voucher (the policy may have changed
+since the review). So does a risk over the hard ceiling:
 
 Under v1 and v2 a valid voucher returned ALLOW whatever the risk (only the
 hard gates applied). v3 adds a ceiling: when the risk at use time is over
@@ -215,4 +218,40 @@ def test_v3_row_records_the_ceiling(eng):
     _, md, _ = _row(eng, r["entry_id"])
     assert md["decision_thresholds"]["voucher_risk_ceiling"] == 0.8
     assert md["decision_replay"]["rule"] == V3
+
+
+
+# ============================================================================
+# A policy BLOCK beats the voucher
+# ============================================================================
+
+def test_v3_voucher_with_a_policy_block_hint_blocks():
+    assert cg.replay_decision(vin(policy_hint="BLOCK", risk_signal=0.0), T, V3) == "BLOCK"
+    assert cg.replay_decision(vin(policy_hint="REVIEW", risk_signal=0.0), T, V3) == "ALLOW"
+
+
+@pytest.mark.parametrize("rule", [V1, V2])
+def test_v1_v2_voucher_ignores_the_hint(rule):
+    assert cg.replay_decision(vin(policy_hint="BLOCK", risk_signal=0.0), T, rule) == "ALLOW"
+
+
+def test_policy_turned_block_after_review_beats_the_voucher(eng):
+    token = eng.security.generate_token("agent", "operator")
+    review = _run(eng, token)
+    voucher = eng.resolve_review(review["entry_id"], "auditor", True)["approval_voucher"]
+
+    real = eng.policy_engine.evaluate
+    eng.policy_engine.evaluate = lambda intent: {"decision_hint": "BLOCK", "reasons": ["new rule"]}
+    blocked = _run(eng, token, approval_voucher=voucher)
+    assert blocked["decision"] == "BLOCK"
+    decision, md, reasons = _row(eng, blocked["entry_id"])
+    assert decision == "BLOCK" and "voucher_overridden:policy_block" in reasons
+    assert md["decision_inputs"]["policy_hint"] == "BLOCK"     # the policy's own verdict
+    assert md["decision_replay"] == {"rule": V3, "engine": "BLOCK", "replay": "BLOCK"}
+    assert _blacklisted(eng) == 0
+
+    eng.policy_engine.evaluate = real
+    assert _run(eng, token, approval_voucher=voucher)["decision"] == "ALLOW"
+    out = eng.storage.replay_decisions()
+    assert out["valid"] and out["looser"] == [] and out["recorded_mismatches"] == []
 

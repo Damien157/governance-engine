@@ -78,3 +78,9 @@ def test_v3_matches_v2_without_a_voucher():
         for risk in (0.0, 0.5, 0.6, 0.8, 0.81, 1.0):
             i = inputs(policy_hint=hint, risk_signal=risk)
             assert replay_engine_rule(i, T, V3) == replay_engine_rule(i, T, V2)
+
+
+def test_v3_voucher_with_a_policy_block_blocks():
+    assert replay_engine_rule(inputs(voucher=True, policy_hint="BLOCK", risk_signal=0.0), T, V3) == "BLOCK"
+    for rule in (V1, V2):
+        assert replay_engine_rule(inputs(voucher=True, policy_hint="BLOCK", risk_signal=0.0), T, rule) == "ALLOW"

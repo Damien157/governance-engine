@@ -205,10 +205,11 @@ def _audit_hash_body(row: Dict[str, Any], schema: Any) -> bytes:
 #       risk BLOCK to REVIEW (fail-open ordering).
 #   v2: hard gates, BLOCK hint, risk > block, REVIEW hint, risk > review, flow.
 #       A risk BLOCK takes precedence over a REVIEW hint.
-#   v3: as v2, plus a hard ceiling on approval vouchers: a vouchered action
-#       whose risk at use time is over voucher_risk_ceiling (default: the
-#       risk-block threshold) is BLOCKed. A voucher overrides a REVIEW, never
-#       a risk BLOCK. New decisions use v3.
+#   v3: as v2, plus two limits on approval vouchers, checked at use time: a
+#       policy BLOCK on the intent beats the voucher, and so does a risk over
+#       voucher_risk_ceiling (default: the risk-block threshold). A voucher
+#       overrides a REVIEW, never a BLOCK. For vouchered rows, policy_hint
+#       records the policy's own verdict. New decisions use v3.
 
 DECISION_RULE_ID_V1 = "governance-rule-table/v1"
 DECISION_RULE_ID_V2 = "governance-rule-table/v2"
@@ -287,9 +288,12 @@ def replay_decision(inputs: Dict[str, Any], thresholds: Dict[str, Any],
     if integrity > t_integrity:
         return "BLOCK"
     if voucher:
-        # v3: hard ceiling. Above it not even a human approval allows.
-        if t_ceiling is not None and risk > t_ceiling:
-            return "BLOCK"
+        # v3: a policy BLOCK, or risk over the hard ceiling, beats the voucher.
+        if rule_id == DECISION_RULE_ID_V3:
+            if hint == "BLOCK":
+                return "BLOCK"
+            if t_ceiling is not None and risk > t_ceiling:
+                return "BLOCK"
         return "ALLOW"
     if hint == "BLOCK":
         return "BLOCK"
@@ -2722,9 +2726,9 @@ class CertifiedGovernanceEngine:
                 policy_hint = policy_result["decision_hint"]
                 policy_reasons = policy_result["reasons"]
 
-            # Signals. On the voucher path the risk is still computed from the
-            # policy's own verdict on this intent, not from the voucher's ALLOW,
-            # so the v3 ceiling compares the real risk at use time.
+            # Signals. On the voucher path the policy is still evaluated: its own
+            # verdict on this intent feeds the risk (so the v3 ceiling compares
+            # the real risk at use time), and a policy BLOCK beats the voucher.
             risk_hint = policy_hint
             if voucher_claims is not None:
                 risk_hint = self.policy_engine.evaluate(intent)["decision_hint"]
@@ -2809,6 +2813,9 @@ class CertifiedGovernanceEngine:
                         final_decision = "BLOCK"
                     elif integrity_signal > self.config["integrity_block_threshold"]:
                         final_decision = "BLOCK"
+                    elif risk_hint == "BLOCK":
+                        final_decision = "BLOCK"
+                        policy_reasons = list(policy_reasons) + ["voucher_overridden:policy_block"]
                     elif not self._within_voucher_ceiling(risk_signal):
                         final_decision = "BLOCK"
                         policy_reasons = list(policy_reasons) + ["voucher_risk_ceiling:exceeded"]
@@ -2850,7 +2857,8 @@ class CertifiedGovernanceEngine:
                     "circuit_state": circuit_state,
                     "user_rate_exceeded": bool(user_rate_exceeded),
                     "integrity_signal": _json_number(integrity_signal),
-                    "policy_hint": policy_hint,
+                    # For a voucher, the policy's own verdict (v3 replays it).
+                    "policy_hint": risk_hint,
                     "risk_signal": _json_number(risk_signal),
                     "flow_utilization": _json_number(flow_utilization),
                 }
