@@ -81,6 +81,11 @@ DB's size; put it on a fast local disk with `--workdir`.
 status FAIL**, so detected tampering is never silenced. The required set and its status are in the
 signed report, next to the unchanged overall result.
 
+`summary` exits 0 only when the report's signature was checked and valid. Without
+`--verifier-key`, a PASS report exits **3** (signature not checked), because an unsigned or
+forged file can say PASS; FAIL and INDETERMINATE keep exit 1 and 2. `--allow-unverified` restores
+the status-only exit code and still prints a "signature NOT CHECKED" warning on stderr.
+
 Example: hourly, alert on exit code 1 (tampering found) or 2 (missing evidence/error):
 
 ```bash
