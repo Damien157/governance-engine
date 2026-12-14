@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "govkit"
+version = "0.7.0"
+description = "Risk-commitment ledger and zero-knowledge risk-threshold proofs on top of the governance engine, with off-box anchoring"
+requires-python = ">=3.10"
+dependencies = ["cryptography>=42"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.4"]
+
+[tool.setuptools]
+packages = ["govkit"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# govkit/ledger.py extends the engine (certified_governance_unified.py at the repo
+# root) and govkit/anchoring.py reuses src/governed_stack. The real-engine and
+# anchoring tests find the repo root themselves (or via GOVERNANCE_ENGINE_ROOT).
+# The unit/hardening/vectors/differential tests use the stand-in engine in
+# tests/stub and must run where the real engine is NOT importable (govkit.ledger
+# prefers certified_governance_unified when it can import it), so run the three
+# groups in separate pytest processes (see the govkit job in .github/workflows/ci.yml).
+pythonpath = ["."]
