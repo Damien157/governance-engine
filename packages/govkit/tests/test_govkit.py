@@ -825,3 +825,49 @@ def test_r22_prefix_mode_catches_a_rewritten_anchored_record():
         out = eng.verify_commitment_chain(anchor["head"], anchor["records"], allow_newer=True)
         assert not out["valid"] and "position" in out["reason"]
     run(go())
+
+
+# ---------------------------------------------------------------- soundness: found by mutation testing
+
+def _forge_bits_for_false_claim(r_scaled=90_000, threshold_scaled=50_000):
+    """A malicious prover (even one holding the engine key) tries to prove
+    "risk <= 0.5" for a commitment to 0.9. Every bit proof is genuinely valid
+    (each bit commitment really opens to 0); only the product check, that the
+    bits recombine to the target, can reject it."""
+    s = S.rand_scalar()
+    C_r = S.commit(r_scaled, s)
+    C_d = S.fixed_pow(S.G, threshold_scaled) * pow(C_r, -1, S.P) % S.P  # opens to T - r < 0
+    ctx = b"ctx"
+    rs = [S.rand_scalar() for _ in range(S.K_BITS)]
+    Cs = [S.fixed_pow(S.H, ri) for ri in rs]
+    base = S._range_transcript(ctx, C_d, Cs)
+    proofs = [S.prove_bit(base, i, Cs[i], 0, rs[i]) for i in range(S.K_BITS)]
+    return C_r, C_d, threshold_scaled, ctx, base, Cs, S.RangeProof(Cs, proofs)
+
+
+def test_r23_bits_that_do_not_recombine_are_rejected():
+    C_r, C_d, T, ctx, base, Cs, forged = _forge_bits_for_false_claim()
+    assert all(S.verify_bit(base, i, Cs[i], forged.bit_proofs[i]) for i in range(S.K_BITS))
+    assert not S.verify_range(C_d, forged, ctx)
+    assert not S.verify_risk_at_most(C_r, T, forged, ctx)
+
+
+def test_r23_engine_key_cannot_attest_a_false_risk_claim():
+    """End to end: a correctly signed commitment (r = 0.9) and a correctly
+    signed attestation carrying the forged proof for "<= 0.5" must not verify."""
+    eng, resp, bundle = _honest_bundle(0.2)
+    b = copy.deepcopy(bundle)
+    T = 50_000
+    C_r = S.commit(90_000, S.rand_scalar())
+    b["commitment"]["body"]["commitment"] = format(C_r, "x")
+    cr_hash = S.sha256_hex(S.canonical_json(b["commitment"]["body"]))
+    b["attestation"]["body"]["commitment_record_hash"] = cr_hash
+    ctx = S.risk_context(b["attestation"]["body"]["entry_id"], cr_hash, T, S.RISK_SCALE)
+    C_d = S.fixed_pow(S.G, T) * pow(C_r, -1, S.P) % S.P
+    rs = [S.rand_scalar() for _ in range(S.K_BITS)]
+    Cs = [S.fixed_pow(S.H, ri) for ri in rs]
+    base = S._range_transcript(ctx, C_d, Cs)
+    forged = S.RangeProof(Cs, [S.prove_bit(base, i, Cs[i], 0, rs[i]) for i in range(S.K_BITS)])
+    b["attestation"]["body"]["proof"] = forged.to_dict()
+    out = vb(_resign(eng, b), eng.crypto.verify)
+    assert out["reason"] == "range proof does not verify"
