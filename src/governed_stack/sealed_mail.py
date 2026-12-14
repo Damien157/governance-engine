@@ -72,7 +72,7 @@ from .bio_semantic_judge import (
     BioSemanticJudge,
 )
 from .connectors import ContentBindingError, assert_bound_content
-from .decision_norm import denial
+from .decision_norm import canonical_decision, denial
 from .mail import GovernedMail
 from .mail_bio import (
     MAIL_BIO_DOMAIN,  # noqa: F401  (re-exported; tests use sealed_mail.MAIL_BIO_DOMAIN)
@@ -125,8 +125,15 @@ class DraftPayload:
     decision: str = "ALLOW"
     kind: str = "draft"
 
+    def __post_init__(self) -> None:
+        # Normalise once, at construction (frozen, so via object.__setattr__):
+        # a malformed decision is BLOCK, never read as "not blocked".
+        object.__setattr__(self, "decision", canonical_decision(self.decision))
+
     def as_dict(self) -> Dict[str, Any]:
         d = asdict(self)
+        # Also canonicalise on the way out, in case the frozen field was forced.
+        d["decision"] = canonical_decision(d["decision"])
         d["to"] = list(self.to)
         d["cc"] = list(self.cc)
         return d
