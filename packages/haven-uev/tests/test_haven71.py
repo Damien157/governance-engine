@@ -24,7 +24,7 @@ haven_core = pytest.importorskip("haven_core")
 if not hasattr(haven_core, "Governor"):  # pragma: no cover - another haven_core on the path
     pytest.skip("needs the #71 haven-core (Governor)", allow_module_level=True)
 
-from certified_governance_unified import CryptoEngine  # noqa: E402
+from certified_governance_unified import CryptoEngine  # noqa: E402, I001  (order depends on whether #71 is present)
 from haven_core import HUMAN, Assessment, Governor, IdentityAuthority, TrustStore  # noqa: E402
 from haven_core.example_rules import example_ruleset  # noqa: E402
 from haven_uev import AuditKey, PolicyRegistry, TrustInputs, assess, load  # noqa: E402
