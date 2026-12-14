@@ -1,4 +1,4 @@
-# haven-uev 0.2: Unified Evidence Verifier
+# haven-uev 0.3: Unified Evidence Verifier
 
 A read-only verifier for Haven governance evidence. It answers one question from the evidence and
 separately supplied trust inputs, without trusting the engine's word: do the records support the
@@ -11,7 +11,7 @@ call it independent until an external engineer has evaluated it.
 
 | Requirement | How |
 |---|---|
-| Read-only | Opens the DB with SQLite `mode=ro`, copies one consistent snapshot into memory, checks the copy. A test hashes the DB and WAL before and after. (SQLite may touch the `-shm` index of a WAL DB; it never changes the DB or WAL.) |
+| Read-only | Opens the DB with SQLite `mode=ro`, copies one consistent snapshot into a private temporary file, checks the copy, deletes it. A test hashes the DB and WAL before and after. (SQLite may touch the `-shm` index of a WAL DB; it never changes the DB or WAL.) |
 | Independent trust inputs | Audit keys, anchor keys, checkpoints and the policy registry are arguments. Nothing trusted is read from the evidence. The package does not import the engine, haven-core or governed_stack (enforced by a test). |
 | Fail-closed | Every check is PASS, FAIL or INDETERMINATE. Missing evidence or a missing trust input is INDETERMINATE, never PASS. Any FAIL makes the overall result FAIL. |
 | Signed reports | Ed25519 key of the verifier's own (the engine uses RSA and ECDSA keys, so they can't be confused). The report names the evidence digest, trust-input digest, key ids and the verifier's build digest. |
@@ -52,6 +52,57 @@ gives the result over the five implemented checks.
   roles you trust. Resolutions without a reviewer token give INDETERMINATE. There is no revocation
   mechanism to check.
 
+## Running it in production
+
+**Scale.** Rows are streamed from the private snapshot, so memory doesn't grow with the chain.
+Measured on this project's 2-core test machine:
+
+| Chain | Time | Peak memory |
+|---|---|---|
+| 20,000 genuine engine rows | 2.3 s | 34 MB |
+| 500,000 rows (1.07 GB DB) | 66 s | 36 MB |
+| 500,000 rows, v0.2 (all rows in memory) | 41 s | 3.7 GB |
+
+Memory does grow with the number of **approvals** and **Haven proposals that reached a lifecycle
+step**, because single use can only be checked by remembering them. Ordinary decisions cost
+nothing per row (a test holds this flat at 8x the rows). Disk: the snapshot needs about twice the
+DB's size; put it on a fast local disk with `--workdir`.
+
+**Monitoring.** `--require` chooses which checks set the exit code:
+
+- `all` (default): all twelve. INDETERMINATE until every check has evidence, so it can't be used
+  for alerting yet.
+- `implemented`: the five checks v0.3 can run. Use this for alerting today.
+- a list, e.g. `UEV-01,UEV-02`.
+
+`--require` can only excuse INDETERMINATE checks. **A FAIL in any check always makes the required
+status FAIL**, so detected tampering is never silenced. The required set and its status are in the
+signed report, next to the unchanged overall result.
+
+`summary` exits 0 only when the report's signature was checked and valid. Without
+`--verifier-key`, a PASS report exits **3** (signature not checked), because an unsigned or
+forged file can say PASS; FAIL and INDETERMINATE keep exit 1 and 2. `--allow-unverified` restores
+the status-only exit code and still prints a "signature NOT CHECKED" warning on stderr.
+
+Example: hourly, alert on exit code 1 (tampering found) or 2 (missing evidence/error):
+
+```bash
+haven-uev verify --db /var/lib/haven/audit.db --require implemented \
+  --audit-key /etc/haven-uev/audit.pub.pem \
+  --anchor-key /etc/haven-uev/anchor.pub.pem --anchors /var/lib/haven-uev/latest-checkpoint.json \
+  --chain-id prod-eu-1 --policy /etc/haven-uev/policy.json \
+  --report-key /etc/haven-uev/verifier.pem --workdir /var/tmp \
+  --out /var/lib/haven-uev/reports/$(date -u +%Y%m%dT%H%M%SZ).json
+```
+
+Fetch `latest-checkpoint.json` from your external anchor (Rekor, the Git anchor repo) in the same
+job, not from the audit host. Keep the reports: each is a signed record of what the evidence
+showed at that time.
+
+**For people.** `haven-uev summary report.json --verifier-key verifier.pub.pem` prints each
+check, every failure code with how many rows and the first one affected, and what evidence is
+missing, after checking the report's signature.
+
 ## Use
 
 ```bash
@@ -65,8 +116,9 @@ haven-uev verify --db audit.db \
 haven-uev check-report report.json --verifier-key verifier.pub.pem
 ```
 
-Exit codes: 0 PASS, 1 FAIL, 2 INDETERMINATE or error. `--mode prefix --max-unanchored-rows N
-[--max-unanchored-age S]` allows rows after the newest checkpoint.
+Exit codes, from the required checks: 0 PASS, 1 FAIL, 2 INDETERMINATE or error.
+`--mode prefix --max-unanchored-rows N [--max-unanchored-age S]` allows rows after the newest
+checkpoint.
 
 `policy.json` (supplied by you, not read from the system):
 
@@ -103,4 +155,4 @@ the other four values, so keep a separate entry without the ceiling for them.
 
 ## Tests
 
-`python -m pytest packages/haven-uev -q`: 83 tests: 62 on engine evidence, 21 on evidence from `GovernedStack` with the #71 haven-core governor (skipped when #71's haven-core isn't installed). Mutation-checked: 14 engine rules and 14 Haven rules.
+`python -m pytest packages/haven-uev -q`: 101 tests: 79 on engine evidence (including bounded memory, snapshot clean-up, monitoring exit codes and the summary), 22 on evidence from `GovernedStack` with the #71 haven-core governor (skipped when #71's haven-core isn't installed). Mutation-checked: 14 engine rules, 14 Haven rules and the never-silence rule.

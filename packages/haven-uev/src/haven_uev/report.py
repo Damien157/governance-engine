@@ -12,14 +12,14 @@ import json
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from . import __version__
-from .checks import IMPLEMENTED, overall, run_all
+from .checks import IMPLEMENTED, NOT_YET, overall, run_all
 from .evidence import Evidence
 from .trust import TrustInputs, key_id
 
@@ -45,9 +45,32 @@ def build_digest() -> str:
     return h.hexdigest()
 
 
-def assess(ev: Evidence, trust: TrustInputs, *, clock: Callable[[], float] = time.time) -> Dict[str, Any]:
+ALL_CHECKS: Tuple[str, ...] = tuple(sorted(IMPLEMENTED + tuple(c for c, _, _ in NOT_YET)))
+
+
+def parse_required(spec: Optional[str]) -> Tuple[str, ...]:
+    """'all' (default), 'implemented', or a comma-separated list of check ids."""
+    if spec is None or spec.strip() == "all":
+        return ALL_CHECKS
+    if spec.strip() == "implemented":
+        return tuple(IMPLEMENTED)
+    ids = tuple(sorted({x.strip().upper() for x in spec.split(",") if x.strip()}))
+    unknown = [x for x in ids if x not in ALL_CHECKS]
+    if not ids or unknown:
+        raise ValueError(f"unknown check ids: {unknown or spec!r}")
+    return ids
+
+
+def assess(ev: Evidence, trust: TrustInputs, *, clock: Callable[[], float] = time.time,
+           required: Optional[Tuple[str, ...]] = None) -> Dict[str, Any]:
+    """Run every check. ``overall`` is always over all twelve checks.
+    ``required`` (default: all) is what an operator gates on; it is recorded
+    in the signed report next to its own status, never in place of overall.
+    It can only excuse checks that are INDETERMINATE: a FAIL anywhere makes
+    the required status FAIL too, so detected tampering is never silenced."""
     now = float(clock())
     results = run_all(ev, trust, clock=lambda: now)
+    req = tuple(sorted(required)) if required else ALL_CHECKS
     return {
         "format": REPORT_FORMAT,
         "verifier": {"name": "haven-uev", "version": __version__, "build_digest": build_digest()},
@@ -66,6 +89,8 @@ def assess(ev: Evidence, trust: TrustInputs, *, clock: Callable[[], float] = tim
         "checks": [r.as_dict() for r in results],
         "overall": overall(results),
         "implemented_scope": {"checks": list(IMPLEMENTED), "status": overall(results, IMPLEMENTED)},
+        "required": {"checks": list(req),
+                     "status": "FAIL" if overall(results) == "FAIL" else overall(results, req)},
         "disclaimer": DISCLAIMER,
     }
 
@@ -123,3 +148,32 @@ def generate_keypair() -> Dict[str, bytes]:
 
 def exit_code(status: Optional[str]) -> int:
     return {"PASS": 0, "FAIL": 1}.get(status or "", 2)
+
+
+def summary(report: Dict[str, Any], *, signature: Optional[str] = None) -> str:
+    """Plain-text summary of a report, for people (auditors, on-call)."""
+    i = report.get("inputs", {})
+    req = report.get("required") or {}
+    lines: List[str] = [
+        f"haven-uev report ({report.get('verifier', {}).get('version', '?')}), {report.get('created_at')}",
+        f"Evidence: {i.get('evidence_source')}, {i.get('audit_rows')} rows, "
+        f"content digest {str(i.get('evidence_content_digest'))[:16]}...",
+    ]
+    if signature is not None:
+        lines.append(f"Report signature: {signature}")
+    lines += [
+        f"OVERALL: {report.get('overall')}   "
+        f"required ({', '.join(req.get('checks', [])) or 'all'}): {req.get('status', report.get('overall'))}",
+        "",
+    ]
+    for c in report.get("checks", []):
+        lines.append(f"{c['id']}  {c['status']:<13} {c['name']}")
+        for code in c.get("codes", []):
+            n = sum(1 for f in c.get("findings", []) if f.get("code") == code)
+            first: Dict[str, Any] = next((f for f in c.get("findings", []) if f.get("code") == code), {})
+            where = first.get("entry_id") or first.get("proposal_id") or first.get("review_entry_id") or ""
+            lines.append(f"      FAIL {code} x{n}" + (f" (first: {where})" if where else ""))
+        for m in c.get("missing_evidence", []):
+            lines.append(f"      missing: {m}")
+    lines += ["", report.get("disclaimer", "")]
+    return "\n".join(lines)

@@ -94,13 +94,13 @@ def _hash_body(row: Row, schema: Any) -> Optional[bytes]:
 def _cutover_index(ev: Evidence, keys: List[AuditKey], res: CheckResult) -> Tuple[int, Optional[int]]:
     """Index of the first row that must be v2, and a row index to fail if the
     boundary record is unusable (mirrors the engine's documented rule)."""
-    rows = ev.rows
-    first_v2 = next((i for i, r in enumerate(rows) if r.raw["hash_schema"] == 2), len(rows))
+    n = ev.count
+    first_v2 = ev.first_index_with_schema(2)
     if ev.cutover is None:
-        if first_v2 == len(rows):
-            return len(rows), None
+        if first_v2 == n:
+            return n, None
         res.notes.append("no signed v1->v2 cutover record")
-        return first_v2, min(first_v2, len(rows) - 1)
+        return first_v2, min(first_v2, n - 1)
     try:
         first = json.loads(ev.cutover["value"])["first_v2_id"]
         payload = _c14n({"v": 1, "kind": "audit_hash_schema_cutover", "schema": 2,
@@ -109,11 +109,11 @@ def _cutover_index(ev: Evidence, keys: List[AuditKey], res: CheckResult) -> Tupl
         ok = isinstance(first, str) and sig is not None and any(k.verify(payload, sig) for k in keys)
     except (ValueError, KeyError, TypeError):
         ok, first = False, None
-    ids = [r.id for r in rows]
-    if ok and first in ids:
-        return ids.index(first), None
+    idx = ev.index_of(first) if ok else None
+    if idx is not None:
+        return idx, None
     res.fail("AUDIT_SCHEMA_INVALID", detail="cutover record unsigned, unreadable or points at no row")
-    return first_v2, min(first_v2, len(rows) - 1)
+    return first_v2, min(first_v2, n - 1)
 
 
 def check_audit_chain(ev: Evidence, trust: TrustInputs) -> CheckResult:
@@ -129,7 +129,6 @@ def check_audit_chain(ev: Evidence, trust: TrustInputs) -> CheckResult:
     cut_idx, boundary_fault = _cutover_index(ev, keys, res) if keys else (0, None)
     prev = GENESIS_HASH
     last_ts = None
-    seen_hashes: Dict[str, str] = {}
     used_keys: Dict[str, int] = {}
     for i, row in enumerate(ev.rows):
         raw = row.raw
@@ -159,13 +158,10 @@ def check_audit_chain(ev: Evidence, trust: TrustInputs) -> CheckResult:
             res.fail("AUDIT_ORDER_INVALID", entry_id=row.id, index=i)
         else:
             last_ts = ts
-        h = raw["entry_hash"]
-        if h in seen_hashes:
-            res.fail("AUDIT_DUPLICATE", entry_id=row.id, duplicate_of=seen_hashes[h])
-        seen_hashes[h] = row.id
-        prev = h
-    res.stats.update(rows=len(ev.rows), head_hash=ev.rows[-1].raw["entry_hash"],
-                     rows_by_key=used_keys)
+        prev = raw["entry_hash"]
+    for h, n_dup, ids in ev.duplicate_hashes():
+        res.fail("AUDIT_DUPLICATE", entry_hash=h, rows=n_dup, first_ids=ids)
+    res.stats.update(rows=ev.count, head_hash=prev, rows_by_key=used_keys)
     res.notes.append("Keys are checked against the supplied set; key validity periods are not "
                      "recorded, so a row signed by a later-retired key still passes.")
     return res
@@ -185,8 +181,11 @@ def _anchor_digest(rec: Dict[str, Any]) -> str:
 
 def check_anchor(ev: Evidence, trust: TrustInputs, now: float) -> CheckResult:
     res = CheckResult("UEV-02", "External anchor verification")
-    hashes = [r.raw["entry_hash"] for r in ev.rows]
-    n = len(hashes)
+    n = ev.count
+
+    def head_at(count: int) -> str:
+        return str(ev.rows[count - 1].raw["entry_hash"])
+
     if not trust.anchors:
         res.indeterminate("no trusted anchor (checkpoint) supplied")
         return res
@@ -200,7 +199,7 @@ def check_anchor(ev: Evidence, trust: TrustInputs, now: float) -> CheckResult:
                 continue
             external.append(a)
         elif {"seq", "head_hash", "signature"} <= set(a):
-            _validate_local(a, i, n, hashes, trust, res)
+            _validate_local(a, i, n, head_at, trust, res)
         else:
             res.fail("ANCHOR_MALFORMED", index=i)
 
@@ -219,7 +218,7 @@ def check_anchor(ev: Evidence, trust: TrustInputs, now: float) -> CheckResult:
         rc = a["row_count"]
         if rc > n:
             res.fail("AUDIT_TRUNCATED", anchored_rows=rc, rows_present=n)
-        elif rc > 0 and hashes[rc - 1] != a["chain_head_hash"]:
+        elif rc > 0 and head_at(rc) != a["chain_head_hash"]:
             res.fail("ANCHOR_HEAD_MISMATCH", row_count=rc,
                      detail="the chain at the anchored position is not the anchored head")
 
@@ -272,7 +271,7 @@ def _validate_external(a: Dict[str, Any], i: int, trust: TrustInputs, res: Check
     return True
 
 
-def _validate_local(a: Dict[str, Any], i: int, n: int, hashes: List[str],
+def _validate_local(a: Dict[str, Any], i: int, n: int, head_at: Callable[[int], str],
                     trust: TrustInputs, res: CheckResult) -> None:
     seq, head = a.get("seq"), a.get("head_hash")
     payload = json.dumps({"v": 1, "db": a.get("db"), "seq": seq, "head_hash": head},
@@ -283,7 +282,7 @@ def _validate_local(a: Dict[str, Any], i: int, n: int, hashes: List[str],
         return
     if seq > n:
         res.fail("AUDIT_TRUNCATED", anchored_rows=seq, rows_present=n, kind="local")
-    elif seq > 0 and hashes[seq - 1] != head:
+    elif seq > 0 and head_at(seq) != head:
         res.fail("ANCHOR_HEAD_MISMATCH", row_count=seq, kind="local")
 
 
@@ -378,7 +377,8 @@ def check_decision_replay(ev: Evidence) -> CheckResult:
     res = CheckResult("UEV-05", "Decision replay")
     counts = {"engine": 0, "resolution": 0, "other": 0,
               "haven_gate": 0, "haven_lifecycle": 0, "haven_rules": 0}
-    unreplayable_allows: List[str] = []
+    unreplayable_allows: List[str] = []   # first 50 ids only: memory stays bounded
+    unreplayable = 0
     highest_rule: Any = None
     for row in ev.rows:
         k = kind_of(row)
@@ -402,13 +402,15 @@ def check_decision_replay(ev: Evidence) -> CheckResult:
                 res.fail("VOUCHER_WITHOUT_APPROVAL", entry_id=row.id)
         else:
             if logged == "ALLOW" and k == "other":
-                unreplayable_allows.append(row.id)
+                unreplayable += 1
+                if len(unreplayable_allows) < 50:
+                    unreplayable_allows.append(row.id)
             continue
         if _RANK[logged] < _RANK[expected]:
             res.fail("DECISION_LOOSER_THAN_RULE", entry_id=row.id, logged=logged, rule_gives=expected)
-    if unreplayable_allows:
-        res.indeterminate(f"{len(unreplayable_allows)} ALLOW row(s) record no replayable inputs")
-        res.stats["unreplayable_allow_ids"] = unreplayable_allows[:50]
+    if unreplayable:
+        res.indeterminate(f"{unreplayable} ALLOW row(s) record no replayable inputs")
+        res.stats["unreplayable_allow_ids"] = unreplayable_allows
     if not ev.rows:
         res.indeterminate("evidence contains no audit rows")
     res.stats["rows_by_kind"] = counts
@@ -432,7 +434,7 @@ def check_policy(ev: Evidence, trust: TrustInputs) -> CheckResult:
     reg = trust.policy
     if reg is None:
         res.indeterminate("no trusted policy registry supplied")
-    no_policy_allows: List[str] = []
+    no_policy_allows = 0
     for row in ev.rows:
         k = kind_of(row)
         md = row.md()
@@ -440,9 +442,9 @@ def check_policy(ev: Evidence, trust: TrustInputs) -> CheckResult:
             if reg is not None:
                 _match(res, row, md["decision_thresholds"], reg.engine_thresholds, "engine thresholds")
         elif row.decision == "ALLOW" and k == "other":
-            no_policy_allows.append(row.id)
+            no_policy_allows += 1
     if no_policy_allows:
-        res.indeterminate(f"{len(no_policy_allows)} ALLOW row(s) record no policy")
+        res.indeterminate(f"{no_policy_allows} ALLOW row(s) record no policy")
     res.notes.append("Checks that each decision's recorded policy was approved and in force at "
                      "that time, per the supplied registry. Domain mandates, allowlist contents and "
                      "signed policy-rotation history are not recorded yet.")
@@ -475,11 +477,10 @@ def _approval_claim(row: Row) -> Optional[Dict[str, Any]]:
 
 def check_approvals(ev: Evidence, trust: TrustInputs) -> CheckResult:
     res = CheckResult("UEV-10", "Human approval verification")
-    by_id = ev.by_id()
     resolutions: Dict[str, List[Row]] = {}
     for row in ev.rows:
         if kind_of(row) == "resolution" and isinstance(row.intent, dict):
-            resolutions.setdefault(row.intent["review_resolution_for"], []).append(row)
+            resolutions.setdefault(row.intent["review_resolution_for"], []).append(row.slim())
     roles = trust.policy.approver_roles if trust.policy else None
     by_review: Dict[str, List[str]] = {}
     by_jti: Dict[str, List[str]] = {}
@@ -492,7 +493,7 @@ def check_approvals(ev: Evidence, trust: TrustInputs) -> CheckResult:
         if row.decision != "ALLOW":
             continue  # an approval that didn't produce an ALLOW authorised nothing
         rid = claim["review"]
-        review = by_id.get(rid) if isinstance(rid, str) else None
+        review = ev.get(rid)
         if review is None or review.index >= row.index:
             res.fail("APPROVAL_INVALID", entry_id=row.id, detail="reviewed entry missing or later")
             continue
