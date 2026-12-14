@@ -11,7 +11,9 @@ if (report.verdict !== "STABLE") block(report.reasons);
 
 ## Input
 
-`buffer` is a `Float64Array` of records back to back, `stride` numbers each (default 4). The first four numbers of a record are used; extra numbers are ignored.
+`buffer` is a `Float64Array` of records back to back, `stride` numbers each (default 4). The first four numbers of a record are used; extra numbers are ignored (they are not validated).
+
+Any real `Float64Array` works: a view with a `byteOffset`, one backed by a `SharedArrayBuffer` or a resizable buffer, a subclass, or one from another realm (`vm`, an iframe). The length is read once, from the typed-array intrinsic, so a subclass cannot hide records by overriding `length`. A `Proxy` around a `Float64Array` is `BAD_BUFFER`.
 
 | Field | Domain | Meaning |
 | --- | --- | --- |
@@ -26,7 +28,7 @@ A record outside its domain, or NaN or Infinity, is invalid. **One invalid recor
 
 These are enforced by the test suite (unit tests, a 4000-buffer property fuzz, and a compiled-output check):
 
-1. **Never throws on data.** Bad data returns `verdict: "INVALID_INPUT"` with one reason. Only invalid *options* throw a `RangeError`, because that is a configuration bug.
+1. **Never throws on data.** Bad data returns `verdict: "INVALID_INPUT"` with one reason, including exotic buffers (a Proxy, a subclass with a throwing `length`). Only invalid *options* throw a `RangeError`, because that is a configuration bug. Options are read from the caller's **own** properties only, so a polluted `Object.prototype` cannot switch on `allowStableWithoutStructure` or lower `chaosLambda`; an options object with a class or inherited prototype is a `RangeError`.
 2. **Fails closed.** `STABLE` requires all of these:
    - energy below the ceiling;
    - a real stress signal;
@@ -37,7 +39,7 @@ These are enforced by the test suite (unit tests, a 4000-buffer property fuzz, a
 3. **Finite.** No NaN or Infinity ever appears in a report.
 4. **Explained.** `verdict === "STABLE"` exactly when `reasons` is empty.
 5. **Deterministic.** The same input and options give the same report. Pass `now` to fix the timestamp too.
-6. **Order-independent.** Shuffling the records does not change the verdict.
+6. **Order-independent, up to rounding.** Shuffling the records does not change the verdict, except that floating-point summation order can move `weightedV` by about 1e-16 relative. A fleet whose energy or correlation determinant sits within that distance of a threshold can flip (observed: `weightedV` 499999999.9999999 against 500000000 for two orders of the same fleet). The tests pin the 1e-12 bound on `weightedV`, not exact equality.
 
 ## Output
 
@@ -63,7 +65,7 @@ These are enforced by the test suite (unit tests, a 4000-buffer property fuzz, a
 
 | Code | Verdict | When |
 | --- | --- | --- |
-| `BAD_BUFFER` | INVALID_INPUT | Not a `Float64Array` |
+| `BAD_BUFFER` | INVALID_INPUT | Not a real `Float64Array` (a `Proxy` counts as not) |
 | `MISALIGNED_BUFFER` | INVALID_INPUT | Length not a multiple of `stride` |
 | `TOO_MANY_RECORDS` | INVALID_INPUT | More than `maxRecords` |
 | `TOO_FEW_RECORDS` | INVALID_INPUT | Fewer than 2 records |
@@ -86,26 +88,31 @@ Warnings: `ENERGY_TURBULENT` (above 1.5e8), `PEAK_RECORD` (one record's weight a
 | `minStructureSamples` | 30 | Records needed before structure is judged |
 | `allowStableWithoutStructure` | false | Allow `STABLE` for small fleets. Opting in is recorded in `params` |
 | `maxRecords` | 5,000,000 | Larger inputs are refused (bounds CPU per call) |
-| `now` | `new Date()` | Clock for `timestamp`. A failing clock gives the epoch, never an error |
+| `now` | `new Date()` | Clock for `timestamp`. A throwing clock, a non-Date or an invalid Date gives the epoch, never an error |
+
+Pass a plain object literal (or `Object.create(null)`). Only its own properties are read, each once. `undefined` and `null` mean "use the default". Unknown keys are ignored, so a misspelt option name silently keeps the default (the fail-closed one).
 
 ## Performance
 
-Single pass, constant memory. Node 22 measurements:
+Single pass, constant memory. Measured with `npm run bench` on one 8-core Xeon VM, Node v22.24.0 (Node v24.22.3 within 5% except at 100,000 records):
 
 | Records | Time |
 | --- | --- |
-| 100,000 | about 1.4 ms |
+| 100,000 | about 1.6 ms |
 | 1,000,000 | about 17 ms |
-| 5,000,000 (the cap) | about 100 ms |
+| 5,000,000 (the cap) | about 83 ms |
 
 Run `npm run bench` on the target machine.
 
 ## Scripts
 
-`npm test`, `npm run typecheck`, `npm run build`, `npm run test:dist` (builds, then checks the compiled JS matches the source), `npm run bench`. Tests run on Node 22.6+ with built-in TypeScript stripping. There are no runtime dependencies.
+Run `npm ci` first (TypeScript is the only dev dependency; there are no runtime dependencies). Then `npm test`, `npm run typecheck`, `npm run build`, `npm run test:dist`, `npm run bench`. `npm run test:dist` builds, then checks that the compiled JS reports the same as the source on about 900 cases that exercise every verdict and reason code, that its version matches `package.json`, and that it is not older than the source. `dist/` is git-ignored: it is built, not committed. Tests run on Node 22.6+ with built-in TypeScript stripping.
 
 ## Limits
 
 - The thresholds (1.5e8, 5e8, 0.01, peak 5, 30 samples) are engineering defaults, not calibrated against real fleet data. Calibrate them on recorded traffic before relying on the verdict.
+- Zero total stress weight is `NO_SIGNAL`, but the test is exact: a fleet that reports a variance of 1e-300 instead of 0 has a tiny non-zero weight and is judged on structure alone. A signal floor would need calibration.
+- Two constant columns out of three (for example H and I fixed, Q varying) leave no pair to correlate, so structure reads as `OK` with a `CONSTANT_COLUMN` warning. This is documented behaviour; treat it as a policy choice to revisit.
+- A localized shock (one record with a very high weight in a large fleet) barely moves the fleet-mean energy, so the verdict stays `STABLE` with a `PEAK_RECORD` warning by design.
 - The evaluator judges the numbers it is given. It does not authenticate where they came from; pair it with signed telemetry.
 - Replay detection (`STRUCTURE_CONSTANT`) catches identical records and records with tiny added noise, up to a standard deviation of about 1e-6. Larger independent noise looks like real data, so robust replay detection needs signed, sequence-numbered telemetry.

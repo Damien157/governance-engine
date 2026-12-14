@@ -9,7 +9,9 @@
  *  - Never throws on data. Bad data (wrong type, misaligned length, too many
  *    records, any invalid record, fewer than 2 records) returns
  *    verdict "INVALID_INPUT" with a reason code. Only invalid *options*
- *    (a configuration error) throw a RangeError.
+ *    (a configuration error) throw a RangeError. Options are read from the
+ *    caller's own properties only, so a polluted Object.prototype cannot
+ *    change them.
  *  - Fails closed. "STABLE" is returned only when the energy is below the
  *    ceiling AND the correlation structure was judged and found OK. Zero
  *    total stress weight is "NO_SIGNAL", never calm.
@@ -21,7 +23,7 @@
  *    from `timestamp` (inject `now` to fix that too).
  */
 
-export const EVALUATOR_VERSION = "2.1.0";
+export const EVALUATOR_VERSION = "2.2.0";
 
 export const BASE_ENERGY_SCALE = 100_000_000;      // 1e8 scale factor for variance in [0, 1]
 export const TURBULENT_BOUND = 150_000_000;        // 1.5e8: elevated stress / localized shock
@@ -106,21 +108,52 @@ export interface SovereignReportHaven {
   params: Required<Omit<EvaluatorOptions, "now">>;
 }
 
+// %TypedArray% intrinsics, captured once at load. They work on any real typed
+// array, including subclasses (whose own `length` getter could throw or lie)
+// and arrays from another realm, and they refuse a Proxy, which has no
+// [[TypedArrayName]] slot and would make `buffer.length` throw.
+const TypedArrayProto = Object.getPrototypeOf(Float64Array.prototype) as object;
+const typedArrayTag = Object.getOwnPropertyDescriptor(TypedArrayProto, Symbol.toStringTag)!.get! as (this: unknown) => unknown;
+const typedArrayLength = Object.getOwnPropertyDescriptor(TypedArrayProto, "length")!.get! as (this: unknown) => number;
+
+/** The record-buffer length, or undefined when `b` is not a real Float64Array. Never throws. */
+function float64Length(b: unknown): number | undefined {
+  try {
+    return typedArrayTag.call(b) === "Float64Array" ? typedArrayLength.call(b) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 const EMPTY_TENSOR: CorrelationTensor = Object.freeze({
   covHH: 0, covHI: 0, covHQ: 0,
   covIH: 0, covII: 0, covIQ: 0,
   covQH: 0, covQI: 0, covQQ: 0,
 });
 
+/**
+ * Read one option from the caller's own properties. Inherited values are
+ * ignored on purpose: with `o.stride` a polluted Object.prototype (for example
+ * `allowStableWithoutStructure = true` or `chaosLambda = 0`) would silently
+ * change the evaluation. Each property is read exactly once.
+ */
+function own(o: object, key: keyof EvaluatorOptions): unknown {
+  return Object.hasOwn(o, key) ? (o as Record<string, unknown>)[key] : undefined;
+}
+
 function resolveOptions(o: EvaluatorOptions): Required<Omit<EvaluatorOptions, "now">> & { now: () => Date } {
   if (o === null || typeof o !== "object" || Array.isArray(o)) {
     throw new RangeError("options must be a plain object");
   }
-  const stride = o.stride ?? 4;
-  const chaosLambda = o.chaosLambda ?? DEFAULT_CHAOS_LAMBDA;
-  const minStructureSamples = o.minStructureSamples ?? MIN_STRUCTURE_SAMPLES;
-  const maxRecords = o.maxRecords ?? DEFAULT_MAX_RECORDS;
-  const allowStableWithoutStructure = o.allowStableWithoutStructure ?? false;
+  const proto = Object.getPrototypeOf(o);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new RangeError("options must be a plain object (no class instance or inherited values)");
+  }
+  const stride = (own(o, "stride") ?? 4) as number;
+  const chaosLambda = (own(o, "chaosLambda") ?? DEFAULT_CHAOS_LAMBDA) as number;
+  const minStructureSamples = (own(o, "minStructureSamples") ?? MIN_STRUCTURE_SAMPLES) as number;
+  const maxRecords = (own(o, "maxRecords") ?? DEFAULT_MAX_RECORDS) as number;
+  const allowStableWithoutStructure = (own(o, "allowStableWithoutStructure") ?? false) as boolean;
   if (!Number.isInteger(stride) || stride < 4) {
     throw new RangeError("stride must be an integer >= 4");
   }
@@ -136,7 +169,7 @@ function resolveOptions(o: EvaluatorOptions): Required<Omit<EvaluatorOptions, "n
   if (typeof allowStableWithoutStructure !== "boolean") {
     throw new RangeError("allowStableWithoutStructure must be a boolean");
   }
-  const now = o.now ?? (() => new Date());
+  const now = (own(o, "now") ?? (() => new Date())) as () => Date;
   if (typeof now !== "function") throw new RangeError("now must be a function returning a Date");
   return { stride, chaosLambda, minStructureSamples, maxRecords, allowStableWithoutStructure, now };
 }
@@ -175,9 +208,10 @@ export function evaluateStability(
     params,
   });
 
-  if (!(buffer instanceof Float64Array)) return invalid("BAD_BUFFER");
-  if (buffer.length % stride !== 0) return invalid("MISALIGNED_BUFFER");
-  const totalRecords = buffer.length / stride;
+  const length = float64Length(buffer);
+  if (length === undefined) return invalid("BAD_BUFFER");
+  if (length % stride !== 0) return invalid("MISALIGNED_BUFFER");
+  const totalRecords = length / stride;
   if (totalRecords > maxRecords) return invalid("TOO_MANY_RECORDS");
 
   let validRecords = 0;
@@ -195,7 +229,7 @@ export function evaluateStability(
   let sHH = 0, sHI = 0, sHQ = 0;
   let sII = 0, sIQ = 0, sQQ = 0;
 
-  for (let i = 0; i < buffer.length; i += stride) {
+  for (let i = 0; i < length; i += stride) {
     const h = buffer[i];
     const integrity = buffer[i + 1];
     const q = buffer[i + 2];
@@ -378,8 +412,9 @@ export function evaluateSovereignStability_Haven(
 
 function stamp(now: () => Date): string {
   try {
-    const d = now();
-    return d instanceof Date && !Number.isNaN(d.getTime()) ? d.toISOString() : new Date(0).toISOString();
+    // The intrinsic works for a Date from another realm or a subclass; it throws
+    // (caught below) for a non-Date and for an invalid Date.
+    return Date.prototype.toISOString.call(now());
   } catch {
     return new Date(0).toISOString();
   }

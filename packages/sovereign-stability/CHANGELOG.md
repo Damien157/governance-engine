@@ -1,5 +1,47 @@
 # Changelog
 
+## 2.2.0
+
+Review of 2.1.0 for fail-open paths and violations of "never throws on data". Each fix has a test in
+`test/hardening.test.ts` that fails on 2.1.0.
+
+Fail-open:
+
+- **Options were read through the prototype chain.** With `Object.prototype.allowStableWithoutStructure = true`
+  (prototype pollution), or an options object that inherited it, a 5-record fleet was `STABLE` instead of
+  `UNSTABLE / STRUCTURE_UNJUDGED`; a polluted `chaosLambda = 0` cut `weightedV` of a supercritical fleet from
+  9.5e8 to 9.0e7. Options are now read from own properties only, and an options object whose prototype is not
+  `Object.prototype` or `null` throws `RangeError` (the message already said "plain object").
+
+Bugs (guarantee 1, "never throws on data", and stated behaviour):
+
+- A `Float64Array` subclass with a throwing `length` getter made `evaluateStability` throw; a `Proxy` around a
+  `Float64Array` threw a `TypeError`. The buffer is now checked and measured with the %TypedArray% intrinsics:
+  a Proxy is `BAD_BUFFER`, a subclass is read as the real array.
+- A subclass that reported a shorter `length` made the evaluator look at only the first records (2 of 40 in the
+  test), hiding the rest. Fixed by the same change.
+- A `Float64Array` from another realm (`vm`, an iframe) was refused as `BAD_BUFFER` by `instanceof`. It is now
+  evaluated. A `Date` from another realm returned by `now` gave the epoch; it now gives its real timestamp.
+
+Packaging and tests:
+
+- `test/dist.test.ts` imported `dist/` statically, so `npm test` crashed on a fresh clone (the repo ignores
+  `dist/`). It also compared dist with src on 1000 random buffers of which 940 were `INVALID_RECORDS` and none
+  `STABLE`, so 5 of 11 threshold mutants of `dist/index.js` passed it. It is now `test/compiled/dist.test.ts`, run only
+  by `npm run test:dist`, on cases that cover every verdict and reason, plus a version check and a stale-build check;
+  it fails on all 11 mutants.
+- `typescript` was not a devDependency, so `npm run typecheck`, `build` and `test:dist` failed with
+  `tsc: not found` on a clean machine. Added, with a lockfile.
+- New tests: energy exactly on the 5e8 and 1.5e8 thresholds, -0, subnormal variance, huge strides, views with a
+  `byteOffset`, `SharedArrayBuffer`, resizable and detached buffers, covariance accuracy with an outlier anchor record,
+  and `EVALUATOR_VERSION` equals `package.json`.
+- README guarantee 6 (order independence) is now worded as "up to rounding": two orders of one fleet gave
+  `weightedV` 499999999.9999999 and 500000000, which sit on opposite sides of the ceiling.
+- README performance table re-measured.
+
+Not changed (documented in the README limits): an exact-zero `NO_SIGNAL` test, two constant columns out of three
+reading as `OK`, and unknown option names being ignored.
+
 ## 2.1.0
 
 Merged with the other implementation (its v1.0.0), keeping one copy:
