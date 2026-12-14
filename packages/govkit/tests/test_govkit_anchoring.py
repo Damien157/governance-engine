@@ -207,3 +207,19 @@ def test_publish_refuses_an_invalid_local_chain(tmp_path, anchor_key, tamper, he
     with pytest.raises(aa.AnchorRefused, match="local_chain_invalid"):
         anc.publish(heartbeat=heartbeat)
     assert sink.read_all() == []                      # nothing was published
+
+
+def test_unanchored_tail_limit_is_exact(tmp_path, anchor_key):
+    """max_unanchored_rows=N allows N rows after the last anchor, not N+1."""
+    eng, tok = make(tmp_path)
+    act(eng, tok, 2)
+    anc = eng.commitment_anchor(aa.LocalAppendOnlyFileSink(str(tmp_path / "a.jsonl")), anchor_key)
+    anc.publish()
+    act(eng, tok, 1, start=2)
+    out = anc.verify()
+    assert not out["valid"] and "unanchored_rows:1>0" in out["reasons"]
+    assert anc.verify(max_unanchored_rows=1)["valid"]
+    act(eng, tok, 1, start=3)
+    out = anc.verify(max_unanchored_rows=1)
+    assert not out["valid"] and "unanchored_rows:2>1" in out["reasons"]
+    assert anc.verify(max_unanchored_rows=2)["valid"]
