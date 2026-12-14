@@ -87,6 +87,9 @@ class World:
                 "risk_block_threshold": c["risk_block_threshold"],
                 "risk_review_threshold": c["risk_review_threshold"],
                 "flow_review_utilization": 0.9,
+                "voucher_risk_ceiling": (c["risk_block_threshold"]
+                                         if c.get("voucher_risk_ceiling") is None
+                                         else c["voucher_risk_ceiling"]),
             }],
             "approver_roles": ["reviewer"],
         }

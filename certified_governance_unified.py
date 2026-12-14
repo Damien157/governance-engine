@@ -194,8 +194,34 @@ def _audit_hash_body(row: Dict[str, Any], schema: Any) -> bytes:
 # as BLOCK. If you change the rule table, change both implementations; the
 # equivalence test in tests/test_audit_decision_replay.py will tell you if
 # they drift apart.
+#
+# Rule-table versions. Every row records the rule id it was decided under (in
+# the signed metadata, decision_replay.rule), and the auditor replays each row
+# under its own rule id, so rows written before a rule change still replay
+# cleanly. An unknown or missing rule id replays as BLOCK, like any other
+# invalid input.
+#   v1: hard gates, BLOCK hint, REVIEW hint, risk > block, risk > review, flow.
+#       The REVIEW hint returned before the risk-block check, so it softened a
+#       risk BLOCK to REVIEW (fail-open ordering).
+#   v2: hard gates, BLOCK hint, risk > block, REVIEW hint, risk > review, flow.
+#       A risk BLOCK takes precedence over a REVIEW hint.
+#   v3: as v2, plus two limits on approval vouchers, checked at use time: a
+#       policy BLOCK on the intent beats the voucher, and so does a risk over
+#       voucher_risk_ceiling (default: the risk-block threshold). The ceiling
+#       can be set lower than the risk-block threshold, never higher: the
+#       effective ceiling is min(voucher_risk_ceiling, risk_block_threshold).
+#       A voucher overrides a REVIEW, never a BLOCK. For vouchered rows,
+#       policy_hint records the policy's own verdict. New decisions use v3.
 
-DECISION_RULE_ID = "governance-rule-table/v1"
+DECISION_RULE_ID_V1 = "governance-rule-table/v1"
+DECISION_RULE_ID_V2 = "governance-rule-table/v2"
+DECISION_RULE_ID_V3 = "governance-rule-table/v3"
+DECISION_RULE_IDS = (DECISION_RULE_ID_V1, DECISION_RULE_ID_V2, DECISION_RULE_ID_V3)
+# Rule versions only move forward along the log: once a row records v2, a
+# later row recording v1 means an old engine (or a rollback) is still writing
+# softer decisions, and the audit reports it as a downgrade.
+_DECISION_RULE_ORDER = {DECISION_RULE_ID_V1: 1, DECISION_RULE_ID_V2: 2, DECISION_RULE_ID_V3: 3}
+DECISION_RULE_ID = DECISION_RULE_ID_V3
 DECISION_FLOW_REVIEW_UTILIZATION = 0.9
 _DECISION_RANK = {"ALLOW": 0, "REVIEW": 1, "BLOCK": 2}
 _POLICY_HINTS = ("ALLOW", "REVIEW", "BLOCK")
@@ -218,8 +244,11 @@ def stricter_decision(a: str, b: str) -> str:
     return a if ra >= rb else b
 
 
-def replay_decision(inputs: Dict[str, Any], thresholds: Dict[str, Any]) -> str:
-    """Recompute ALLOW / REVIEW / BLOCK from recorded inputs. Never raises."""
+def replay_decision(inputs: Dict[str, Any], thresholds: Dict[str, Any],
+                    rule_id: Any = DECISION_RULE_ID) -> str:
+    """Recompute ALLOW / REVIEW / BLOCK from recorded inputs under the given
+    rule-table version (default: the current one). An unknown rule id gives
+    BLOCK. Never raises."""
     def flag(key: str) -> bool:
         v = inputs.get(key)
         if type(v) is not bool:
@@ -233,6 +262,8 @@ def replay_decision(inputs: Dict[str, Any], thresholds: Dict[str, Any]) -> str:
         return v
 
     try:
+        if type(rule_id) is not str or rule_id not in DECISION_RULE_IDS:
+            raise ValueError("rule_id")
         truncated = flag("audit_truncated")
         voucher = flag("voucher")
         rate_exceeded = flag("user_rate_exceeded")
@@ -247,6 +278,9 @@ def replay_decision(inputs: Dict[str, Any], thresholds: Dict[str, Any]) -> str:
         t_block = num(thresholds, "risk_block_threshold")
         t_review = num(thresholds, "risk_review_threshold")
         t_flow = num(thresholds, "flow_review_utilization")
+        # v3 only: a missing or invalid ceiling replays as BLOCK.
+        t_ceiling = (num(thresholds, "voucher_risk_ceiling")
+                     if rule_id == DECISION_RULE_ID_V3 else None)
     except (ValueError, TypeError, AttributeError):
         return "BLOCK"
 
@@ -256,14 +290,29 @@ def replay_decision(inputs: Dict[str, Any], thresholds: Dict[str, Any]) -> str:
     if integrity > t_integrity:
         return "BLOCK"
     if voucher:
+        # v3: a policy BLOCK, or risk over the hard ceiling, beats the voucher.
+        # The ceiling never rises above the risk-block threshold.
+        if rule_id == DECISION_RULE_ID_V3:
+            if hint == "BLOCK":
+                return "BLOCK"
+            if t_ceiling is not None and risk > min(t_ceiling, t_block):
+                return "BLOCK"
         return "ALLOW"
-    # Documented order: a policy hint is applied before the risk thresholds.
     if hint == "BLOCK":
         return "BLOCK"
-    if hint == "REVIEW":
-        return "REVIEW"
-    if risk > t_block:
-        return "BLOCK"
+    if rule_id == DECISION_RULE_ID_V1:
+        # v1 (rows written before v2 only): the REVIEW hint came before the
+        # risk-block check, so it could soften a risk BLOCK to REVIEW.
+        if hint == "REVIEW":
+            return "REVIEW"
+        if risk > t_block:
+            return "BLOCK"
+    else:
+        # v2 and v3: a risk BLOCK takes precedence over a REVIEW hint.
+        if risk > t_block:
+            return "BLOCK"
+        if hint == "REVIEW":
+            return "REVIEW"
     if risk > t_review:
         return "REVIEW"
     if flow > t_flow:
@@ -1395,6 +1444,14 @@ class AuditStorage:
         Rows written before decision replay (or by paths that don't record
         inputs) are counted in ``not_replayable``. ``valid`` is False if the
         chain fails or any row is looser or has a mismatched risk column.
+
+        Each row is replayed under the rule-table version it records
+        (``decision_replay.rule``), so rows written under an earlier version
+        don't show false mismatches. A row with a missing or unknown rule id
+        replays as BLOCK (fail closed), so unless it logged BLOCK it is
+        reported as looser. ``rules`` counts the checked rows per rule id.
+        A row recording an older rule id than an earlier row is listed in
+        ``rule_downgrades`` and makes ``valid`` False.
         """
         chain = self.verify_chain()
         if not chain.get("valid"):
@@ -1403,7 +1460,9 @@ class AuditStorage:
             "SELECT id, decision, risk_signal, metadata, hash_schema FROM audit_log "
             "ORDER BY timestamp ASC, rowid ASC"
         ).fetchall()
-        looser, recorded, risk_cols = [], [], []
+        looser, recorded, risk_cols, downgrades = [], [], [], []
+        rules: Dict[str, int] = {}
+        highest_rule: Optional[str] = None
         checked = not_replayable = 0
         for r in rows:
             try:
@@ -1416,10 +1475,22 @@ class AuditStorage:
                 not_replayable += 1
                 continue
             checked += 1
-            replayed = replay_decision(inputs, thresholds)
+            rec = md.get("decision_replay")
+            if not isinstance(rec, dict):
+                rec = {}
+            row_rule = rec.get("rule")
+            rule_key = row_rule if type(row_rule) is str else repr(row_rule)
+            rules[rule_key] = rules.get(rule_key, 0) + 1
+            order = _DECISION_RULE_ORDER.get(row_rule) if type(row_rule) is str else None
+            if order is not None:
+                if highest_rule is not None and order < _DECISION_RULE_ORDER[highest_rule]:
+                    downgrades.append({"id": r["id"], "rule": row_rule, "after": highest_rule})
+                elif highest_rule is None or order > _DECISION_RULE_ORDER[highest_rule]:
+                    highest_rule = row_rule
+            replayed = replay_decision(inputs, thresholds, row_rule)
             if _DECISION_RANK.get(r["decision"], -1) < _DECISION_RANK[replayed]:
-                looser.append({"id": r["id"], "logged": r["decision"], "rule_gives": replayed})
-            rec = md.get("decision_replay") or {}
+                looser.append({"id": r["id"], "logged": r["decision"], "rule_gives": replayed,
+                               "rule": rule_key})
             if rec.get("engine") != rec.get("replay"):
                 recorded.append({"id": r["id"], "engine": rec.get("engine"), "replay": rec.get("replay")})
             signed_risk = inputs.get("risk_signal")
@@ -1427,8 +1498,10 @@ class AuditStorage:
             if type(signed_risk) in (int, float) and (col is None or float(col) != float(signed_risk)):
                 risk_cols.append({"id": r["id"], "column": col, "signed": signed_risk})
         return {
-            "valid": not looser and not risk_cols,
+            "valid": not looser and not risk_cols and not downgrades,
             "rule": DECISION_RULE_ID,
+            "rules": rules,
+            "rule_downgrades": downgrades,
             "checked": checked,
             "not_replayable": not_replayable,
             "looser": looser,
@@ -2544,6 +2617,31 @@ class CertifiedGovernanceEngine:
             "actions_by_action": {},
         }
 
+    def _voucher_risk_ceiling(self) -> Any:
+        """The effective v3 voucher ceiling: the configured value capped at the
+        risk-block threshold (a voucher never overrides a risk BLOCK), or the
+        risk-block threshold when none is set. An invalid value is returned
+        as-is so the ceiling check and the replay fail closed."""
+        c = self.config.get("voucher_risk_ceiling")
+        block = self.config["risk_block_threshold"]
+        if c is None:
+            return block
+
+        def finite(x: Any) -> bool:
+            return type(x) in (int, float) and math.isfinite(x)
+
+        if finite(c) and finite(block):
+            return min(c, block)
+        return block if finite(c) else c
+
+    def _within_voucher_ceiling(self, risk_signal: Any) -> bool:
+        """True only when both the risk and the ceiling are finite numbers and
+        the risk is at or below the ceiling. Anything else fails closed."""
+        c = self._voucher_risk_ceiling()
+        ok = (type(c) in (int, float) and math.isfinite(c)
+              and type(risk_signal) in (int, float) and math.isfinite(risk_signal))
+        return ok and risk_signal <= c
+
     @staticmethod
     def _default_config() -> Dict[str, Any]:
         return {
@@ -2565,6 +2663,10 @@ class CertifiedGovernanceEngine:
             "risk_block_threshold": 0.8,
             "risk_review_threshold": 0.5,
             "integrity_block_threshold": 0.5,
+            # Hard ceiling for approval vouchers (rule table v3). None means
+            # the risk-block threshold: a voucher can override a REVIEW but
+            # never a risk BLOCK. A non-finite value blocks every voucher.
+            "voucher_risk_ceiling": None,
         }
 
     # ------------------------------------------------------------------
@@ -2638,10 +2740,15 @@ class CertifiedGovernanceEngine:
                 policy_hint = policy_result["decision_hint"]
                 policy_reasons = policy_result["reasons"]
 
-            # Signals
+            # Signals. On the voucher path the policy is still evaluated: its own
+            # verdict on this intent feeds the risk (so the v3 ceiling compares
+            # the real risk at use time), and a policy BLOCK beats the voucher.
+            risk_hint = policy_hint
+            if voucher_claims is not None:
+                risk_hint = self.policy_engine.evaluate(intent)["decision_hint"]
             anomaly_signal = self._calculate_anomaly_signal()
             risk_signal_result = self.signals.risk_signal(
-                verification_score=0.9 if policy_hint == "ALLOW" else 0.3,
+                verification_score=0.9 if risk_hint == "ALLOW" else 0.3,
                 anomaly_score=anomaly_signal["anomaly_signal"],
                 flow_utilization=flow_utilization,
             )
@@ -2720,6 +2827,13 @@ class CertifiedGovernanceEngine:
                         final_decision = "BLOCK"
                     elif integrity_signal > self.config["integrity_block_threshold"]:
                         final_decision = "BLOCK"
+                    elif risk_hint not in ("ALLOW", "REVIEW"):
+                        # BLOCK, or anything unrecognised (fail closed).
+                        final_decision = "BLOCK"
+                        policy_reasons = list(policy_reasons) + ["voucher_overridden:policy_block"]
+                    elif not self._within_voucher_ceiling(risk_signal):
+                        final_decision = "BLOCK"
+                        policy_reasons = list(policy_reasons) + ["voucher_risk_ceiling:exceeded"]
                     else:
                         final_decision = "ALLOW"
                 else:
@@ -2750,6 +2864,7 @@ class CertifiedGovernanceEngine:
                     "risk_block_threshold": _json_number(self.config["risk_block_threshold"]),
                     "risk_review_threshold": _json_number(self.config["risk_review_threshold"]),
                     "flow_review_utilization": DECISION_FLOW_REVIEW_UTILIZATION,
+                    "voucher_risk_ceiling": _json_number(self._voucher_risk_ceiling()),
                 }
                 decision_inputs = {
                     "audit_truncated": bool(audit_truncated),
@@ -2757,12 +2872,14 @@ class CertifiedGovernanceEngine:
                     "circuit_state": circuit_state,
                     "user_rate_exceeded": bool(user_rate_exceeded),
                     "integrity_signal": _json_number(integrity_signal),
-                    "policy_hint": policy_hint,
+                    # For a voucher, the policy's own verdict (v3 replays it).
+                    "policy_hint": risk_hint,
                     "risk_signal": _json_number(risk_signal),
                     "flow_utilization": _json_number(flow_utilization),
                 }
                 engine_decision = final_decision
-                replayed_decision = replay_decision(decision_inputs, decision_thresholds)
+                replayed_decision = replay_decision(decision_inputs, decision_thresholds,
+                                                    DECISION_RULE_ID)
                 final_decision = stricter_decision(engine_decision, replayed_decision)
                 if replayed_decision != engine_decision:
                     policy_reasons = list(policy_reasons) + [
@@ -2961,11 +3078,16 @@ class CertifiedGovernanceEngine:
             - If integrity_signal > threshold -> BLOCK
             - If user has exceeded their per-hour action cap -> BLOCK
             - If policy_hint == BLOCK -> BLOCK
-            - If policy_hint == REVIEW -> REVIEW
             - If risk_signal > risk_block_threshold -> BLOCK
+            - If policy_hint == REVIEW -> REVIEW
             - If risk_signal > risk_review_threshold -> REVIEW
             - If flow_utilization > 0.9 -> REVIEW
             - Else ALLOW
+
+        This is rule table v2 (DECISION_RULE_ID): a risk BLOCK takes
+        precedence over a REVIEW hint. Under v1 the REVIEW hint was checked
+        first and softened a risk BLOCK to REVIEW. Keep replay_decision in
+        step with this method.
         """
         cfg = self.config
 
@@ -2981,11 +3103,11 @@ class CertifiedGovernanceEngine:
         if policy_hint == "BLOCK":
             return "BLOCK"
 
-        if policy_hint == "REVIEW":
-            return "REVIEW"
-
         if risk_signal > cfg["risk_block_threshold"]:
             return "BLOCK"
+
+        if policy_hint == "REVIEW":
+            return "REVIEW"
 
         if risk_signal > cfg["risk_review_threshold"]:
             return "REVIEW"
