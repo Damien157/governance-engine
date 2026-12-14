@@ -83,6 +83,45 @@ def test_refuses_out_of_range_value():
 
 # ---------------------------------------------------------------- engine, honest path
 
+def _leaks_risk(obj, scaled_risk, path="bundle"):
+    """Structural leak check (a substring test on the JSON is flaky: the bundle
+    is ~50 KB of random hex, so "31000" turns up by chance about 1 run in 10).
+    Returns where the bundle carries an "opening" key, at any depth, or an
+    integer field equal to the scaled risk. bool is not a number here."""
+    found = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == "opening":
+                found.append(f"{path}.{k}")
+            found += _leaks_risk(v, scaled_risk, f"{path}.{k}")
+    elif isinstance(obj, (list, tuple)):
+        for i, v in enumerate(obj):
+            found += _leaks_risk(v, scaled_risk, f"{path}[{i}]")
+    elif isinstance(obj, int) and not isinstance(obj, bool) and obj == scaled_risk:
+        found.append(path)
+    return found
+
+
+def test_leak_check_catches_an_injected_opening_or_risk_field():
+    eng, resp, bundle = _honest_bundle(0.31)
+    assert _leaks_risk(json.loads(json.dumps(bundle)), 31000) == []
+    for where, key, value in [
+        (("commitment", "body"), "opening", {"r": 31000}),
+        (("attestation", "body"), "opening", "ab"),
+        (("attestation", "body", "proof"), "risk_scaled", 31000),
+        (("commitment", "body"), "note", [1, {"deep": 31000}]),
+    ]:
+        b = copy.deepcopy(bundle)
+        node = b
+        for part in where:
+            node = node[part]
+        node[key] = value
+        assert _leaks_risk(b, 31000), (where, key)
+    b = copy.deepcopy(bundle)
+    b["x"] = {"y": [{"opening": 1}]}
+    assert _leaks_risk(b, 31000) == ["bundle.x.y[0].opening"]
+
+
 def test_sync_proof_verifies_in_engine_and_standalone():
     async def go():
         eng = new_engine()
@@ -93,8 +132,7 @@ def test_sync_proof_verifies_in_engine_and_standalone():
         bundle = json.loads(json.dumps(eng.export_attestation_bundle(att)))  # over the wire
         out = vb(bundle, eng.crypto.verify)
         assert out["valid"] and out["threshold"] == 0.5
-        assert "opening" not in json.dumps(bundle)
-        assert "31000" not in json.dumps(bundle)  # the scaled risk never appears
+        assert _leaks_risk(bundle, 31000) == []  # no opening, and the scaled risk never appears
     run(go())
 
 
