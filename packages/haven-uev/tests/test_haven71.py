@@ -88,7 +88,9 @@ class H:
             "engine_thresholds": [{"integrity_block_threshold": c["integrity_block_threshold"],
                                    "risk_block_threshold": c["risk_block_threshold"],
                                    "risk_review_threshold": c["risk_review_threshold"],
-                                   "flow_review_utilization": 0.9}],
+                                   "flow_review_utilization": 0.9,
+                                   # rule v3 rows record the effective voucher ceiling (#90)
+                                   "voucher_risk_ceiling": self.stack.engine._voucher_risk_ceiling()}],
             "haven_ruleset_hashes": [example_ruleset().hash],
             "approver_roles": ["reviewer"],
         }
