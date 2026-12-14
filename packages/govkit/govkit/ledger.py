@@ -489,6 +489,7 @@ class ZKEnhancedGovernanceEngine(CertifiedGovernanceEngine):
         proof_claims: Optional[List[str]] = None,
         risk_threshold: Optional[float] = None,
         proof_mode: str = "background",
+        approval_voucher: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         proof_mode:
@@ -496,12 +497,21 @@ class ZKEnhancedGovernanceEngine(CertifiedGovernanceEngine):
               after. response["attestations"] = {"pending": [...]}.
           "sync": waits for the proofs (still computed off the event loop)
               and returns their ids. Use for scripts and tests.
+
+        approval_voucher is passed straight to the base engine, which owns
+        everything about it: verification, the v3 ceiling (capped at the risk
+        block threshold), a policy BLOCK beating the voucher, and single use.
+        govkit adds no voucher logic. A vouchered decision is committed like
+        any other, and a risk proof is made only when "risk <= threshold" is
+        true: an ALLOW the voucher forced above the threshold gets a
+        commitment but no proof (the claim is refused, never faked).
         """
         if proof_mode not in ("background", "sync"):
             raise ValueError(f"unknown proof_mode: {proof_mode!r}")
 
         response = await super().execute_governed_action(
-            intent, token, trace_id=trace_id, environment_id=environment_id
+            intent, token, trace_id=trace_id, environment_id=environment_id,
+            approval_voucher=approval_voucher,
         )
         result = response.get("result") or {}
         entry_id = result.get("entry_id")

@@ -43,7 +43,10 @@ class CertifiedGovernanceEngine:
         self.storage = _Storage()
         self.crypto = crypto if crypto is not None else CryptoEngine()
 
-    async def execute_governed_action(self, intent, token, trace_id=None, environment_id="default"):
+    async def execute_governed_action(self, intent, token, trace_id=None, environment_id="default",
+                                      approval_voucher=None):
+        if approval_voucher is not None:  # the stub has no voucher logic; never pretend to
+            raise NotImplementedError("stub engine: vouchers are tested against the real engine")
         risk = intent.get("risk")
         if not _valid_risk(risk):
             decision = "BLOCK"  # missing or malformed risk fails closed

@@ -110,6 +110,6 @@ jobs:
       - name: Install the engine's dependencies
         run: pip install -r ../../requirements.txt
       - name: Test (real engine)
-        run: pytest -q tests/test_govkit_real_engine.py
+        run: pytest -q tests/test_govkit_real_engine.py tests/test_govkit_voucher.py
       - name: Test (off-box anchoring)
         run: pytest -q tests/test_govkit_anchoring.py
