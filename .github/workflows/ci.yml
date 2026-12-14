@@ -106,7 +106,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
       - name: Test (unit, hardening, vectors, differential)
-        run: pytest -q tests/test_govkit.py tests/test_hardening.py tests/test_vectors.py tests/test_differential.py
+        run: pytest -q tests/test_govkit.py tests/test_hardening.py tests/test_vectors.py tests/test_differential.py tests/test_chain_checks.py tests/test_shared_connection.py
       - name: Install the engine's dependencies
         run: pip install -r ../../requirements.txt
       - name: Test (real engine)
