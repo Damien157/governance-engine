@@ -319,7 +319,7 @@ def replay_engine_rule(inputs: Dict[str, Any], t: Dict[str, Any], rule: Any = RU
     version the row records (governance-rule-table/v1, /v2 or /v3). v2 checks
     risk > block before the REVIEW hint; v1 checked the hint first. v3 adds a
     hard ceiling: a voucher with a policy BLOCK hint, or with risk over
-    voucher_risk_ceiling, gives BLOCK.
+    min(voucher_risk_ceiling, risk_block_threshold), gives BLOCK.
     Invalid inputs or an unknown rule id give BLOCK."""
     def flag(k: str) -> bool:
         v = inputs.get(k)
@@ -353,7 +353,9 @@ def replay_engine_rule(inputs: Dict[str, Any], t: Dict[str, Any], rule: Any = RU
     except ValueError:
         return "BLOCK"
     if voucher:
-        if rule == RULE_V3 and (hint == "BLOCK" or (t_ceiling is not None and risk > t_ceiling)):
+        # The ceiling never rises above the risk-block threshold.
+        if rule == RULE_V3 and (hint == "BLOCK"
+                                or (t_ceiling is not None and risk > min(t_ceiling, t_block))):
             return "BLOCK"
         return "ALLOW"
     if hint == "BLOCK":

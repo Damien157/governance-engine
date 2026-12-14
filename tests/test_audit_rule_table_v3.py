@@ -75,12 +75,21 @@ def test_v3_voucher_with_invalid_risk_blocks(risk):
     assert cg.replay_decision(vin(risk_signal=risk), T, V3) == "BLOCK"
 
 
-def test_v3_ceiling_can_be_set_above_the_block_line():
+def test_v3_ceiling_above_the_block_line_is_capped_at_it():
+    """A voucher never overrides a risk BLOCK: a recorded ceiling above the
+    risk-block threshold replays as if it were the threshold."""
     th = dict(T, voucher_risk_ceiling=0.9)
-    assert cg.replay_decision(vin(risk_signal=0.85), th, V3) == "ALLOW"
+    assert cg.replay_decision(vin(risk_signal=0.8), th, V3) == "ALLOW"
+    assert cg.replay_decision(vin(risk_signal=0.85), th, V3) == "BLOCK"
     assert cg.replay_decision(vin(risk_signal=0.95), th, V3) == "BLOCK"
     # Without a voucher the block line is unchanged.
     assert cg.replay_decision(vin(voucher=False, risk_signal=0.85), th, V3) == "BLOCK"
+
+
+def test_v3_ceiling_below_the_block_line_is_honoured():
+    th = dict(T, voucher_risk_ceiling=0.6)
+    assert cg.replay_decision(vin(risk_signal=0.6), th, V3) == "ALLOW"
+    assert cg.replay_decision(vin(risk_signal=0.65), th, V3) == "BLOCK"
 
 
 def test_hard_gates_still_come_first_under_v3():
@@ -106,6 +115,39 @@ def test_default_ceiling_is_the_block_threshold(eng):
     assert eng.config["voucher_risk_ceiling"] is None
     assert eng._voucher_risk_ceiling() == 0.8
     assert eng._within_voucher_ceiling(0.8) and not eng._within_voucher_ceiling(0.81)
+
+
+@pytest.mark.parametrize("configured,effective", [(0.9, 0.8), (1.0, 0.8), (5, 0.8), (0.8, 0.8),
+                                                  (0.6, 0.6), (0, 0)])
+def test_engine_ceiling_is_capped_at_the_block_threshold(eng, configured, effective):
+    eng.config["voucher_risk_ceiling"] = configured
+    assert eng._voucher_risk_ceiling() == effective
+    assert eng._within_voucher_ceiling(effective)
+    assert not eng._within_voucher_ceiling(effective + 0.01)
+    assert not eng._within_voucher_ceiling(0.85)
+
+
+@pytest.mark.parametrize("block", [float("nan"), "0.8", None])
+def test_invalid_block_threshold_blocks_every_voucher(eng, block):
+    eng.config["risk_block_threshold"] = block
+    for c in (None, 0.5):
+        eng.config["voucher_risk_ceiling"] = c
+        assert not eng._within_voucher_ceiling(0.0)
+
+
+def test_voucher_with_ceiling_configured_above_block_is_blocked_end_to_end(eng):
+    eng.config["voucher_risk_ceiling"] = 0.95
+    token = eng.security.generate_token("agent", "operator")
+    review = _run(eng, token)
+    voucher = eng.resolve_review(review["entry_id"], "auditor", True)["approval_voucher"]
+    eng.signals.risk_signal = lambda **kw: {"risk_signal": 0.9, "qualitative_level": "test"}
+    res = _run(eng, token, approval_voucher=voucher)
+    assert res["decision"] == "BLOCK"
+    _, md, reasons = _row(eng, res["entry_id"])
+    assert "voucher_risk_ceiling:exceeded" in reasons
+    assert md["decision_thresholds"]["voucher_risk_ceiling"] == 0.8
+    assert not any(p.startswith("decision_replay_mismatch") for p in reasons)
+    assert _blacklisted(eng) == 0
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), "0.9", True])
@@ -255,3 +297,45 @@ def test_policy_turned_block_after_review_beats_the_voucher(eng):
     out = eng.storage.replay_decisions()
     assert out["valid"] and out["looser"] == [] and out["recorded_mismatches"] == []
 
+
+@pytest.mark.parametrize("verdict", ["bogus", None, "block", ""])
+def test_unrecognised_policy_verdict_on_the_voucher_path_blocks(eng, verdict):
+    token = eng.security.generate_token("agent", "operator")
+    review = _run(eng, token)
+    voucher = eng.resolve_review(review["entry_id"], "auditor", True)["approval_voucher"]
+    eng.policy_engine.evaluate = lambda intent: {"decision_hint": verdict, "reasons": ["odd"]}
+    res = _run(eng, token, approval_voucher=voucher)
+    assert res["decision"] == "BLOCK"
+    _, _, reasons = _row(eng, res["entry_id"])
+    assert "voucher_overridden:policy_block" in reasons
+    assert _blacklisted(eng) == 0
+
+
+def test_policy_error_on_the_voucher_path_fails_closed(eng):
+    token = eng.security.generate_token("agent", "operator")
+    review = _run(eng, token)
+    voucher = eng.resolve_review(review["entry_id"], "auditor", True)["approval_voucher"]
+
+    def boom(intent):
+        raise RuntimeError("policy engine down")
+    eng.policy_engine.evaluate = boom
+    n_rows = eng.storage.conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0]
+    out = asyncio.run(eng.execute_governed_action(INTENT, token, approval_voucher=voucher))
+    # The engine's error path: no decision, nothing allowed or executed.
+    assert out["status"] == "error" and "result" not in out
+    assert eng.storage.conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0] == n_rows
+    assert _blacklisted(eng) == 0                       # voucher not used up
+
+
+def test_review_verdict_with_voucher_under_the_ceiling_is_allowed(eng):
+    token = eng.security.generate_token("agent", "operator")
+    review = _run(eng, token)
+    voucher = eng.resolve_review(review["entry_id"], "auditor", True)["approval_voucher"]
+    eng.policy_engine.evaluate = lambda intent: {"decision_hint": "REVIEW", "reasons": ["r"]}
+    eng.signals.risk_signal = lambda **kw: {"risk_signal": 0.5, "qualitative_level": "test"}
+    res = _run(eng, token, approval_voucher=voucher)
+    assert res["decision"] == "ALLOW"
+    _, md, reasons = _row(eng, res["entry_id"])
+    assert md["decision_inputs"]["policy_hint"] == "REVIEW"
+    assert md["decision_replay"] == {"rule": V3, "engine": "ALLOW", "replay": "ALLOW"}
+    assert _blacklisted(eng) == 1

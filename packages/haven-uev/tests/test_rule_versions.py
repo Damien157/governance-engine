@@ -73,6 +73,12 @@ def test_v3_missing_or_invalid_ceiling_blocks(bad):
     assert replay_engine_rule(inputs(voucher=True), t, V3) == "BLOCK"
 
 
+def test_v3_ceiling_above_the_block_line_is_capped_at_it():
+    t = dict(T, voucher_risk_ceiling=0.9)
+    assert replay_engine_rule(inputs(voucher=True, risk_signal=0.8), t, V3) == "ALLOW"
+    assert replay_engine_rule(inputs(voucher=True, risk_signal=0.85), t, V3) == "BLOCK"
+
+
 def test_v3_matches_v2_without_a_voucher():
     for hint in ("ALLOW", "REVIEW", "BLOCK"):
         for risk in (0.0, 0.5, 0.6, 0.8, 0.81, 1.0):

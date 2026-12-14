@@ -207,9 +207,11 @@ def _audit_hash_body(row: Dict[str, Any], schema: Any) -> bytes:
 #       A risk BLOCK takes precedence over a REVIEW hint.
 #   v3: as v2, plus two limits on approval vouchers, checked at use time: a
 #       policy BLOCK on the intent beats the voucher, and so does a risk over
-#       voucher_risk_ceiling (default: the risk-block threshold). A voucher
-#       overrides a REVIEW, never a BLOCK. For vouchered rows, policy_hint
-#       records the policy's own verdict. New decisions use v3.
+#       voucher_risk_ceiling (default: the risk-block threshold). The ceiling
+#       can be set lower than the risk-block threshold, never higher: the
+#       effective ceiling is min(voucher_risk_ceiling, risk_block_threshold).
+#       A voucher overrides a REVIEW, never a BLOCK. For vouchered rows,
+#       policy_hint records the policy's own verdict. New decisions use v3.
 
 DECISION_RULE_ID_V1 = "governance-rule-table/v1"
 DECISION_RULE_ID_V2 = "governance-rule-table/v2"
@@ -289,10 +291,11 @@ def replay_decision(inputs: Dict[str, Any], thresholds: Dict[str, Any],
         return "BLOCK"
     if voucher:
         # v3: a policy BLOCK, or risk over the hard ceiling, beats the voucher.
+        # The ceiling never rises above the risk-block threshold.
         if rule_id == DECISION_RULE_ID_V3:
             if hint == "BLOCK":
                 return "BLOCK"
-            if t_ceiling is not None and risk > t_ceiling:
+            if t_ceiling is not None and risk > min(t_ceiling, t_block):
                 return "BLOCK"
         return "ALLOW"
     if hint == "BLOCK":
@@ -2615,10 +2618,21 @@ class CertifiedGovernanceEngine:
         }
 
     def _voucher_risk_ceiling(self) -> Any:
-        """The v3 voucher ceiling: the configured value, or the risk-block
-        threshold when none is set."""
+        """The effective v3 voucher ceiling: the configured value capped at the
+        risk-block threshold (a voucher never overrides a risk BLOCK), or the
+        risk-block threshold when none is set. An invalid value is returned
+        as-is so the ceiling check and the replay fail closed."""
         c = self.config.get("voucher_risk_ceiling")
-        return self.config["risk_block_threshold"] if c is None else c
+        block = self.config["risk_block_threshold"]
+        if c is None:
+            return block
+
+        def finite(x: Any) -> bool:
+            return type(x) in (int, float) and math.isfinite(x)
+
+        if finite(c) and finite(block):
+            return min(c, block)
+        return block if finite(c) else c
 
     def _within_voucher_ceiling(self, risk_signal: Any) -> bool:
         """True only when both the risk and the ceiling are finite numbers and
@@ -2813,7 +2827,8 @@ class CertifiedGovernanceEngine:
                         final_decision = "BLOCK"
                     elif integrity_signal > self.config["integrity_block_threshold"]:
                         final_decision = "BLOCK"
-                    elif risk_hint == "BLOCK":
+                    elif risk_hint not in ("ALLOW", "REVIEW"):
+                        # BLOCK, or anything unrecognised (fail closed).
                         final_decision = "BLOCK"
                         policy_reasons = list(policy_reasons) + ["voucher_overridden:policy_block"]
                     elif not self._within_voucher_ceiling(risk_signal):
