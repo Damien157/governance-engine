@@ -59,7 +59,6 @@ def _flip_hex(s: str) -> str:
     (lambda r: r.__setitem__("signedEntryTimestamp", base64.b64encode(b"x" * 70).decode()),
      "set_bad_signature"),
     (lambda r: r.pop("uuid"), "receipt_malformed"),
-    (lambda r: r.__setitem__("extra", 1), "receipt_malformed"),
     (lambda r: r.__setitem__("body", "!!"), "entry_unreadable"),
 ])
 def test_tampered_real_receipt_is_rejected(live, mutate, expect):

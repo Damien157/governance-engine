@@ -131,10 +131,14 @@ def verify_receipt(receipt: Any, *, anchor_key: ec.EllipticCurvePublicKey,
                    rekor_key: ec.EllipticCurvePublicKey,
                    expected_head: Optional[str]) -> List[str]:
     """Problems with one receipt; empty means it verifies."""
-    if not isinstance(receipt, dict) or set(receipt) != set(RECEIPT_FIELDS):
+    # Every required field must be present; unknown fields are ignored (as
+    # governed_stack.rekor_anchor does). Nothing is read from an unknown field,
+    # and the signed ones (body, integratedTime, logID, logIndex under the SET,
+    # the proof under the checkpoint) are each verified below.
+    if not isinstance(receipt, dict) or not set(RECEIPT_FIELDS) <= set(receipt):
         return ["receipt_malformed"]
     p = receipt.get("inclusionProof")
-    if not isinstance(p, dict) or set(p) != set(PROOF_FIELDS):
+    if not isinstance(p, dict) or not set(PROOF_FIELDS) <= set(p):
         return ["receipt_malformed"]
     problems: List[str] = []
     try:
