@@ -209,6 +209,10 @@ def _audit_hash_body(row: Dict[str, Any], schema: Any) -> bytes:
 DECISION_RULE_ID_V1 = "governance-rule-table/v1"
 DECISION_RULE_ID_V2 = "governance-rule-table/v2"
 DECISION_RULE_IDS = (DECISION_RULE_ID_V1, DECISION_RULE_ID_V2)
+# Rule versions only move forward along the log: once a row records v2, a
+# later row recording v1 means an old engine (or a rollback) is still writing
+# softer decisions, and the audit reports it as a downgrade.
+_DECISION_RULE_ORDER = {DECISION_RULE_ID_V1: 1, DECISION_RULE_ID_V2: 2}
 DECISION_RULE_ID = DECISION_RULE_ID_V2
 DECISION_FLOW_REVIEW_UTILIZATION = 0.9
 _DECISION_RANK = {"ALLOW": 0, "REVIEW": 1, "BLOCK": 2}
@@ -1428,6 +1432,8 @@ class AuditStorage:
         don't show false mismatches. A row with a missing or unknown rule id
         replays as BLOCK (fail closed), so unless it logged BLOCK it is
         reported as looser. ``rules`` counts the checked rows per rule id.
+        A row recording an older rule id than an earlier row is listed in
+        ``rule_downgrades`` and makes ``valid`` False.
         """
         chain = self.verify_chain()
         if not chain.get("valid"):
@@ -1436,8 +1442,9 @@ class AuditStorage:
             "SELECT id, decision, risk_signal, metadata, hash_schema FROM audit_log "
             "ORDER BY timestamp ASC, rowid ASC"
         ).fetchall()
-        looser, recorded, risk_cols = [], [], []
+        looser, recorded, risk_cols, downgrades = [], [], [], []
         rules: Dict[str, int] = {}
+        highest_rule: Optional[str] = None
         checked = not_replayable = 0
         for r in rows:
             try:
@@ -1456,6 +1463,12 @@ class AuditStorage:
             row_rule = rec.get("rule")
             rule_key = row_rule if type(row_rule) is str else repr(row_rule)
             rules[rule_key] = rules.get(rule_key, 0) + 1
+            order = _DECISION_RULE_ORDER.get(row_rule) if type(row_rule) is str else None
+            if order is not None:
+                if highest_rule is not None and order < _DECISION_RULE_ORDER[highest_rule]:
+                    downgrades.append({"id": r["id"], "rule": row_rule, "after": highest_rule})
+                elif highest_rule is None or order > _DECISION_RULE_ORDER[highest_rule]:
+                    highest_rule = row_rule
             replayed = replay_decision(inputs, thresholds, row_rule)
             if _DECISION_RANK.get(r["decision"], -1) < _DECISION_RANK[replayed]:
                 looser.append({"id": r["id"], "logged": r["decision"], "rule_gives": replayed,
@@ -1467,9 +1480,10 @@ class AuditStorage:
             if type(signed_risk) in (int, float) and (col is None or float(col) != float(signed_risk)):
                 risk_cols.append({"id": r["id"], "column": col, "signed": signed_risk})
         return {
-            "valid": not looser and not risk_cols,
+            "valid": not looser and not risk_cols and not downgrades,
             "rule": DECISION_RULE_ID,
             "rules": rules,
+            "rule_downgrades": downgrades,
             "checked": checked,
             "not_replayable": not_replayable,
             "looser": looser,

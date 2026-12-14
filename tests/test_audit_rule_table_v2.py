@@ -312,3 +312,29 @@ def test_hais_reference_decide_matches_v2(hint, risk, expected):
         user_rate_exceeded=False, user_id="u", role="r", intent={})
     assert got == expected
     assert got == cg.replay_decision(inputs(policy_hint=hint, risk_signal=risk), THRESHOLDS, V2)
+
+
+# ============================================================================
+# Rule versions only move forward along the log
+# ============================================================================
+
+def test_v1_row_after_a_v2_row_is_a_downgrade(eng):
+    """An old engine (or a rollback) still writing v1 rows after v2 rows exist:
+    its softened REVIEW would replay cleanly under v1, so the audit must flag
+    the downgrade itself."""
+    res = run(eng, "REVIEW", 0.95)
+    assert res["decision"] == "BLOCK"
+    late = write_row(eng, "REVIEW", V1, policy_hint="REVIEW", risk_signal=0.95)
+    out = eng.storage.replay_decisions()
+    assert out["valid"] is False
+    assert out["looser"] == []
+    assert out["rule_downgrades"] == [{"id": late, "rule": V1, "after": V2}]
+
+
+def test_upgrade_v1_then_v2_has_no_downgrade(eng):
+    write_row(eng, "BLOCK", V1, risk_signal=0.95)
+    run(eng, "ALLOW", 0.1)
+    write_row(eng, "BLOCK", V2, risk_signal=0.95)
+    out = eng.storage.replay_decisions()
+    assert out["valid"], out
+    assert out["rule_downgrades"] == []

@@ -366,3 +366,40 @@ def test_bad_keys_are_refused(world: World):
 def test_bad_trust_settings_are_refused(world: World, over):
     with pytest.raises(TrustInputError):
         world.trust(**over)
+
+
+# --- UEV-05 rule-version downgrade --------------------------------------------
+
+def _with_rule(w: World, entry_key: str, rule: str):
+    md = dict(w.row(w.ids[entry_key])["metadata"])
+    md["decision_replay"] = dict(md["decision_replay"], rule=rule)
+    return md
+
+
+def test_v1_row_after_v2_rows_is_a_rule_downgrade(tmp_path):
+    """An old engine (or a rollback) still writing v1 rows after v2 rows exist
+    would get its softer decisions replayed under v1. It must fail instead."""
+    def bad(w: World):
+        r = w.row(w.ids["block"])
+        w.log(r["intent"], "BLOCK", _with_rule(w, "block", "governance-rule-table/v1"))
+    w = build(tmp_path, bad)
+    _, c = w.assess()
+    assert c["UEV-05"]["status"] == "FAIL"
+    assert "RULE_DOWNGRADE" in _codes(c, "UEV-05")
+
+
+def test_v1_rows_before_v2_rows_are_not_a_downgrade(tmp_path, monkeypatch):
+    """The normal upgrade: rows written under v1, then rows under v2."""
+    w = build(tmp_path, evidence=False)
+    blocked = {"action": "shell", "command": "rm -rf /"}
+    monkeypatch.setattr(cg, "DECISION_RULE_ID", "governance-rule-table/v1")
+    first = w.engine_run(blocked)
+    monkeypatch.undo()
+    second = w.engine_run(blocked)
+    rules = [w.row(e["entry_id"])["metadata"]["decision_replay"]["rule"] for e in (first, second)]
+    assert rules == ["governance-rule-table/v1", "governance-rule-table/v2"]
+    w.publish_anchor()
+    _, c = w.assess()
+    assert "RULE_DOWNGRADE" not in _codes(c, "UEV-05")
+    assert c["UEV-05"]["status"] == "PASS", c["UEV-05"]
+    w.eng.storage.close()

@@ -306,6 +306,7 @@ _RANK = {"ALLOW": 0, "REVIEW": 1, "BLOCK": 2}
 RULE_V1 = "governance-rule-table/v1"
 RULE_V2 = "governance-rule-table/v2"
 KNOWN_RULES = (RULE_V1, RULE_V2)
+_RULE_ORDER = {RULE_V1: 1, RULE_V2: 2}
 
 
 # ---------------------------------------------------------------------------
@@ -366,6 +367,7 @@ def check_decision_replay(ev: Evidence) -> CheckResult:
     res = CheckResult("UEV-05", "Decision replay")
     counts = {"engine": 0, "resolution": 0, "other": 0}
     unreplayable_allows: List[str] = []
+    highest_rule: Any = None
     for row in ev.rows:
         k = kind_of(row)
         counts[k] += 1
@@ -377,6 +379,12 @@ def check_decision_replay(ev: Evidence) -> CheckResult:
             md = row.md()
             rec = md.get("decision_replay")
             rule = rec.get("rule") if isinstance(rec, dict) else None
+            order = _RULE_ORDER.get(rule) if type(rule) is str else None
+            if order is not None:
+                if highest_rule is not None and order < _RULE_ORDER[highest_rule]:
+                    res.fail("RULE_DOWNGRADE", entry_id=row.id, rule=rule, after=highest_rule)
+                elif highest_rule is None or order > _RULE_ORDER[highest_rule]:
+                    highest_rule = rule
             expected = replay_engine_rule(md["decision_inputs"], md["decision_thresholds"], rule)
             if md["decision_inputs"].get("voucher") is True and not md.get("approval_voucher_entry_id"):
                 res.fail("VOUCHER_WITHOUT_APPROVAL", entry_id=row.id)
@@ -393,7 +401,7 @@ def check_decision_replay(ev: Evidence) -> CheckResult:
         res.indeterminate("evidence contains no audit rows")
     res.stats["rows_by_kind"] = counts
     res.notes.append("Engine rows: rule table re-implemented from the documented order, under "
-                     "the rule version each row records (v1 or v2; unknown or missing gives BLOCK). Rows "
+                     "the rule version each row records (v1 or v2; unknown or missing gives BLOCK; a v1 row after a v2 row fails as RULE_DOWNGRADE). Rows "
                      "written by other components (e.g. the haven-core gate of #71) are not "
                      "replayed yet; an ALLOW among them makes this check INDETERMINATE.")
     res.notes.append("Stability-verdict replay needs the raw telemetry measurements, which are not "
