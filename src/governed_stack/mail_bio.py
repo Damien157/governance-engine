@@ -354,6 +354,20 @@ def mail_bio_check(
         names = [n for n in (display_names or []) if isinstance(n, str) and n.strip()]
         fields: List[tuple] = [("subject", subject), ("body", body)]
         fields += [("attachment", t) for t in texts]
+        # Secrets and payment data never leave in a mail (mail_secrets.py).
+        # BLOCK, before the bio judge; reasons name the kind, never the value.
+        from .mail_secrets import scan_secrets
+
+        secret_kinds = scan_secrets(t for _, t in fields)
+        if secret_kinds:
+            return {
+                "decision": "BLOCK",
+                "reasons": [f"{reason_prefix}:secret:{k}" for k in secret_kinds],
+                "error_code": "GOV_POLICY_BLOCK",
+                "seal": "secret_scan",
+                "scorer": judge.scorer_id,
+                "bio_semantic": None,
+            }
         for where, text in fields:
             probe = _maybe_json_dict(text)
             if probe is not None and SidecarService._bio_shaped_probe(probe):
