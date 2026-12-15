@@ -30,6 +30,7 @@ from .decision_norm import canonical_decision, denial, is_review
 from .mail_bio import (
     SCANNED_DIGEST_KEY,
     Attachment,
+    assert_scanned_content,
     fail_closed_review,
     mail_bio_check_async,
     record_mail_bio_denial,
@@ -58,6 +59,14 @@ Attachments = Optional[Union[Attachment, Iterable[Attachment]]]
 MAIL_BIO_REASON_PREFIX = "mail"
 REASON_BIO_AUDIT_FAILED = "mail:bio_audit_write_failed"
 REASON_GOVERN_FLOOR_BLOCK = "mail:govern_floor_block"
+
+
+RECEIPT_ACTION = "mail_sent_receipt"
+RECEIPT_RESULT = "governed_mail:sent"
+
+
+class ReceiptRefused(PermissionError):
+    """A send receipt could not be recorded: no valid, unused ALLOW behind it."""
 
 
 class SendBlocked(PermissionError):
@@ -402,5 +411,86 @@ class GovernedMail:
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             return pool.submit(asyncio.run, _run()).result()
 
+    def record_sent(
+        self,
+        result: Dict[str, Any],
+        *,
+        provider: str,
+        message_id: str,
+        thread_id: Optional[str] = None,
+    ) -> str:
+        """Link a send that happened to the ALLOW that permitted it; return the row id.
 
-__all__ = ["GovernedMail", "SendBlocked", "intent_for_scan"]
+        Call after the provider accepted the message, with the exact ``result``
+        the send was built from and the provider's message id. Writes one
+        signed audit row (action ``mail_sent_receipt``) carrying the approval's
+        entry id, the scanned-content digest, the provider message id and the
+        recipient count; never subject, body or addresses.
+
+        Refuses (``ReceiptRefused``) unless: ``result`` is an ALLOW with an
+        entry id; its content still matches what was scanned
+        (``assert_scanned_content``); that entry is in the audit log as an
+        ALLOW; and no receipt already names it (one send per approval).
+        ``message_id`` and ``provider`` must be non-empty strings.
+
+        An identical message checked again inside the engine's decision-cache
+        window gets the same ALLOW row back, so it cannot get a second
+        receipt: one approval covers one send. Known limit: the duplicate
+        check and the write are not one transaction, so two concurrent
+        receipts for one approval can both land; the auditor sees both.
+        """
+        if not isinstance(result, dict) or result.get("decision") != "ALLOW" or not result.get("ok"):
+            raise ReceiptRefused("receipt needs an ALLOW result")
+        approval = result.get("entry_id")
+        if not isinstance(approval, str) or not approval:
+            raise ReceiptRefused("ALLOW result has no audit entry id")
+        for name, value in (("provider", provider), ("message_id", message_id)):
+            if not isinstance(value, str) or not value.strip():
+                raise ReceiptRefused(f"{name} must be a non-empty string")
+        if thread_id is not None and not isinstance(thread_id, str):
+            raise ReceiptRefused("thread_id must be a string")
+        try:
+            assert_scanned_content(result)
+        except Exception as exc:
+            raise ReceiptRefused("sent content differs from the scanned content") from exc
+        storage = getattr(getattr(self.stack, "engine", None), "storage", None)
+        conn = getattr(storage, "conn", None)
+        log = getattr(storage, "log_decision", None)
+        if conn is None or not callable(log):
+            raise ReceiptRefused("audit storage unavailable")
+        row = conn.execute("SELECT decision FROM audit_log WHERE id = ?", (approval,)).fetchone()
+        if row is None or row[0] != "ALLOW":
+            raise ReceiptRefused("approval entry is not an ALLOW in the audit log")
+        dup = conn.execute(
+            "SELECT 1 FROM audit_log WHERE result = ? "
+            "AND json_extract(metadata, '$.approval_entry_id') = ? LIMIT 1",
+            (RECEIPT_RESULT, approval),
+        ).fetchone()
+        if dup is not None:
+            raise ReceiptRefused("approval already has a send receipt")
+        recipients = len(result.get("to") or []) + len(result.get("cc") or [])
+        meta: Dict[str, Any] = {
+            "channel": "mail",
+            "approval_entry_id": approval,
+            "provider": provider,
+            "message_id": message_id,
+            "thread_id": thread_id,
+            SCANNED_DIGEST_KEY: result.get(SCANNED_DIGEST_KEY),
+            "recipient_count": recipients,
+        }
+        new_id = log(
+            intent={"action": RECEIPT_ACTION, "channel": "mail",
+                    "approval_entry_id": approval, "message_id": message_id},
+            decision="ALLOW",
+            result=RECEIPT_RESULT,
+            verification_score=1.0,
+            risk_signal=0.0,
+            anomaly_signal=0.0,
+            policy_reasons=["mail:sent_receipt"],
+            metadata=meta,
+            enqueue_review=False,
+        )
+        return str(new_id)
+
+
+__all__ = ["GovernedMail", "ReceiptRefused", "SendBlocked", "intent_for_scan"]
