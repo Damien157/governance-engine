@@ -397,7 +397,7 @@ def test_v1_rows_before_v3_rows_are_not_a_downgrade(tmp_path, monkeypatch):
     monkeypatch.undo()
     second = w.engine_run(blocked)
     rules = [w.row(e["entry_id"])["metadata"]["decision_replay"]["rule"] for e in (first, second)]
-    assert rules == ["governance-rule-table/v1", "governance-rule-table/v3"]
+    assert rules == ["governance-rule-table/v1", "governance-rule-table/v4"]
     w.publish_anchor()
     _, c = w.assess()
     assert "RULE_DOWNGRADE" not in _codes(c, "UEV-05")
@@ -411,10 +411,46 @@ def test_voucher_allow_over_the_v3_ceiling_is_looser(tmp_path):
     def bad(w: World):
         r = w.row(w.ids["allow1"])
         md = dict(r["metadata"])
-        assert md["decision_replay"]["rule"] == "governance-rule-table/v3"
+        assert md["decision_replay"]["rule"] == "governance-rule-table/v4"
         ceiling = md["decision_thresholds"]["voucher_risk_ceiling"]
         md["decision_inputs"] = dict(md["decision_inputs"], risk_signal=min(1.0, ceiling + 0.005))
         w.log(r["intent"], "ALLOW", md)
     w = build(tmp_path, bad)
     _, c = w.assess()
     assert "DECISION_LOOSER_THAN_RULE" in _codes(c, "UEV-05")
+
+
+# --- UEV-05 rule table v4: exposure budgets -------------------------------------
+
+def _budget_rows(w: World, used_last: float, decision_last: str):
+    """Two ALLOW rows using 0.004 each of a 0.01 budget, then a third row
+    recording ``used_last`` (0.008 is honest) and ``decision_last``. Risk
+    0.004 stays under the world's 0.01 review threshold, so only the budget
+    can tighten these rows."""
+    base = dict(w.row(w.ids["allow1"])["metadata"])
+    ws = time.time() - 3600
+    for used, decision in ((0.0, "ALLOW"), (0.004, "ALLOW"), (used_last, decision_last)):
+        exp = {"key": "agent-x", "window_start": ws, "used": used, "limit": 0.01, "on_exceed": "BLOCK"}
+        inputs = dict(base["decision_inputs"], risk_signal=0.004, exposure=exp, voucher=False,
+                      policy_hint="ALLOW")
+        md = dict(base, decision_inputs=inputs,
+                  decision_replay={"rule": "governance-rule-table/v4", "engine": decision, "replay": decision})
+        md.pop("approval_voucher_entry_id", None)
+        w.log({"action": "pay"}, decision, md)
+
+
+def test_honest_budget_rows_pass(tmp_path):
+    w = build(tmp_path, lambda w: _budget_rows(w, used_last=0.008, decision_last="BLOCK"))
+    _, c = w.assess()
+    assert "DECISION_LOOSER_THAN_RULE" not in _codes(c, "UEV-05")
+    assert not c["UEV-05"]["stats"].get("exposure_mismatch_ids")
+
+
+def test_budget_undercount_is_caught_by_recomputation(tmp_path):
+    """The third row claims used=0.0 and ALLOW; the signed log shows 0.008
+    used, so 0.008 + 0.004 > 0.01 and the rule gives BLOCK."""
+    w = build(tmp_path, lambda w: _budget_rows(w, used_last=0.0, decision_last="ALLOW"))
+    _, c = w.assess()
+    assert c["UEV-05"]["status"] == "FAIL"
+    assert "DECISION_LOOSER_THAN_RULE" in _codes(c, "UEV-05")
+    assert c["UEV-05"]["stats"].get("exposure_mismatch_ids")

@@ -23,6 +23,7 @@ import pytest
 V1 = "governance-rule-table/v1"
 V2 = "governance-rule-table/v2"
 V3 = "governance-rule-table/v3"
+V4 = "governance-rule-table/v4"  # current: v3 + exposure budgets
 T = {
     "integrity_block_threshold": 0.5,
     "risk_block_threshold": 0.8,
@@ -208,7 +209,7 @@ def test_voucher_over_the_ceiling_is_blocked_and_not_consumed(eng):
     assert "voucher_risk_ceiling:exceeded" in reasons
     assert md["decision_inputs"]["voucher"] is True
     assert md["decision_thresholds"]["voucher_risk_ceiling"] == 0.8
-    assert md["decision_replay"] == {"rule": V3, "engine": "BLOCK", "replay": "BLOCK"}
+    assert md["decision_replay"] == {"rule": V4, "engine": "BLOCK", "replay": "BLOCK"}
     assert _blacklisted(eng) == 0                       # not used up
 
     eng.signals.risk_signal = real                      # risk back under the ceiling
@@ -259,7 +260,7 @@ def test_v3_row_records_the_ceiling(eng):
     r = _run(eng, token)
     _, md, _ = _row(eng, r["entry_id"])
     assert md["decision_thresholds"]["voucher_risk_ceiling"] == 0.8
-    assert md["decision_replay"]["rule"] == V3
+    assert md["decision_replay"]["rule"] == V4
 
 
 
@@ -289,7 +290,7 @@ def test_policy_turned_block_after_review_beats_the_voucher(eng):
     decision, md, reasons = _row(eng, blocked["entry_id"])
     assert decision == "BLOCK" and "voucher_overridden:policy_block" in reasons
     assert md["decision_inputs"]["policy_hint"] == "BLOCK"     # the policy's own verdict
-    assert md["decision_replay"] == {"rule": V3, "engine": "BLOCK", "replay": "BLOCK"}
+    assert md["decision_replay"] == {"rule": V4, "engine": "BLOCK", "replay": "BLOCK"}
     assert _blacklisted(eng) == 0
 
     eng.policy_engine.evaluate = real
@@ -337,5 +338,5 @@ def test_review_verdict_with_voucher_under_the_ceiling_is_allowed(eng):
     assert res["decision"] == "ALLOW"
     _, md, reasons = _row(eng, res["entry_id"])
     assert md["decision_inputs"]["policy_hint"] == "REVIEW"
-    assert md["decision_replay"] == {"rule": V3, "engine": "ALLOW", "replay": "ALLOW"}
+    assert md["decision_replay"] == {"rule": V4, "engine": "ALLOW", "replay": "ALLOW"}
     assert _blacklisted(eng) == 1
