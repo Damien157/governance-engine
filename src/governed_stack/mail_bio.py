@@ -74,6 +74,16 @@ class AttachmentNotScannable(TypeError):
     """An attachment carried no text the bio check can read."""
 
 
+class AttachmentTooLarge(AttachmentNotScannable):
+    """An attachment is over the scan limit. Still unscannable (REVIEW); the
+    distinct type lets the result say why and what the sender can do."""
+
+
+# What a sender can do about an attachment over the scan limit. Returned on
+# the REVIEW as ``remedy``; the decision itself stays REVIEW (never ALLOW).
+REMEDY_SHARE_AS_LINK = "share_as_link"
+
+
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
@@ -92,7 +102,7 @@ def _decode_bytes(data: Union[bytes, bytearray, memoryview]) -> str:
     """
     raw = bytes(data)
     if len(raw) > _MAX_ATTACHMENT_BYTES:
-        raise AttachmentNotScannable("attachment too large to scan")
+        raise AttachmentTooLarge("attachment too large to scan")
     try:
         if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
             text = raw.decode("utf-16")
@@ -108,6 +118,11 @@ def _decode_bytes(data: Union[bytes, bytearray, memoryview]) -> str:
 
 def _as_text(value: Any, what: str) -> str:
     if isinstance(value, str):
+        # Same limit as bytes: a huge text attachment is not scanned either.
+        if len(value) > _MAX_ATTACHMENT_BYTES or len(
+            value.encode("utf-8", "surrogatepass")
+        ) > _MAX_ATTACHMENT_BYTES:
+            raise AttachmentTooLarge("attachment too large to scan")
         return value
     if isinstance(value, (bytes, bytearray, memoryview)):
         return _decode_bytes(value)
@@ -310,6 +325,20 @@ def _maybe_json_dict(text: str) -> Optional[Dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
+def too_large_remedy() -> Dict[str, Any]:
+    """What the sender is told when an attachment is over the scan limit."""
+    return {
+        "code": REMEDY_SHARE_AS_LINK,
+        "limit_bytes": _MAX_ATTACHMENT_BYTES,
+        "message": (
+            "An attachment is over the "
+            f"{_MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB scan limit, so it was not "
+            "checked and the mail was held. Share the file as a link (for "
+            "example Google Drive) and send the mail without the attachment."
+        ),
+    }
+
+
 def fail_closed_review(
     reason_prefix: str, judge: Optional[BioSemanticJudge], detail: str = "bio_seal_error"
 ) -> Dict[str, Any]:
@@ -345,6 +374,10 @@ def mail_bio_check(
     judge = judge if judge is not None else DEFAULT_JUDGE
     try:
         texts = attachment_texts(attachments)
+    except AttachmentTooLarge:
+        out = fail_closed_review(reason_prefix, judge, "attachment_too_large")
+        out["remedy"] = too_large_remedy()
+        return out
     except Exception:
         return fail_closed_review(reason_prefix, judge, "attachment_not_scannable")
     try:
@@ -514,6 +547,9 @@ def record_mail_bio_denial(
 
 __all__ = [
     "AttachmentNotScannable",
+    "AttachmentTooLarge",
+    "REMEDY_SHARE_AS_LINK",
+    "too_large_remedy",
     "MAIL_BIO_DOMAIN",
     "MAIL_BIO_INTERVENTION_CLASS",
     "MAIL_BIO_TIMEOUT_MARGIN_S",

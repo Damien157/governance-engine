@@ -318,6 +318,9 @@ class GovernedMail:
             "stage": "bio_seal",
             "error_code": sealed.get("error_code"),
             "bio_semantic": sealed.get("bio_semantic"),
+            # What the sender can do, when there is something (e.g. an
+            # attachment over the scan limit: share it as a link). Advice only.
+            "remedy": sealed.get("remedy"),
         }
 
     async def require_allow(
