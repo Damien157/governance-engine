@@ -37,6 +37,7 @@ TDM = "tests/test_stack_3dm_tighten_only.py::TestStack3dmTightenOnly::"
 DN = "src/governed_stack/decision_norm.py"
 DNT = "tests/test_bio_decision_norm.py::"
 RP = "tests/test_sealed_mail_recipient_policy.py::"
+AWL = "tests/test_audit_single_writer_lock.py::"
 
 CASES: List[Dict[str, Any]] = [
     # ---- #51: no raw exception text on any converted path ----------------
@@ -433,4 +434,44 @@ CASES += [
     dict(id="64-compose-ready", title="compose healthcheck probes /health, not /ready", file=COMPOSE,
          patches=(("GET /ready HTTP/1.0", "GET /health HTTP/1.0"),),
          tests=(RP + "TestSidecarDraftPolicy::test_compose_healthcheck_runs_ready_and_tracks_the_policy",)),
+    # ---- audit single-writer lock (flock sidecar + BEGIN IMMEDIATE) -------
+    dict(id="awl-no-lock", title="append holds neither the flock nor BEGIN IMMEDIATE", file=ENGINE,
+         patches=(("        with self._chain_lock, self._writer_lock():\n",
+                   "        with self._chain_lock:  # MUTATION\n"),
+                  ('            conn.execute("BEGIN IMMEDIATE")\n',
+                   "            pass  # MUTATION\n")),
+         tests=(AWL + "test_multiprocess_writers_never_fork_the_chain",
+                AWL + "test_lock_timeout_fails_closed_and_writes_nothing")),
+    dict(id="awl-no-flock", title="writer lock never takes the flock", file=ENGINE,
+         patches=(("                    _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)\n                    break\n",
+                   "                    break  # MUTATION\n"),),
+         tests=(AWL + "test_lock_timeout_fails_closed_and_writes_nothing",
+                AWL + "test_engine_turns_lock_timeout_into_audited_block")),
+    dict(id="awl-timeout-skips-lock", title="lock timeout proceeds unlocked instead of raising", file=ENGINE,
+         patches=(('                        raise AuditWriterLockTimeout(\n'
+                   '                            "audit writer lock not acquired within timeout"\n'
+                   '                        ) from None\n',
+                   "                        break  # MUTATION\n"),),
+         tests=(AWL + "test_lock_timeout_fails_closed_and_writes_nothing",
+                AWL + "test_engine_turns_lock_timeout_into_audited_block")),
+    dict(id="awl-cached-tip", title="append links to this object's cached tip, not the DB tip", file=ENGINE,
+         patches=(('                    prev_hash = tip["entry_hash"]\n'
+                   '                    last_ts = float(tip["timestamp"] or 0.0)\n',
+                   "                    prev_hash = self._last_hash  # MUTATION\n"
+                   "                    last_ts = self._last_ts\n"),),
+         tests=(AWL + "test_multiprocess_writers_never_fork_the_chain",
+                AWL + "test_two_storages_in_one_process_threads_never_fork_the_chain")),
+    dict(id="awl-engine-reason", title="engine drops the audit_writer_lock_timeout reason", file=ENGINE,
+         patches=(('                    if lock_timeout:\n'
+                   '                        policy_reasons.append("audit_writer_lock_timeout")\n',
+                   "                    pass  # MUTATION\n"),),
+         tests=(AWL + "test_engine_turns_lock_timeout_into_audited_block",)),
+    dict(id="awl-no-begin-immediate", title="append reads the tip outside a BEGIN IMMEDIATE transaction", file=ENGINE,
+         patches=(('            conn.execute("BEGIN IMMEDIATE")\n',
+                   "            pass  # MUTATION\n"),),
+         tests=(AWL + "test_begin_immediate_serialises_a_writer_without_the_flock",)),
+    dict(id="awl-anchor-cached-seq", title="anchor seq counts this object's appends, not the DB's", file=ENGINE,
+         patches=(("            self._seq = seq + 1\n", "            self._seq += 1  # MUTATION\n"),),
+         tests=(AWL + "test_voucher_consume_and_anchor_stay_atomic_under_concurrent_writers",)),
 ]
+
