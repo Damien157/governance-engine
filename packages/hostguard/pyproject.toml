@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hostguard"
+version = "0.2.0"
+description = "Small, explainable host-defence algorithms: integrity baselines, ransomware detection, triage, autostart watch"
+requires-python = ">=3.10"
+# Standard library only. The Haven adapter is duck-typed and never imports the engine.
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7.4"]
+
+[project.scripts]
+hostguard = "hostguard.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["hostguard*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Tests use the real engine for the Haven adapter; hostguard/ never imports it.
+pythonpath = [".", "../..", "../../src"]
