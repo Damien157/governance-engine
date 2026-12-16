@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 V1 = "governance-rule-table/v1"
 V2 = "governance-rule-table/v2"
 V3 = "governance-rule-table/v3"
+V4 = "governance-rule-table/v4"  # current rule table (v3 + exposure budgets)
 
 THRESHOLDS = {
     "integrity_block_threshold": 0.5,
@@ -106,10 +107,10 @@ _MISSING = object()
 # ============================================================================
 
 def test_current_rule_id_is_v3():
-    assert cg.DECISION_RULE_ID == V3
+    assert cg.DECISION_RULE_ID == V4
     assert cg.DECISION_RULE_ID_V1 == V1 and cg.DECISION_RULE_ID_V2 == V2
-    assert cg.DECISION_RULE_ID_V3 == V3
-    assert cg.DECISION_RULE_IDS == (V1, V2, V3)
+    assert cg.DECISION_RULE_ID_V3 == V3 and cg.DECISION_RULE_ID_V4 == V4
+    assert cg.DECISION_RULE_IDS == (V1, V2, V3, V4)
 
 
 # ============================================================================
@@ -138,11 +139,11 @@ def test_review_hint_with_risk_block_end_to_end(eng):
     assert res["decision"] == "BLOCK"
     r = row(eng, res["entry_id"])
     assert r["decision"] == "BLOCK"
-    assert r["metadata"]["decision_replay"] == {"rule": V3, "engine": "BLOCK", "replay": "BLOCK"}
+    assert r["metadata"]["decision_replay"] == {"rule": V4, "engine": "BLOCK", "replay": "BLOCK"}
     assert not any(p.startswith("decision_replay_mismatch") for p in r["policy_reasons"])
     out = eng.storage.replay_decisions()
     assert out["valid"] and out["looser"] == [] and out["recorded_mismatches"] == []
-    assert out["rule"] == V3 and out["rules"] == {V3: 1}
+    assert out["rule"] == V4 and out["rules"] == {V4: 1}
 
 
 def test_risk_exactly_at_block_threshold_is_not_a_block(eng):
@@ -208,14 +209,14 @@ def test_v1_and_v2_differ_only_on_review_hint_with_risk_block():
 # Unknown or missing rule id fails closed
 # ============================================================================
 
-@pytest.mark.parametrize("bad", ["governance-rule-table/v4", "governance-rule-table/V2", "", None,
+@pytest.mark.parametrize("bad", ["governance-rule-table/v9", "governance-rule-table/V2", "", None,
                                  2, b"governance-rule-table/v2", ["governance-rule-table/v2"]])
 def test_unknown_rule_id_replays_as_block(bad):
     assert cg.replay_decision(inputs(), THRESHOLDS, bad) == "BLOCK"
     assert cg.replay_decision(inputs(policy_hint="REVIEW"), THRESHOLDS, bad) == "BLOCK"
 
 
-@pytest.mark.parametrize("bad", ["governance-rule-table/v4", None, 7, _MISSING])
+@pytest.mark.parametrize("bad", ["governance-rule-table/v9", None, 7, _MISSING])
 def test_row_with_unknown_or_missing_rule_id_is_reported_looser(eng, bad):
     entry = write_row(eng, "REVIEW", bad, policy_hint="REVIEW", risk_signal=0.3)
     out = eng.storage.replay_decisions()
@@ -255,7 +256,7 @@ def test_v1_row_written_before_the_change_replays_with_no_mismatch(eng):
     out = eng.storage.replay_decisions()
     assert out["valid"], out
     assert out["looser"] == [] and out["recorded_mismatches"] == []
-    assert out["checked"] == 4 and out["rules"] == {V1: 3, V3: 1}
+    assert out["checked"] == 4 and out["rules"] == {V1: 3, V4: 1}
     assert row(eng, v1_soft)["decision"] == "REVIEW"
 
 
@@ -285,7 +286,7 @@ def test_nan_risk_blocks_end_to_end(eng, hint):
     assert res["decision"] == "BLOCK"
     r = row(eng, res["entry_id"])
     assert r["metadata"]["decision_inputs"]["risk_signal"] == "nan"
-    assert r["metadata"]["decision_replay"]["rule"] == V3
+    assert r["metadata"]["decision_replay"]["rule"] == V4
     assert eng.storage.replay_decisions()["valid"]
 
 
@@ -331,7 +332,7 @@ def test_v1_row_after_a_v2_row_is_a_downgrade(eng):
     out = eng.storage.replay_decisions()
     assert out["valid"] is False
     assert out["looser"] == []
-    assert out["rule_downgrades"] == [{"id": late, "rule": V1, "after": V3}]
+    assert out["rule_downgrades"] == [{"id": late, "rule": V1, "after": V4}]
 
 
 def test_upgrade_v1_then_v2_then_v3_has_no_downgrade(eng):
@@ -350,4 +351,4 @@ def test_v2_row_after_a_v3_row_is_a_downgrade(eng):
     late = write_row(eng, "BLOCK", V2, risk_signal=0.95)
     out = eng.storage.replay_decisions()
     assert out["valid"] is False
-    assert out["rule_downgrades"] == [{"id": late, "rule": V2, "after": V3}]
+    assert out["rule_downgrades"] == [{"id": late, "rule": V2, "after": V4}]

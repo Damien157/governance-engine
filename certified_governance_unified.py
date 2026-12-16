@@ -211,17 +211,32 @@ def _audit_hash_body(row: Dict[str, Any], schema: Any) -> bytes:
 #       can be set lower than the risk-block threshold, never higher: the
 #       effective ceiling is min(voucher_risk_ceiling, risk_block_threshold).
 #       A voucher overrides a REVIEW, never a BLOCK. For vouchered rows,
-#       policy_hint records the policy's own verdict. New decisions use v3.
+#       policy_hint records the policy's own verdict.
+#   v4: as v3, plus an optional cumulative exposure budget (opt-in, engine
+#       config exposure_budget). When one is configured, the row records
+#       decision_inputs.exposure = {key, window_start, used, limit, on_exceed}:
+#       ``used`` is the summed risk of earlier ALLOWed rows for the same key
+#       since window_start. If used + risk > limit the decision is tightened
+#       to on_exceed (REVIEW or BLOCK), vouchers included. A row without
+#       ``exposure`` is unaffected; an invalid ``exposure`` replays as BLOCK.
+#       The auditor recomputes ``used`` from the signed log (replay_decisions),
+#       so an undercount shows up as a looser decision. New decisions use v4.
 
 DECISION_RULE_ID_V1 = "governance-rule-table/v1"
 DECISION_RULE_ID_V2 = "governance-rule-table/v2"
 DECISION_RULE_ID_V3 = "governance-rule-table/v3"
-DECISION_RULE_IDS = (DECISION_RULE_ID_V1, DECISION_RULE_ID_V2, DECISION_RULE_ID_V3)
+DECISION_RULE_ID_V4 = "governance-rule-table/v4"
+DECISION_RULE_IDS = (DECISION_RULE_ID_V1, DECISION_RULE_ID_V2, DECISION_RULE_ID_V3,
+                     DECISION_RULE_ID_V4)
+# Versions with the v3 voucher limits (policy BLOCK and the risk ceiling).
+_VOUCHER_LIMIT_RULES = (DECISION_RULE_ID_V3, DECISION_RULE_ID_V4)
 # Rule versions only move forward along the log: once a row records v2, a
 # later row recording v1 means an old engine (or a rollback) is still writing
 # softer decisions, and the audit reports it as a downgrade.
-_DECISION_RULE_ORDER = {DECISION_RULE_ID_V1: 1, DECISION_RULE_ID_V2: 2, DECISION_RULE_ID_V3: 3}
-DECISION_RULE_ID = DECISION_RULE_ID_V3
+_DECISION_RULE_ORDER = {DECISION_RULE_ID_V1: 1, DECISION_RULE_ID_V2: 2, DECISION_RULE_ID_V3: 3,
+                        DECISION_RULE_ID_V4: 4}
+DECISION_RULE_ID = DECISION_RULE_ID_V4
+_EXPOSURE_ACTIONS = ("REVIEW", "BLOCK")
 DECISION_FLOW_REVIEW_UTILIZATION = 0.9
 _DECISION_RANK = {"ALLOW": 0, "REVIEW": 1, "BLOCK": 2}
 _POLICY_HINTS = ("ALLOW", "REVIEW", "BLOCK")
@@ -249,6 +264,38 @@ def replay_decision(inputs: Dict[str, Any], thresholds: Dict[str, Any],
     """Recompute ALLOW / REVIEW / BLOCK from recorded inputs under the given
     rule-table version (default: the current one). An unknown rule id gives
     BLOCK. Never raises."""
+    core = _replay_rule_table(inputs, thresholds, rule_id)
+    if rule_id == DECISION_RULE_ID_V4 and isinstance(inputs, dict) and "exposure" in inputs:
+        return stricter_decision(core, _replay_exposure(inputs))
+    return core
+
+
+def _replay_exposure(inputs: Dict[str, Any]) -> str:
+    """v4 exposure step: ALLOW, or on_exceed when used + risk > limit.
+    Anything invalid gives BLOCK."""
+    exp = inputs.get("exposure")
+    try:
+        if not isinstance(exp, dict):
+            raise ValueError("exposure")
+        vals = {}
+        for k in ("used", "limit", "window_start"):
+            v = exp.get(k)
+            if type(v) not in (int, float) or not math.isfinite(v):
+                raise ValueError(k)
+            vals[k] = v
+        key, on = exp.get("key"), exp.get("on_exceed")
+        risk = inputs.get("risk_signal")
+        if (type(key) is not str or not key or on not in _EXPOSURE_ACTIONS
+                or vals["used"] < 0 or vals["limit"] <= 0
+                or type(risk) not in (int, float) or not math.isfinite(risk)):
+            raise ValueError("exposure")
+    except ValueError:
+        return "BLOCK"
+    return on if vals["used"] + risk > vals["limit"] else "ALLOW"
+
+
+def _replay_rule_table(inputs: Dict[str, Any], thresholds: Dict[str, Any], rule_id: Any) -> str:
+    """The v1-v3 rule table (v4 adds only the exposure step on top)."""
     def flag(key: str) -> bool:
         v = inputs.get(key)
         if type(v) is not bool:
@@ -278,9 +325,9 @@ def replay_decision(inputs: Dict[str, Any], thresholds: Dict[str, Any],
         t_block = num(thresholds, "risk_block_threshold")
         t_review = num(thresholds, "risk_review_threshold")
         t_flow = num(thresholds, "flow_review_utilization")
-        # v3 only: a missing or invalid ceiling replays as BLOCK.
+        # v3 and later: a missing or invalid ceiling replays as BLOCK.
         t_ceiling = (num(thresholds, "voucher_risk_ceiling")
-                     if rule_id == DECISION_RULE_ID_V3 else None)
+                     if rule_id in _VOUCHER_LIMIT_RULES else None)
     except (ValueError, TypeError, AttributeError):
         return "BLOCK"
 
@@ -292,7 +339,7 @@ def replay_decision(inputs: Dict[str, Any], thresholds: Dict[str, Any],
     if voucher:
         # v3: a policy BLOCK, or risk over the hard ceiling, beats the voucher.
         # The ceiling never rises above the risk-block threshold.
-        if rule_id == DECISION_RULE_ID_V3:
+        if rule_id in _VOUCHER_LIMIT_RULES:
             if hint == "BLOCK":
                 return "BLOCK"
             if t_ceiling is not None and risk > min(t_ceiling, t_block):
@@ -308,7 +355,7 @@ def replay_decision(inputs: Dict[str, Any], thresholds: Dict[str, Any],
         if risk > t_block:
             return "BLOCK"
     else:
-        # v2 and v3: a risk BLOCK takes precedence over a REVIEW hint.
+        # v2 and later: a risk BLOCK takes precedence over a REVIEW hint.
         if risk > t_block:
             return "BLOCK"
         if hint == "REVIEW":
@@ -1430,6 +1477,19 @@ class AuditStorage:
             "anchor_reason": anchor_reason,
         }
 
+    def exposure_used(self, key: str, window_start: float) -> float:
+        """Summed signed risk of ALLOWed rows for this exposure key since
+        window_start (rule table v4). math.fsum, so the total does not depend
+        on row order and the auditor's recomputation matches exactly."""
+        rows = self.conn.execute(
+            "SELECT json_extract(metadata, '$.decision_inputs.risk_signal') FROM audit_log "
+            "WHERE decision = 'ALLOW' AND timestamp >= ? "
+            "AND json_extract(metadata, '$.decision_inputs.exposure.key') = ?",
+            (window_start, key),
+        ).fetchall()
+        return math.fsum(v[0] for v in rows
+                         if type(v[0]) in (int, float) and math.isfinite(v[0]))
+
     def replay_decisions(self) -> Dict[str, Any]:
         """Recompute every replayable row's decision from its signed inputs.
 
@@ -1452,15 +1512,23 @@ class AuditStorage:
         reported as looser. ``rules`` counts the checked rows per rule id.
         A row recording an older rule id than an earlier row is listed in
         ``rule_downgrades`` and makes ``valid`` False.
+
+        Exposure budgets (v4): ``used`` is not trusted from the row. It is
+        recomputed from the earlier signed ALLOW rows for the same key since
+        the row's window_start, and the row is replayed with the recomputed
+        value, so an undercount (for example two requests racing) shows up as
+        a looser decision. Rows where the recorded and recomputed values
+        differ are listed in ``exposure_mismatches``.
         """
         chain = self.verify_chain()
         if not chain.get("valid"):
             return {"valid": False, "reason": "chain_invalid", "chain": chain}
         rows = self.conn.execute(
-            "SELECT id, decision, risk_signal, metadata, hash_schema FROM audit_log "
+            "SELECT id, timestamp, decision, risk_signal, metadata, hash_schema FROM audit_log "
             "ORDER BY timestamp ASC, rowid ASC"
         ).fetchall()
-        looser, recorded, risk_cols, downgrades = [], [], [], []
+        looser, recorded, risk_cols, downgrades, exposure_mm = [], [], [], [], []
+        allowed_by_key: Dict[str, List[Tuple[float, float]]] = {}
         rules: Dict[str, int] = {}
         highest_rule: Optional[str] = None
         checked = not_replayable = 0
@@ -1487,7 +1555,21 @@ class AuditStorage:
                     downgrades.append({"id": r["id"], "rule": row_rule, "after": highest_rule})
                 elif highest_rule is None or order > _DECISION_RULE_ORDER[highest_rule]:
                     highest_rule = row_rule
+            exp = inputs.get("exposure")
+            exp_key = exp.get("key") if isinstance(exp, dict) else None
+            if row_rule == DECISION_RULE_ID_V4 and type(exp_key) is str:
+                ws = exp.get("window_start")
+                if type(ws) in (int, float) and math.isfinite(ws):
+                    recomputed = math.fsum(rk for t, rk in allowed_by_key.get(exp_key, ()) if t >= ws)
+                    if exp.get("used") != recomputed:
+                        exposure_mm.append({"id": r["id"], "key": exp_key,
+                                            "recorded": exp.get("used"), "recomputed": recomputed})
+                    inputs = {**inputs, "exposure": {**exp, "used": recomputed}}
             replayed = replay_decision(inputs, thresholds, row_rule)
+            if r["decision"] == "ALLOW" and type(exp_key) is str:
+                rv = inputs.get("risk_signal")
+                if type(rv) in (int, float) and math.isfinite(rv):
+                    allowed_by_key.setdefault(exp_key, []).append((float(r["timestamp"]), float(rv)))
             if _DECISION_RANK.get(r["decision"], -1) < _DECISION_RANK[replayed]:
                 looser.append({"id": r["id"], "logged": r["decision"], "rule_gives": replayed,
                                "rule": rule_key})
@@ -1502,6 +1584,7 @@ class AuditStorage:
             "rule": DECISION_RULE_ID,
             "rules": rules,
             "rule_downgrades": downgrades,
+            "exposure_mismatches": exposure_mm,
             "checked": checked,
             "not_replayable": not_replayable,
             "looser": looser,
@@ -2634,6 +2717,29 @@ class CertifiedGovernanceEngine:
             return min(c, block)
         return block if finite(c) else c
 
+    def _exposure_inputs(self, key: str) -> Optional[Dict[str, Any]]:
+        """The v4 exposure record for this decision, or None when no budget
+        is configured. An invalid configuration gives a record that replays
+        (and decides) as BLOCK."""
+        cfg = self.config.get("exposure_budget")
+        if cfg is None:
+            return None
+        try:
+            if not isinstance(cfg, dict):
+                raise ValueError("exposure_budget")
+            window, limit, on = cfg.get("window_seconds"), cfg.get("limit"), cfg.get("on_exceed")
+            for v in (window, limit):
+                if type(v) not in (int, float) or not math.isfinite(v) or v <= 0:
+                    raise ValueError("exposure_budget")
+            if on not in _EXPOSURE_ACTIONS:
+                raise ValueError("exposure_budget")
+        except ValueError:
+            return {"invalid": "exposure_budget_config"}
+        window_start = time.time() - float(window)
+        used = self.storage.exposure_used(key, window_start)
+        return {"key": key, "window_start": window_start, "used": used,
+                "limit": float(limit), "on_exceed": on}
+
     def _within_voucher_ceiling(self, risk_signal: Any) -> bool:
         """True only when both the risk and the ceiling are finite numbers and
         the risk is at or below the ceiling. Anything else fails closed."""
@@ -2667,6 +2773,11 @@ class CertifiedGovernanceEngine:
             # the risk-block threshold: a voucher can override a REVIEW but
             # never a risk BLOCK. A non-finite value blocks every voucher.
             "voucher_risk_ceiling": None,
+            # Cumulative exposure budget (rule table v4), off by default.
+            # {"window_seconds": W, "limit": L, "on_exceed": "REVIEW"|"BLOCK"}:
+            # an agent's ALLOWed risk over the last W seconds plus this action's
+            # risk may not exceed L. Invalid settings BLOCK every decision.
+            "exposure_budget": None,
         }
 
     # ------------------------------------------------------------------
@@ -2807,6 +2918,8 @@ class CertifiedGovernanceEngine:
                 and not user_rate_exceeded
                 and voucher_claims is None
                 and not audit_truncated
+                # A cached decision is not re-checked against the budget.
+                and self.config.get("exposure_budget") is None
             )
 
             if cache_hit:
@@ -2854,6 +2967,17 @@ class CertifiedGovernanceEngine:
                 if user_rate_exceeded:
                     policy_reasons = list(policy_reasons) + ["rate_limit:user_exceeded"]
 
+                # Exposure budget (rule table v4, opt-in): tighten-only.
+                exposure = None if audit_truncated else self._exposure_inputs(str(user_id))
+                if exposure is not None:
+                    if "invalid" in exposure:
+                        final_decision = "BLOCK"
+                        policy_reasons = list(policy_reasons) + ["exposure_budget:invalid_config"]
+                    elif (type(risk_signal) not in (int, float) or not math.isfinite(risk_signal)
+                          or exposure["used"] + risk_signal > exposure["limit"]):
+                        final_decision = stricter_decision(final_decision, exposure["on_exceed"])
+                        policy_reasons = list(policy_reasons) + ["exposure_budget:exceeded"]
+
                 # Decision replay (tighten-only). Record every input the rule
                 # used, in the signed metadata, and recompute the decision with
                 # the separately written rule table. Disagreement never
@@ -2877,6 +3001,8 @@ class CertifiedGovernanceEngine:
                     "risk_signal": _json_number(risk_signal),
                     "flow_utilization": _json_number(flow_utilization),
                 }
+                if exposure is not None:
+                    decision_inputs["exposure"] = exposure
                 engine_decision = final_decision
                 replayed_decision = replay_decision(decision_inputs, decision_thresholds,
                                                     DECISION_RULE_ID)

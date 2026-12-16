@@ -306,21 +306,57 @@ _RANK = {"ALLOW": 0, "REVIEW": 1, "BLOCK": 2}
 RULE_V1 = "governance-rule-table/v1"
 RULE_V2 = "governance-rule-table/v2"
 RULE_V3 = "governance-rule-table/v3"
-KNOWN_RULES = (RULE_V1, RULE_V2, RULE_V3)
-_RULE_ORDER = {RULE_V1: 1, RULE_V2: 2, RULE_V3: 3}
+RULE_V4 = "governance-rule-table/v4"
+KNOWN_RULES = (RULE_V1, RULE_V2, RULE_V3, RULE_V4)
+_RULE_ORDER = {RULE_V1: 1, RULE_V2: 2, RULE_V3: 3, RULE_V4: 4}
+_VOUCHER_LIMIT_RULES = (RULE_V3, RULE_V4)
 
 
 # ---------------------------------------------------------------------------
 # UEV-05 decision replay
 # ---------------------------------------------------------------------------
 
-def replay_engine_rule(inputs: Dict[str, Any], t: Dict[str, Any], rule: Any = RULE_V3) -> str:
+def replay_engine_rule(inputs: Dict[str, Any], t: Dict[str, Any], rule: Any = RULE_V4) -> str:
     """The engine's documented rule table, written again here, under the
-    version the row records (governance-rule-table/v1, /v2 or /v3). v2 checks
+    version the row records (governance-rule-table/v1 to /v4). v2 checks
     risk > block before the REVIEW hint; v1 checked the hint first. v3 adds a
     hard ceiling: a voucher with a policy BLOCK hint, or with risk over
-    min(voucher_risk_ceiling, risk_block_threshold), gives BLOCK.
-    Invalid inputs or an unknown rule id give BLOCK."""
+    min(voucher_risk_ceiling, risk_block_threshold), gives BLOCK. v4 adds the
+    optional exposure budget: if the row records ``exposure``, used + risk >
+    limit tightens to on_exceed. Invalid inputs or an unknown rule id give
+    BLOCK."""
+    core = _replay_core(inputs, t, rule)
+    if rule == RULE_V4 and isinstance(inputs, dict) and "exposure" in inputs:
+        e = _exposure_step(inputs)
+        return core if _RANK[core] >= _RANK[e] else e
+    return core
+
+
+def _finite(v: Any) -> Optional[float]:
+    """v as a float if it is a finite int or float (not bool), else None."""
+    if type(v) in (int, float) and math.isfinite(v):
+        return float(v)
+    return None
+
+
+def _exposure_step(inputs: Dict[str, Any]) -> str:
+    exp = inputs.get("exposure")
+    if not isinstance(exp, dict):
+        return "BLOCK"
+    vals: List[float] = []
+    for v in [exp.get(k) for k in ("used", "limit", "window_start")] + [inputs.get("risk_signal")]:
+        f = _finite(v)
+        if f is None:
+            return "BLOCK"
+        vals.append(f)
+    used, limit, _, risk = vals
+    on, key = exp.get("on_exceed"), exp.get("key")
+    if type(key) is not str or not key or on not in ("REVIEW", "BLOCK") or used < 0 or limit <= 0:
+        return "BLOCK"
+    return on if used + risk > limit else "ALLOW"
+
+
+def _replay_core(inputs: Dict[str, Any], t: Dict[str, Any], rule: Any) -> str:
     def flag(k: str) -> bool:
         v = inputs.get(k)
         if type(v) is not bool:
@@ -349,18 +385,18 @@ def replay_engine_rule(inputs: Dict[str, Any], t: Dict[str, Any], rule: Any = RU
         risk, flow = num(inputs, "risk_signal"), num(inputs, "flow_utilization")
         t_block, t_review = num(t, "risk_block_threshold"), num(t, "risk_review_threshold")
         t_flow = num(t, "flow_review_utilization")
-        t_ceiling = num(t, "voucher_risk_ceiling") if rule == RULE_V3 else None
+        t_ceiling = num(t, "voucher_risk_ceiling") if rule in _VOUCHER_LIMIT_RULES else None
     except ValueError:
         return "BLOCK"
     if voucher:
         # The ceiling never rises above the risk-block threshold.
-        if rule == RULE_V3 and (hint == "BLOCK"
+        if rule in _VOUCHER_LIMIT_RULES and (hint == "BLOCK"
                                 or (t_ceiling is not None and risk > min(t_ceiling, t_block))):
             return "BLOCK"
         return "ALLOW"
     if hint == "BLOCK":
         return "BLOCK"
-    if rule in (RULE_V2, RULE_V3) and risk > t_block:
+    if rule in (RULE_V2, RULE_V3, RULE_V4) and risk > t_block:
         return "BLOCK"
     if hint == "REVIEW":
         return "REVIEW"
@@ -376,6 +412,7 @@ def check_decision_replay(ev: Evidence) -> CheckResult:
     counts = {"engine": 0, "resolution": 0, "other": 0}
     unreplayable_allows: List[str] = []
     highest_rule: Any = None
+    allowed_by_key: Dict[str, List[Tuple[float, float]]] = {}
     for row in ev.rows:
         k = kind_of(row)
         counts[k] += 1
@@ -393,7 +430,25 @@ def check_decision_replay(ev: Evidence) -> CheckResult:
                     res.fail("RULE_DOWNGRADE", entry_id=row.id, rule=rule, after=highest_rule)
                 elif highest_rule is None or order > _RULE_ORDER[highest_rule]:
                     highest_rule = rule
-            expected = replay_engine_rule(md["decision_inputs"], md["decision_thresholds"], rule)
+            inputs: Dict[str, Any] = md["decision_inputs"]
+            exp = inputs.get("exposure") if isinstance(inputs, dict) else None
+            exp_key = exp.get("key") if isinstance(exp, dict) else None
+            if rule == RULE_V4 and isinstance(exp, dict) and type(exp_key) is str:
+                # v4: recompute ``used`` from the earlier signed ALLOW rows for
+                # this key; never trust the recorded value.
+                ws = _finite(exp.get("window_start"))
+                if ws is not None:
+                    recomputed = math.fsum(r for t_, r in allowed_by_key.get(exp_key, ()) if t_ >= ws)
+                    if exp.get("used") != recomputed:
+                        res.stats.setdefault("exposure_mismatch_ids", [])
+                        if len(res.stats["exposure_mismatch_ids"]) < 50:
+                            res.stats["exposure_mismatch_ids"].append(row.id)
+                    inputs = {**inputs, "exposure": {**exp, "used": recomputed}}
+            expected = replay_engine_rule(inputs, md["decision_thresholds"], rule)
+            if logged == "ALLOW" and type(exp_key) is str:
+                rv, rts = _finite(inputs.get("risk_signal")), _finite(row.ts)
+                if rv is not None and rts is not None:
+                    allowed_by_key.setdefault(exp_key, []).append((rts, rv))
             if md["decision_inputs"].get("voucher") is True and not md.get("approval_voucher_entry_id"):
                 res.fail("VOUCHER_WITHOUT_APPROVAL", entry_id=row.id)
         else:
@@ -409,7 +464,7 @@ def check_decision_replay(ev: Evidence) -> CheckResult:
         res.indeterminate("evidence contains no audit rows")
     res.stats["rows_by_kind"] = counts
     res.notes.append("Engine rows: rule table re-implemented from the documented order, under "
-                     "the rule version each row records (v1, v2 or v3; unknown or missing gives BLOCK; a row recording an older rule version than an earlier row fails as RULE_DOWNGRADE). Rows "
+                     "the rule version each row records (v1 to v4; unknown or missing gives BLOCK; v4 exposure budgets are replayed with ``used`` recomputed from the signed log; a row recording an older rule version than an earlier row fails as RULE_DOWNGRADE). Rows "
                      "written by other components (e.g. the haven-core gate of #71) are not "
                      "replayed yet; an ALLOW among them makes this check INDETERMINATE.")
     res.notes.append("Stability-verdict replay needs the raw telemetry measurements, which are not "

@@ -46,7 +46,7 @@ def test_unchanged_cases(rule, kw, expected):
     assert replay_engine_rule(inputs(**kw), T, rule) == expected
 
 
-@pytest.mark.parametrize("bad", ["governance-rule-table/v4", "", None, 2])
+@pytest.mark.parametrize("bad", ["governance-rule-table/v9", "", None, 2])
 def test_unknown_rule_blocks(bad):
     assert replay_engine_rule(inputs(), T, bad) == "BLOCK"
 
@@ -90,3 +90,35 @@ def test_v3_voucher_with_a_policy_block_blocks():
     assert replay_engine_rule(inputs(voucher=True, policy_hint="BLOCK", risk_signal=0.0), T, V3) == "BLOCK"
     for rule in (V1, V2):
         assert replay_engine_rule(inputs(voucher=True, policy_hint="BLOCK", risk_signal=0.0), T, rule) == "ALLOW"
+
+
+# --- v4: exposure budgets ------------------------------------------------------
+
+V4 = "governance-rule-table/v4"
+
+
+def _exp(**kw):
+    base = {"key": "agent-1", "window_start": 1000.0, "used": 0.0, "limit": 1.0, "on_exceed": "REVIEW"}
+    base.update(kw)
+    return base
+
+
+def test_v4_without_exposure_matches_v3():
+    for hint in ("ALLOW", "REVIEW", "BLOCK"):
+        for risk in (0.0, 0.5, 0.6, 0.8, 0.81, 1.0):
+            for voucher in (False, True):
+                i = inputs(policy_hint=hint, risk_signal=risk, voucher=voucher)
+                assert replay_engine_rule(i, T, V4) == replay_engine_rule(i, T, V3)
+
+
+@pytest.mark.parametrize("used,risk,on,expected", [(0.0, 0.1, "REVIEW", "ALLOW"), (0.9, 0.1, "REVIEW", "ALLOW"),
+                                                   (0.9, 0.2, "REVIEW", "REVIEW"), (0.9, 0.2, "BLOCK", "BLOCK")])
+def test_v4_exposure_step(used, risk, on, expected):
+    i = inputs(risk_signal=risk, exposure=_exp(used=used, on_exceed=on))
+    assert replay_engine_rule(i, T, V4) == expected
+
+
+@pytest.mark.parametrize("bad", [None, {}, _exp(used=-1.0), _exp(limit=0.0), _exp(used=float("nan")),
+                                 _exp(key=""), _exp(on_exceed="ALLOW"), _exp(window_start="x")])
+def test_v4_invalid_exposure_blocks(bad):
+    assert replay_engine_rule(inputs(exposure=bad), T, V4) == "BLOCK"
