@@ -10,6 +10,10 @@ Every outbound send is two signed, hash-chained entries:
    * ``SEND_COMMITTED`` carries the provider receipt (message id, thread id);
    * ``SEND_FAILED`` carries an error code.
 
+   A ``SEND_COMMITTED`` may later get one ``SEND_BOUNCED`` (hard or soft),
+   naming both the intent and the commit by hash: the provider accepted the
+   message, then reported it undeliverable. It is not a settlement.
+
    Each settlement names its intent by id and by the intent's entry hash.
 
 ``verify_two_phase_audit_log`` fails closed on any of these:
@@ -46,6 +50,8 @@ GENESIS_HASH = "sha256:" + ("0" * 64)
 EVENT_INTENT = "SEND_INTENT"
 EVENT_COMMITTED = "SEND_COMMITTED"
 EVENT_FAILED = "SEND_FAILED"
+EVENT_BOUNCED = "SEND_BOUNCED"
+BOUNCE_KINDS = ("hard", "soft")
 _SETTLEMENTS = (EVENT_COMMITTED, EVENT_FAILED)
 _UNHASHED = ("entry_hash", "signature")
 
@@ -72,6 +78,15 @@ class AuditVerificationReport:
     dangling_intents: List[str] = field(default_factory=list)
     failed_sends: List[str] = field(default_factory=list)
     committed_sends: List[Dict[str, Any]] = field(default_factory=list)
+    # Committed sends the provider later reported undeliverable. A bounce is
+    # not a settlement: the send was committed; delivery then failed.
+    bounced_sends: List[Dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def delivered_sends(self) -> List[Dict[str, Any]]:
+        """Committed sends with no bounce recorded (delivery not disproved)."""
+        gone = {b["intent_id"] for b in self.bounced_sends}
+        return [c for c in self.committed_sends if c["intent_id"] not in gone]
 
 
 def _fail(error: str, total: int) -> AuditVerificationReport:
@@ -108,6 +123,8 @@ def _verify(entries: Sequence[Mapping[str, Any]], verify_fn: VerifyFn) -> AuditV
     settled: Dict[str, str] = {}
     committed: List[Dict[str, Any]] = []
     failed: List[str] = []
+    commits: Dict[str, Mapping[str, Any]] = {}
+    bounced: List[Dict[str, Any]] = []
     for i, entry in enumerate(entries):
         seq = i + 1
         if not isinstance(entry, Mapping):
@@ -135,6 +152,20 @@ def _verify(entries: Sequence[Mapping[str, Any]], verify_fn: VerifyFn) -> AuditV
                 return _fail(f"duplicate intent {iid}", total)
             intents[iid] = entry
             continue
+        if kind == EVENT_BOUNCED:
+            err = _bounce_error(entry, iid, intents, commits, bounced)
+            if err:
+                return _fail(err, total)
+            b = entry["bounce"]
+            bounced.append({
+                "intent_id": iid,
+                "commit_seq": commits[iid]["seq"],
+                "bounce_seq": seq,
+                "message_id": commits[iid]["receipt"]["message_id"],
+                "kind": b["kind"],
+                "code": b.get("code"),
+            })
+            continue
         if kind not in _SETTLEMENTS:
             return _fail(f"unknown event_type at seq {seq}", total)
         intent = intents.get(iid)
@@ -154,6 +185,7 @@ def _verify(entries: Sequence[Mapping[str, Any]], verify_fn: VerifyFn) -> AuditV
         mid = receipt.get("message_id") if isinstance(receipt, Mapping) else None
         if not isinstance(mid, str) or not mid:
             return _fail(f"commit without message_id for {iid}", total)
+        commits[iid] = entry
         committed.append({
             "intent_id": iid,
             "intent_seq": intent["seq"],
@@ -169,11 +201,61 @@ def _verify(entries: Sequence[Mapping[str, Any]], verify_fn: VerifyFn) -> AuditV
         return AuditVerificationReport(
             ok=False, error=f"unsettled intents: {dangling}", total_entries=total,
             dangling_intents=dangling, failed_sends=failed, committed_sends=committed,
+            bounced_sends=bounced,
         )
     return AuditVerificationReport(
         ok=True, error=None, total_entries=total,
-        failed_sends=failed, committed_sends=committed,
+        failed_sends=failed, committed_sends=committed, bounced_sends=bounced,
     )
+
+
+def _bounce_error(entry: Mapping[str, Any], iid: str, intents: Mapping[str, Any],
+                  commits: Mapping[str, Mapping[str, Any]],
+                  bounced: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    if iid not in intents:
+        return f"orphan {EVENT_BOUNCED} for intent {iid}"
+    commit = commits.get(iid)
+    if commit is None:
+        return f"bounce without commit for {iid}"
+    if entry.get("intent_entry_hash") != intents[iid]["entry_hash"]:
+        return f"intent_entry_hash mismatch for {iid}"
+    if entry.get("commit_entry_hash") != commit["entry_hash"]:
+        return f"commit_entry_hash mismatch for {iid}"
+    if any(b["intent_id"] == iid for b in bounced):
+        return f"double bounce for intent {iid}"
+    b = entry.get("bounce")
+    if not isinstance(b, Mapping) or b.get("kind") not in BOUNCE_KINDS:
+        return f"bounce without valid kind for {iid}"
+    return None
+
+
+_HARD_MARKERS = ("nxdomain", "address not found", "domain name not found",
+                 "user unknown", "no such user", "does not exist", "mailbox unavailable")
+_STATUS_RE = None
+
+
+def classify_bounce(text: str) -> Dict[str, Optional[str]]:
+    """Read a delivery-status notice; return ``{"kind", "code"}``.
+
+    An enhanced status code (RFC 3463, e.g. ``5.1.1``) decides when present:
+    5.x.x is hard, 4.x.x is soft. Otherwise known permanent phrases (Gmail's
+    "Address not found", a DNS NXDOMAIN) give hard. Anything else is soft,
+    the cautious reading: a soft bounce does not claim the address is dead.
+    """
+    import re
+    global _STATUS_RE
+    if _STATUS_RE is None:
+        _STATUS_RE = re.compile(r"(?<![\d.])([245])\.(\d{1,3})\.(\d{1,3})(?![\d.])")
+    t = text if isinstance(text, str) else ""
+    low = t.lower()
+    code: Optional[str] = "NXDOMAIN" if "nxdomain" in low else None
+    for m in _STATUS_RE.finditer(t):
+        if m.group(1) in ("4", "5"):
+            status = m.group(0)
+            return {"kind": "hard" if m.group(1) == "5" else "soft", "code": code or status}
+    if any(k in low for k in _HARD_MARKERS):
+        return {"kind": "hard", "code": code}
+    return {"kind": "soft", "code": code}
 
 
 def sha256_tag(data: bytes | str) -> str:
@@ -285,6 +367,42 @@ class SendLedger:
             "error": {"code": code, "retryable": bool(retryable)},
         })
 
+    def commit_for_thread(self, thread_id: str) -> Optional[str]:
+        """Intent id whose commit receipt has ``thread_id`` (bounce matching).
+
+        A provider bounce arrives in the original message's thread, so the
+        thread id ties the notice to exactly one committed send. None if no
+        commit or more than one commit has it (ambiguous: do not guess).
+        """
+        hits = [e["intent_id"] for e in self.entries
+                if e.get("event_type") == EVENT_COMMITTED
+                and isinstance(e.get("receipt"), Mapping)
+                and e["receipt"].get("thread_id") == thread_id and thread_id]
+        return hits[0] if len(hits) == 1 else None
+
+    def bounce(self, intent_id: str, *, provider: str, kind: str,
+               code: Optional[str] = None,
+               notice_message_id: Optional[str] = None) -> Dict[str, Any]:
+        """Record that a committed send was reported undeliverable."""
+        if kind not in BOUNCE_KINDS:
+            raise ValueError(f"bounce kind must be one of {BOUNCE_KINDS}")
+        intent = self._intent_entry(intent_id)
+        commit = next((e for e in self.entries if e.get("event_type") == EVENT_COMMITTED
+                       and e.get("intent_id") == intent_id), None)
+        if commit is None:
+            raise ValueError(f"no commit to bounce for {intent_id}")
+        if any(e.get("event_type") == EVENT_BOUNCED and e.get("intent_id") == intent_id
+               for e in self.entries):
+            raise ValueError(f"already bounced: {intent_id}")
+        return self._append({
+            "event_type": EVENT_BOUNCED,
+            "intent_id": intent_id,
+            "intent_entry_hash": intent["entry_hash"],
+            "commit_entry_hash": commit["entry_hash"],
+            "provider": provider,
+            "bounce": {"kind": kind, "code": code, "notice_message_id": notice_message_id},
+        })
+
     def dangling(self) -> List[str]:
         return [e["intent_id"] for e in self.entries
                 if e.get("event_type") == EVENT_INTENT and not self._settled(e["intent_id"])]
@@ -296,6 +414,6 @@ def _utc_now() -> str:
 
 
 __all__ = [
-    "AuditVerificationReport", "GENESIS_HASH", "SendLedger", "compute_entry_hash",
+    "AuditVerificationReport", "GENESIS_HASH", "SendLedger", "classify_bounce", "compute_entry_hash",
     "sha256_tag", "verify_two_phase_audit_log",
 ]
