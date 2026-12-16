@@ -42,7 +42,7 @@ AREAS: list[tuple[str, str]] = [
     ("governance_invariants", r"advanced_properties"),
     ("sealed_mail", r"sealed_mail"),
     ("mail_relay", r"mail_relay"),
-    ("mail", r"governed_mail|mail_bio|send_ledger|governed_calendar"),
+    ("mail", r"governed_mail|mail_bio|send_ledger|governed_calendar|governed_orders"),
     ("calendar", r"calendar"),
     ("social_posts", r"social"),
     ("tool_agent_0.7", r"governed_tool|action_bus|connectors|lint_no_bypass"),
