@@ -83,6 +83,7 @@ from .contracts import (  # noqa: E402
     map_error_code,
 )
 from .credential_guard import assert_agent_environment  # noqa: E402
+from .decision_norm import denial as _denial  # noqa: E402
 from .observability import (  # noqa: E402
     DecisionMetrics,
     decision_label_from_envelope,
@@ -105,6 +106,8 @@ class GovernedStack:
         config: Optional[Dict[str, Any]] = None,
         crypto: Any = None,
         anchor_write_guard: Any = None,
+        collapse_monitor: Any = None,
+        topology_monitor: Any = None,
     ) -> None:
         # Tripwire (not a seal): refuse to build if raw provider tokens are
         # visible; they belong only in the sidecar (HAVEN_PROCESS_ROLE=sidecar).
@@ -113,6 +116,10 @@ class GovernedStack:
         # Optional audit_anchor.AnchorWriteGuard: tighten-only BLOCK once too
         # many audit rows are unanchored or the anchor store is unreadable.
         self.anchor_write_guard = anchor_write_guard
+        # Optional meta layers (docs/META_LAYERS.md): collapse.CollapseMonitor
+        # and gov_topology.TopologyMonitor. Opt-in; tighten-only floors.
+        self.collapse_monitor = collapse_monitor
+        self.topology_monitor = topology_monitor
         cfg = dict(_OpsEngine._default_config())
         if config:
             cfg.update(config)
@@ -475,6 +482,21 @@ class GovernedStack:
                 notes.append(f"audit_anchor_guard:{why}")
                 decision = self._tighten(decision, "BLOCK")
 
+        # Meta layers (docs/META_LAYERS.md): opt-in, tighten-only. Each layer
+        # gives a floor (None / REVIEW / BLOCK); an exception, a malformed
+        # result or bad input is BLOCK. Their result is logged below in a
+        # linked row even when the decision did not change.
+        meta: Optional[Dict[str, Any]] = None
+        if self.collapse_monitor is not None or self.topology_monitor is not None:
+            pre_meta_decision = decision
+            decision, meta = self._apply_meta_layers(decision, reasons, notes)
+            meta["pre_meta_decision"] = pre_meta_decision
+            if not entry_id:
+                # Nowhere to log the meta record: never let that pass silently.
+                if "meta_record_not_logged" not in reasons:
+                    reasons.append("meta_record_not_logged")
+                decision = self._tighten(decision, "BLOCK")
+
         # Record the final decision in the signed audit chain whenever the
         # stack tightened what the ops layer logged (HAIS cap, latch, QP).
         # The original row is never edited: a linked "stack_tightened" entry
@@ -493,7 +515,8 @@ class GovernedStack:
         final_entry_id: Optional[str] = None
         final_write_error: Optional[Dict[str, Any]] = None
         final_write_trace: Optional[Dict[str, Any]] = None
-        if entry_id and ops_decision and decision != ops_decision:
+        meta_record: Optional[Dict[str, Any]] = None
+        if entry_id and ops_decision and (decision != ops_decision or meta is not None):
             overridden_hash: Optional[str] = None
             try:
                 overridden_hash = self.engine.storage.entry_hash_of(entry_id)
@@ -508,10 +531,19 @@ class GovernedStack:
                     "reasons": list(reasons),
                     **({"qp_tightened": qp_tightened} if qp_tightened else {}),
                 }
+                if meta is not None:
+                    # chain_head: the head this row is appended after (its
+                    # prev_hash in the single-writer case; checked below).
+                    meta_record = self._meta_record(
+                        decision, meta, getattr(self.engine.storage, "_last_hash", None)
+                    )
+                    link["pre_meta_decision"] = meta["pre_meta_decision"]
+                    link["meta_layers"] = meta["layers"]
+                    link["meta_record"] = meta_record
                 final_entry_id = self.engine.storage.log_decision(
                     intent=link,
                     decision=decision,
-                    result="stack_tightened",
+                    result="stack_tightened" if decision != ops_decision else "stack_meta_checked",
                     verification_score=0.3,
                     risk_signal=risk_signal,
                     anomaly_signal=0.0,
@@ -520,6 +552,8 @@ class GovernedStack:
                     engine_version="GovernedStack final-decision",
                     enqueue_review=False,
                 )
+                if meta_record is not None:
+                    self._check_meta_chain_head(final_entry_id, meta_record, notes)
             except Exception as exc:
                 # Exception TYPE (+ keyed digest of the message) only, never
                 # the message: storage-layer text can carry query values/content.
@@ -544,6 +578,12 @@ class GovernedStack:
                     fe = final_write_trace["fallback_error"]
                     notes.append(f"audit_final_trace_lost:{_digest_tag(fe)}")
 
+        if meta is not None:
+            # Envelope copy carries the FINAL decision (a failed link write
+            # above can still tighten it to BLOCK after the row was built).
+            base = meta_record if meta_record is not None else self._meta_record(
+                decision, meta, getattr(self.engine.storage, "_last_hash", None))
+            meta_record = {**base, "decision": decision}
         code = map_error_code(decision=decision, reasons=reasons, notes=notes)
         return self._envelope(
             decision=decision,
@@ -569,10 +609,135 @@ class GovernedStack:
                 **({"final_entry_id": final_entry_id} if final_entry_id else {}),
                 **({"final_write_error": final_write_error} if final_write_error else {}),
                 **({"final_write_trace": final_write_trace} if final_write_trace else {}),
+                **({"meta_layers": meta["layers"], "meta_record": meta_record} if meta is not None else {}),
             },
             notes=notes or None,
             error_code=code,
         )
+
+    # ------------------------------------------------------------------
+    # Meta layers (collapse analytics, governance topology)
+    # ------------------------------------------------------------------
+
+    _META_LEVEL_FLOOR = {"OK": "ALLOW", "WARN": "REVIEW", "COLLAPSE": "BLOCK", "BLOCK": "BLOCK"}
+    _META_CODES = frozenset({
+        "approval_drift", "review_rubber_stamp", "review_backlog", "review_concentration",
+        "review_approval_ratio", "margin_erosion", "delegation_cycle", "rule_cycle",
+        "forbidden_reachable", "invalid_input", "insufficient_data",
+    })
+
+    def _apply_meta_layers(self, decision: str, reasons: list, notes: list):
+        """Run each present meta layer; tighten ``decision`` by its floor.
+
+        Returns ``(decision, meta)``. Fail-closed: an exception, an unknown
+        level or floor, a score outside [0, 1] or an unserialisable summary is
+        BLOCK with score 0.0 and reason code ``invalid_input``. A layer's
+        floor is the stricter of what it reports and what its level implies.
+        """
+        ctx = {
+            "storage": self.engine.storage,
+            "risk_review_threshold": self.engine.config.get("risk_review_threshold"),
+        }
+        layers: Dict[str, Any] = {}
+        scores: Dict[str, Optional[float]] = {"collapse": None, "topology": None}
+        codes: list = []
+        for name, mon, score_attr in (
+            ("collapse", self.collapse_monitor, "health_score"),
+            ("topology", self.topology_monitor, "topology_score"),
+        ):
+            if mon is None:
+                continue
+            try:
+                res = mon.check(ctx)
+                summary = res.to_audit()
+                level = summary["level"]
+                reported = res.floor
+                if reported is not None and _denial(reported) != reported:
+                    raise ValueError("meta layer floor is not None/REVIEW/BLOCK")
+                floor = self._tighten(reported or "ALLOW", self._META_LEVEL_FLOOR.get(level, "BLOCK"))
+                score = getattr(res, score_attr)
+                if type(score) is not float or not 0.0 <= score <= 1.0:
+                    raise ValueError("meta layer score is not a float in [0, 1]")
+                rc = [c for c in res.reason_codes]
+                if any(type(c) is not str or c not in self._META_CODES for c in rc):
+                    raise ValueError("meta layer reason code not recognised")
+                json.dumps(summary, sort_keys=True, allow_nan=False)
+                if "invalid_input" in rc:
+                    floor, score = "BLOCK", 0.0
+            except Exception as exc:
+                level, floor, score, rc = "ERROR", "BLOCK", 0.0, ["invalid_input"]
+                summary = {"layer": name, "level": "ERROR", "floor": "BLOCK",
+                           "error": type(exc).__name__}
+            layers[name] = summary
+            scores[name] = score
+            codes.extend(c for c in rc if c not in codes)
+            if floor != "ALLOW":
+                tag = f"meta_{name}:{level}"
+                if tag not in reasons:
+                    reasons.append(tag)
+                tightened = self._tighten(decision, floor)
+                if tightened != decision:
+                    notes.append(f"{tag}: stack tightens {decision} -> {tightened}")
+                decision = tightened
+        try:
+            rule_hash: Optional[str] = self._rule_hash()
+        except Exception:
+            rule_hash = None
+            codes.extend(c for c in ["invalid_input"] if c not in codes)
+            if "meta_rule_hash_unavailable" not in reasons:
+                reasons.append("meta_rule_hash_unavailable")
+            decision = self._tighten(decision, "BLOCK")
+        return decision, {"layers": layers, "scores": scores, "codes": codes, "rule_hash": rule_hash}
+
+    def _rule_hash(self) -> str:
+        """sha256 of the active policy spec and decision thresholds.
+
+        main has no stored rule-set hash yet, so this hashes what the ops
+        engine actually decides with: the PolicySpec in force (after any
+        reload_policy_spec) and its risk/integrity thresholds, plus the
+        stack's HAIS cap throttle.
+        """
+        import dataclasses as _dc
+
+        cfg = self.engine.config
+        body = {
+            "policy_spec": _dc.asdict(self.engine.policy_engine.spec),
+            "thresholds": {k: cfg.get(k) for k in (
+                "risk_block_threshold", "risk_review_threshold",
+                "integrity_block_threshold", "max_actions_per_user_per_hour")},
+            "cap_throttle": self.CAP_THROTTLE,
+        }
+        raw = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(("policy-rules-v1:" + raw).encode()).hexdigest()
+
+    @staticmethod
+    def _meta_record(decision: str, meta: Dict[str, Any], chain_head: Any) -> Dict[str, Any]:
+        """The per-decision combined record (keys sorted when serialised)."""
+        return {
+            "decision": decision,
+            "health_score": meta["scores"]["collapse"],
+            "topology_score": meta["scores"]["topology"],
+            "rule_hash": meta["rule_hash"],
+            "chain_head": chain_head if isinstance(chain_head, str) else None,
+            "reasons": list(meta["codes"]),
+        }
+
+    @staticmethod
+    def meta_record_json(record: Dict[str, Any]) -> str:
+        """Deterministic JSON for a meta record: sorted keys, no NaN/inf."""
+        return json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    def _check_meta_chain_head(self, entry_id: str, record: Dict[str, Any], notes: list) -> None:
+        """Note (not hide) a concurrent writer that moved the head between read and append."""
+        try:
+            row = self.engine.storage.conn.execute(
+                "SELECT prev_hash FROM audit_log WHERE id = ?", (entry_id,)
+            ).fetchone()
+            prev = row[0] if row is not None else None
+        except Exception:
+            prev = None
+        if prev != record.get("chain_head"):
+            notes.append("meta_record_chain_head_mismatch")
 
     # ------------------------------------------------------------------
     # Final-decision audit failure trace
