@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import re
 from email.utils import getaddresses
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Union
@@ -67,6 +68,31 @@ RECEIPT_RESULT = "governed_mail:sent"
 
 class ReceiptRefused(PermissionError):
     """A send receipt could not be recorded: no valid, unused ALLOW behind it."""
+
+
+OWN_ADDRESS_PLACEHOLDER = "[own mailbox]"
+_ADDR_SHAPE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$")
+
+
+def _own_address_pattern(addresses: Iterable[str]) -> Optional["re.Pattern[str]"]:
+    """Whole-address, case-insensitive matcher for the operator's addresses.
+
+    Not preceded by an address character (so ``x.me@gmail.com`` and
+    ``evil+me@gmail.com`` do not match ``me@gmail.com``) and not followed by
+    one (so ``me@gmail.com.evil.example`` does not match); a sentence-ending
+    full stop after the address is allowed.
+    """
+    if isinstance(addresses, (str, bytes)):
+        raise TypeError("own_addresses must be a collection of addresses, not one string")
+    clean = []
+    for a in addresses:
+        if not isinstance(a, str) or not _ADDR_SHAPE.match(a.strip()):
+            raise ValueError(f"not a plain email address: {a!r}")
+        clean.append(re.escape(a.strip()))
+    if not clean:
+        return None
+    alt = "|".join(sorted(clean, key=len, reverse=True))
+    return re.compile(rf"(?<![A-Za-z0-9._%+@-])(?:{alt})(?![A-Za-z0-9_@-]|\.[A-Za-z0-9-])", re.IGNORECASE)
 
 
 class SendBlocked(PermissionError):
@@ -136,7 +162,13 @@ class GovernedMail:
         *,
         bio_judge: Optional[BioSemanticJudge] = None,
         bio_timeout_s: Optional[float] = None,
+        own_addresses: Iterable[str] = (),
     ) -> None:
+        """``own_addresses``: the operator's own mailbox addresses, which may
+        appear in a subject or body without tripping the policy's email-address
+        rule (opt-in; empty by default, so nothing changes unless set). Only an
+        exact, whole address on this list is exempt; every other address, and
+        any look-alike, is still seen by the policy."""
         if stack is not None:
             self.stack = stack
         else:
@@ -150,6 +182,12 @@ class GovernedMail:
         self.bio_judge = bio_judge
         self.bio_timeout_s = bio_timeout_s
         self._token_cache: Dict[tuple, str] = {}
+        self._own_re = _own_address_pattern(own_addresses)
+
+    def _mask_own(self, text: str) -> str:
+        if self._own_re is None or not isinstance(text, str):
+            return text
+        return self._own_re.sub(OWN_ADDRESS_PLACEHOLDER, text)
 
     @staticmethod
     def _build_default_stack() -> GovernedStack:
@@ -194,7 +232,9 @@ class GovernedMail:
         # cc is routing metadata: never enters the scanned intent, but is
         # echoed on the envelope so side_effects bind exact approved send.
         cc_list = _normalize_recipients(cc) if cc is not None else []
-        intent = intent_for_scan(subject, body)
+        # Only the policy's view is masked; the bio and secret scans, the
+        # content digest and the audit see the mail as written.
+        intent = intent_for_scan(self._mask_own(subject), self._mask_own(body))
         att_list = _normalize_attachments(attachments)
         # Read the attachments ONCE, here, before the scan thread runs. The scan
         # text and the ALLOW envelope's ``scanned_content_sha256`` both come
